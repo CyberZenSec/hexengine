@@ -251,7 +251,7 @@ priv fn prefill_capacity(dim: u64, pf_cap: u32) -> u32 {
 priv fn pure_chunk(
     session: Mutex<CdspSession>, chunk: [f32], m: u32, pos: u32, flags: u32,
 ) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    session.with_try { mut s => cdsp_step_sync_addr(mut s, chunk, m, pos, flags)? }
+    session.with { mut s => cdsp_step_sync_addr(mut s, chunk, m, pos, flags)? }
 }
 
 priv fn pure_prefill(
@@ -295,7 +295,7 @@ pub layer LivePureNpuBackend(sess_m: view std.sync.Mutex<CdspSession>): ComputeB
         let (dim, pf_cap) = sess_m.with { s => (s.dim, s.pf_cap) }
         let use_pf = m >= 2u32 && pf_cap >= m
         let f_eff = if use_pf { flags | hexnpu_ir.HEX2_STEP_PREFILL } else { flags }
-        let (sm, work_addr, n_f32) = sess_m.with_try { mut s =>
+        let (sm, work_addr, n_f32) = sess_m.with { mut s =>
             cdsp_step_post_with_taps(mut s, in_h, m, pos0, f_eff, tap_layers, n_taps)?
             cdsp_step_wait_addr(s, m)?
         }
@@ -330,7 +330,7 @@ priv fn costream_session_decode(
     session: Mutex<CoStreamSession>, sh: CostreamShared, ctrl: SoCWaveControl,
     input: [f32], pos: u32, mut output: [f32], flags: u32,
 ) -> StepMetrics needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    let (step, addr, n) = session.with_try { mut pair =>
+    let (step, addr, n) = session.with { mut pair =>
         costream_decode_step_wave_addr_flags(mut pair.sess, sh, mut pair.cm, ctrl, input, pos, flags)?
     }
     cdsp_read_out_checked(addr, mut output, n)?
@@ -341,7 +341,7 @@ priv fn costream_chunk(
     session: Mutex<CoStreamSession>, sh: CostreamShared, ctrl: SoCWaveControl,
     chunk: [f32], m: u32, pos: u32, flags: u32, full: bool, rows: u32,
 ) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    session.with_try { mut pair =>
+    session.with { mut pair =>
         if full {
             cdsp_step_sync_addr(mut pair.sess, chunk, m, pos, flags | hexnpu_ir.HEX2_STEP_PREFILL)?
         } else if rows >= 2 {
@@ -377,7 +377,7 @@ priv fn costream_session_batch(
     tap_layers: [u32; 3],
     n_taps: u32,
 ) -> (StepMetrics, u64, u64) needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
-    cs_sess_m.with_try { mut pair =>
+    cs_sess_m.with { mut pair =>
         costream_batch_step_wave_addr(mut pair.sess, sh, mut pair.cm, ctrl, in_h, m, pos0, flags, tap_layers, n_taps)?
     }
 }
@@ -411,7 +411,7 @@ pub layer LiveCoStreamBackend(
         let use_pf = m >= 2u32 && pf_cap >= m
         let f_eff = if use_pf { flags | hexnpu_ir.HEX2_STEP_PREFILL } else { flags }
         let (sm, work_addr, n_f32) = if pf_full && use_pf {
-            cs_sess_m.with_try { mut pair =>
+            cs_sess_m.with { mut pair =>
                 cdsp_step_post_with_taps(mut pair.sess, in_h, m, pos0, f_eff, tap_layers, n_taps)?
                 cdsp_step_wait_addr(pair.sess, m)?
             }

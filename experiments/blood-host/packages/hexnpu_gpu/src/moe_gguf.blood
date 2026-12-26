@@ -1,7 +1,7 @@
 namespace hexnpu_gpu
 
-// Blood 0.0.19 exposes gguf.Info and cursors. Keep the bytes borrowed from
-// the caller's ReadMap and index only the metadata and tensor descriptors.
+// GGUF spans point into the caller's ReadMap. Borrow its bytes and index
+// only the metadata and tensor descriptors.
 pub struct GgufFile {
     pub info: gguf.Info,
     priv bytes: [u8],

@@ -1,15 +1,14 @@
 # HexEngine documentation
 
-This standalone Blood 0.0.19 package builds six static pages. The generator needs the two PNGs from the repository’s `assets/` directory. It never loads an inference backend or opens a DSP session.
+This standalone Blood 0.0.23 package builds six static pages. The generator needs the two PNGs from the repository’s `assets/` directory. It never loads an inference backend or opens a DSP session.
 
 ## Build and preview
 
-Install [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19) with its matching `std-store` and Clang 16 or later. From the repository root, run the following commands in one shell.
+Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) with its matching `std-store` and Clang 16 or later. From the repository root, run the following commands in one shell.
 
 ```sh
 cd docs
 export PATH="$HOME/.blood/bin:$PATH"
-export XDG_CACHE_HOME="$PWD/.blood/cache"
 blood pkg fetch
 blood run hexengine_docs.main
 ```
@@ -34,7 +33,7 @@ The pages work without JavaScript, external fonts or a CDN. The browser’s nati
 | [Safety, benchmarks and credits](content/safety-and-credits.md) | `safety-and-credits.html` |
 
 - Keep navigation labels, order, icons and descriptions in [src/pages.blood](src/pages.blood). The generator fills the overview’s `<!-- directory -->` marker and builds the page outline from level-two headings. Check fragment links after renaming headings.
-- [src/render.blood](src/render.blood) uses official `pkg/md` in document mode for tables, lists, fenced code and unique heading IDs. The dependency lock also pins `pkg/ansi`. Document mode keeps SVG titles that the strict GFM tag filter escapes. Raw HTML is enabled for trusted repository content only.
+- [src/render.blood](src/render.blood) uses official `pkg/md` in document mode for tables, lists, fenced code and unique heading IDs. The dependency lock also pins `pkg/ansi` and `pkg/html`. Document mode keeps SVG titles that the strict GFM tag filter escapes. Raw HTML is enabled for trusted repository content only.
 - Keep each SVG inside its Markdown figure with a `viewBox`, accessible title and description. [static/style.css](static/style.css) repositions the labeled groups for narrow containers. Inspect both sizes when changing a diagram.
 - Check measurements against the [project README](../README.md) and CLI examples against the [server source](../experiments/blood-host/packages/hexnpu_serve/src/). Keep per-stream results separate from totals and host RSS separate from device allocations.
 
@@ -50,7 +49,7 @@ blood run hexengine_docs.main
 
 Tests cover escaping, Markdown, navigation, SVG labels, asset copies and local links including fragments. The integration test builds a complete site in a temporary directory and releases it on exit.
 
-Blood 0.0.19 also lints third-party source. Its `large_copy_struct` rule flags the official renderer’s static `md.Entities` table. [blood-lint.json](blood-lint.json) allows that single rule for the package. CI separately checks `src/` with the configuration removed, so the rule still applies to every generator and test definition in CI.
+CI requires zero lint findings across the package and checks `src/` for dead and test-only definitions. Blood 0.0.23 delegates named Markdown entities to `pkg/html`, so the generator needs no lint exceptions.
 
 ## Publish
 

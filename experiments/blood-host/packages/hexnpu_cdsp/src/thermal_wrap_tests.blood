@@ -1,11 +1,7 @@
 namespace hexnpu_cdsp
 
-// Deterministic `MemFs` + `SimClock` + `MockComputeBackend` proof for `ThermalWrap`!
-// Runs in <1 ms virtual time and verifies smooth Surf/Guard throttling + hysteresis
-// with ZERO CDSP restart.
-
-test "verify: ThermalWrap throttles via MemFs + SimClock with zero backend restart" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+test "verify: ThermalWrap throttles in virtual time without restarting the backend" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         let root = "/sys/class/thermal"
         std.sys.Fs.make_dir_all("${root}/thermal_zone0")?
         std.sys.Fs.make_dir_all("${root}/thermal_zone1")?
@@ -67,7 +63,7 @@ test "verify: ThermalWrap throttles via MemFs + SimClock with zero backend resta
 }
 
 test "prefill pauses hot CPU chunks, bounds sustained overheating and resumes after cooldown" {
-    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         let zone = "/sys/class/thermal/thermal_zone0"
         std.sys.Fs.make_dir_all(zone)?
         std.sys.write_text("$zone/type", "cpu-2-1-0-thermal")?
@@ -85,5 +81,6 @@ test "prefill pauses hot CPU chunks, bounds sustained overheating and resumes af
         std.sys.write_text("$zone/temp", "68000")?
         prefill_check_temperature(mut mon)?
         assert mon.state == .Cool && mon.total_backoff_ms == 15100
+        assert std.sys.Clock.now() - start == mon.total_backoff_ms * 1_000_000
     }
 }

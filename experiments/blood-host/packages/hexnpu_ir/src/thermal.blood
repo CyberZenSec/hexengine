@@ -5,7 +5,7 @@ namespace hexnpu_ir
 //   - Protects Snapdragon X2 Elite silicon (<75 °C NPU, <85 °C CPU, <68 °C GPU)
 //     via smooth step-level backoff + worker caps with ZERO CDSP teardown/restart.
 //   - Composed at runtime via `ThermalWrap` (`ComputeBackend` wrapping layer) and
-//     verified deterministically via `pkg/verify` + `MemFs` + `SimClock`.
+//     verified deterministically via `pkg/verify` + `MemFs` + `Clock.Test`.
 // ============================================================================
 
 @derive(Copy, std.Eq, std.Show)

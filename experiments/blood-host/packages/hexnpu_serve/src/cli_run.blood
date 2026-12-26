@@ -47,29 +47,39 @@ priv fn dir_safetensors_bytes(dir: str) -> u64 needs { std.sys.Fs } {
     total
 }
 
-priv fn run_plan_moe_cli(raw_arg: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
-    let path = resolve_cli_model_path(raw_arg)
-    let gmap = try { std.os.mmap_ro(path)? } catch {
-        std.os.Errno { code } => {
-            write_line("Error: failed to mmap '${path}' (errno=${code})\n")
-            return 1u8
-        }
-    }
-    let gbytes = gmap.view_of()
-    let out: Result<str, str> = match hexnpu_gpu.inspect_moe_gguf(gbytes, gbytes.len()) {
-        .Ok(gf) => match hexnpu_gpu.parse_moe_gguf_spec(gf) {
-            .Ok(spec) => match hexnpu_gpu.plan_moe_memory(spec, gf) {
-                .Ok(plan) => .Ok(hexnpu_gpu.format_moe_plan(spec, plan))
-                .Err(e) => .Err(e)
+priv fn run_list(opts: ListArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let models = discover_local_models(opts.dirs)
+    write_line(if opts.json { "${format_models_json(models)}\n" } else { format_models_table(models) })
+    0
+}
+
+priv fn run_pull(opts: PullArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let dest = opts.dir.clone() ?? default_pull_dest_dir()
+    match pull_hf_gguf(opts.repo, opts.filename, dest) {
+        .Ok(saved) => {
+            if opts.json {
+                let report = PullReport { repo: opts.repo.clone(), filename: opts.filename.clone(), saved }
+                write_line("${std.json.encode(report)}\n")
+            } else {
+                write_line("Pulled $saved\n")
             }
-            .Err(e) => .Err(e)
+            0u8
         }
-        .Err(e) => .Err(e)
+        .Err(msg) => cli_error(msg, opts.json, "pull_failed", "Check owner/repo, the .gguf filename and write access to $dest")
     }
+}
+
+priv fn run_plan_moe_cli(opts: PlanMoeArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let path = resolve_cli_model_path(opts.model)
+    let hint = "Use hexnpu list --json to choose a readable MoE GGUF"
+    let gmap = std.os.mmap_ro(path) catch {
+        std.os.Errno { code } => return cli_error("Cannot map '$path' (errno=$code)", opts.json, "model_unreadable", hint)
+    }
+    let out = plan_moe_summary(path, gmap.view_of(), opts.json)
     let _ = hexnpu_cdsp.close_readmap_checked(move gmap)
     match out {
-        .Ok(summary) => { write_line("${summary}\n"); 0u8 }
-        .Err(msg) => { write_line("Error: ${msg}\n"); 1u8 }
+        .Ok(summary) => { write_line("$summary\n"); 0u8 }
+        .Err(msg) => cli_error(msg, opts.json, "plan_failed", hint)
     }
 }
 
@@ -150,11 +160,17 @@ priv fn run_embed_cli_texts(
     model_path: str,
     texts: [str],
     use_last: bool,
+    json: bool = false,
 ) -> u8 needs { std.sys.Stdio, std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
     match embed_texts_from_gguf_file(model_path, texts, use_last) {
         .Ok((vectors, total_tokens)) => {
             let pool_name = if use_last { "last" } else { "mean" }
             let dim = if vectors.len() > 0u64 { vectors[0].len() } else { 0u64 }
+            if json {
+                let report = EmbedReport { model: model_path.clone(), pooling: pool_name, dim, total_tokens, embeddings: vectors }
+                write_line("${std.json.encode(report)}\n")
+                return 0
+            }
             write_line("Model: ${model_path} | dim=${dim} | tokens=${total_tokens} | pooling=${pool_name}\n")
             for idx in 0..vectors.len() {
                 let norm = vec_l2_norm_f64(vectors[idx])
@@ -166,10 +182,7 @@ priv fn run_embed_cli_texts(
             }
             0u8
         }
-        .Err(msg) => {
-            write_line("Error: ${msg}\n")
-            1u8
-        }
+        .Err(msg) => cli_error(msg, json, "embed_failed", "Use hexnpu list --json to choose a GGUF with tokenizer and token embeddings")
     }
 }
 
@@ -371,8 +384,26 @@ priv fn execute_run(
     run_npu(opts, compile) catch { e => backend_error(e, false) }
 }
 
-priv fn cli_error(msg: str) -> u8 needs { std.sys.Stdio } {
+priv fn cli_error(
+    msg: str, json: bool = false, code: str = "usage", hint: str = "Run hexnpu help to check the command and its arguments",
+) -> u8 needs { std.sys.Stdio } {
+    if json {
+        // The derived parser appends terminal usage and a help footer.
+        let error = if code == "usage" && msg.starts_with("error: ") {
+            msg[7..(msg.find("\n\n") ?? msg.len())].trim()
+        } else { msg.clone() }
+        let failure = CliFailure { code: code.clone(), error, hint: hint.clone() }
+        write_line("${std.json.encode(failure)}\n")
+        return 1
+    }
     if msg.starts_with("Usage:") || msg.starts_with("Use --cc") { write_line("$msg\n") }
     else { write_line("Error: $msg\n") }
     1
+}
+
+priv fn parse_cli(args: Vec<str>) -> Result<Command, u8> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match parse_command(args) {
+        .Err(msg) => .Err(cli_error(msg, args.contains("--json")))
+        .Ok(command) => .Ok(command)
+    }
 }

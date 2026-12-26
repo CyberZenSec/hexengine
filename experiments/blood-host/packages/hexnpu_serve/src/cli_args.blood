@@ -57,6 +57,7 @@ priv struct RunArgs {
 }
 
 @derive(cli.Command)
+@cli.Command(name: "hexnpu doctor")
 priv struct DoctorArgs {
     @cli.Command(positional: true) model: Option<str>,
     json: bool,
@@ -64,10 +65,32 @@ priv struct DoctorArgs {
 }
 
 @derive(cli.Command)
+@cli.Command(name: "hexnpu status")
+priv struct StatusArgs {
+    json: bool,
+    state_file: Option<str>,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "hexnpu list")
+priv struct ListArgs {
+    @cli.Command(positional: true) dirs: Vec<str>,
+    json: bool,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "hexnpu plan-moe")
+priv struct PlanMoeArgs {
+    @cli.Command(positional: true) model: str,
+    json: bool,
+}
+
+@derive(cli.Command)
 priv struct PullArgs {
     @cli.Command(positional: true) repo: str,
     @cli.Command(positional: true) filename: str,
     @cli.Command(last_wins: true) dir: Option<str>,
+    json: bool,
 }
 
 @derive(cli.Command)
@@ -75,6 +98,7 @@ priv struct EmbedArgs {
     @cli.Command(positional: true) model: str,
     @cli.Command(positional: true, allow_hyphen_values: true) texts: Vec<str>,
     @cli.Command(last_wins: true, default: "mean") pooling: str,
+    json: bool,
 }
 
 @derive(cli.Command)
@@ -415,10 +439,11 @@ priv fn parse_run(args: [str]) -> Result<RunOptions, str> needs { std.sys.Fs, st
 priv enum Command {
     Help,
     Doctor(DoctorArgs),
-    List(Vec<str>),
+    Status(StatusArgs),
+    List(ListArgs),
     Pull(PullArgs),
     Embed(EmbedArgs),
-    PlanMoe(str),
+    PlanMoe(PlanMoeArgs),
     PlanSafetensors(str),
     PlanBatch(str, u16),
     Run(RunOptions),
@@ -439,21 +464,48 @@ priv fn parse_plan(args: Vec<str>) -> Result<Command, str> {
 
 priv fn parse_command(args: Vec<str>) -> Result<Command, str> needs { std.sys.Fs, std.sys.Env } {
     if args.is_empty() { return .Ok(.Run(parse_run([])?)) }
+    if !args.contains("--json") { return parse_words(args) }
+    // Reserve --json before parsing values. Otherwise a missing --dir or
+    // --state-file consumes it as a literal path and silences JSON errors.
+    let words: Vec<str> = []
+    for word in args {
+        if word == "--json" { continue }
+        words.push(word.clone())
+        if words.len() == 1 { words.push("--json") }
+    }
+    if words.is_empty() || !(words[0] is "doctor" | "status" | "list" | "pull" | "plan-moe" | "embed") {
+        return .Err("Expected doctor, status, list, pull, plan-moe or embed with --json")
+    }
+    parse_words(words)
+}
+
+priv fn parse_words(args: Vec<str>) -> Result<Command, str> needs { std.sys.Fs, std.sys.Env } {
     match args[0] {
+        "status" => {
+            let opts = cli.parse<StatusArgs>(args.slice(1, args.len())) catch { e => return .Err(e.message) }
+            if opts.state_file is .Some(path) && (path.is_empty() || path.starts_with("--")) {
+                return .Err("--state-file requires a path")
+            }
+            .Ok(.Status(opts))
+        }
+        "list" => {
+            let opts = cli.parse<ListArgs>(args.slice(1, args.len())) catch { e => return .Err(e.message) }
+            .Ok(.List(opts))
+        }
         "help" | "--help" | "-h" => .Ok(.Help)
         "doctor" => {
             let doctor = cli.parse<DoctorArgs>(args.slice(1, args.len())) catch { e => return .Err(e.message) }
             if doctor.ctx == 0 { return .Err("--ctx requires a positive token count") }
             .Ok(.Doctor(doctor))
         }
-        "plan-safetensors" | "plan-batch" => parse_plan(args)
         "plan-moe" => {
-            if args.len() < 2 { return .Err("Usage: hexnpu_blood plan-moe <model.gguf|alias>") }
-            .Ok(.PlanMoe(args[1].clone()))
+            let opts = cli.parse<PlanMoeArgs>(args.slice(1, args.len())) catch { e => return .Err(e.message) }
+            if opts.model.is_empty() { return .Err("plan-moe requires a model path or name") }
+            .Ok(.PlanMoe(opts))
         }
-        "list" => .Ok(.List(args.slice(1, args.len())))
         "pull" => {
-            if args.len() < 3 { return .Err("Usage: hexnpu_blood pull <owner/repo> <filename.gguf> [--dir <dest>]") }
+            let usage = "Usage: hexnpu pull <owner/repo> <filename.gguf> [--dir path] [--json]"
+            if args.len() < 3 { return .Err(usage) }
             let pull = cli.parse<PullArgs>(args.slice(1, args.len())) catch {
                 e => {
                     if e.kind is .Error { err } {
@@ -464,14 +516,16 @@ priv fn parse_command(args: Vec<str>) -> Result<Command, str> needs { std.sys.Fs
                             _ => ()
                         }
                     }
-                    return .Err("Usage: hexnpu_blood pull <owner/repo> <filename.gguf> [--dir <dest>]")
+                    return .Err(usage)
                 }
             }
-            if pull.dir is .Some(dir) && dir.is_empty() { return .Err("--dir requires a destination directory") }
+            if pull.dir is .Some(dir) && (dir.is_empty() || dir.starts_with("--")) {
+                return .Err("--dir requires a destination directory")
+            }
             .Ok(.Pull(pull))
         }
         "embed" => {
-            let usage = "Usage: hexnpu_blood embed <model.gguf|alias> <text1> [text2] [--pooling mean|last]"
+            let usage = "Usage: hexnpu embed <model> <text> [text...] [--pooling mean|last] [--json]"
             if args[args.len() - 1] == "--pooling" { return .Err("--pooling requires a value (mean or last)") }
             let embed = cli.parse<EmbedArgs>(args.slice(1, args.len())) catch { cli.Usage { .. } => return .Err(usage) }
             if embed.model.is_empty() || embed.texts.is_empty() { return .Err(usage) }
@@ -480,6 +534,7 @@ priv fn parse_command(args: Vec<str>) -> Result<Command, str> needs { std.sys.Fs
             }
             .Ok(.Embed(embed))
         }
+        "plan-safetensors" | "plan-batch" => parse_plan(args)
         _ => .Ok(.Run(parse_run(args)?))
     }
 }
@@ -488,17 +543,22 @@ priv const HELP: str = """
     Usage: hexnpu <command> [options]
 
       doctor [model.gguf] [--json] [--ctx N]
+      status [--json] [--state-file PATH]
       run <model> [prompt] [--n N] [--backend auto|npu|gpu]
       serve [model | --model path] [--host 127.0.0.1] [--port 8089] [--cc N]
             [--api-key-file path] [--alias id] [--no-model-switch] [--prefix-cache|--no-prefix-cache]
       transcribe <wav> [--asr-model model] [--lang code]
       transcribe <model> <wav> [--lang code]
-      list [model directories...]
-      pull <owner/repo> <filename.gguf> [--dir path]
-      embed <model> <text> [text...] [--pooling mean|last]
+      list [model directories...] [--json]
+      pull <owner/repo> <filename.gguf> [--dir path] [--json]
+      embed <model> <text> [text...] [--pooling mean|last] [--json]
       diagnose <model> [--ops] [--weight-audit]
-      plan-moe <model>
+      plan-moe <model> [--json]
       plan-safetensors <file|index|directory>
       plan-batch <trace.json> [--cc N]
       help
+
+    --json writes one JSON object to stdout, including on errors.
+    status checks the local PID and exits 1 if the server is absent or stale.
+    Set HEXENGINE_STATE_FILE to override the state path for serve and status.
     """

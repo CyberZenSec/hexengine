@@ -2,6 +2,7 @@ namespace hexnpu_serve
 
 pub linear struct ServerRuntime {
     priv cohere: CoherePaths,
+    priv state_file: Option<StateFile> = .None,
     pub has_llm: bool,
     pub gguf_path: str,
     pub asr_gguf_path: str,
@@ -203,6 +204,7 @@ priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64) needs { std.sys
     clear_all_kv_state(mut rt)
     let eng = hexnpu_cdsp.active_engine_open(rt.slot, rt.gguf_path, rt.cache_root, rt.compile_opts.for_arch(rt.tok.arch))?
     rt.active_eng.push_linear(move eng)
+    refresh_state(rt)
     if rt.idle_releases > 0u64 {
         rt.idle_resumes += 1u64
         server_log("[hexnpu-server] Resumed CDSP session from idle (resume #${rt.idle_resumes})\n")
@@ -238,6 +240,7 @@ priv fn server_ensure_asr_active(
     let asr_eng = hexnpu_cdsp.active_asr_open_policy(rt.slot, target_path, rt.compile_opts.kv_fmt, rt.asr_policy)?
     rt.asr_gguf_path = target_path
     rt.active_asr.push_linear(move asr_eng)
+    refresh_state(rt)
     if rt.idle_releases > 0u64 {
         rt.idle_resumes += 1u64
         server_log("[hexnpu-server] Resumed ASR CDSP session from idle (resume #${rt.idle_resumes})\n")
@@ -374,6 +377,7 @@ priv fn server_switch_model(
     rt.gguf_path = full_path
     rt.compile_opts = chosen_opts
     rt.last_activity_ms = now_ms
+    refresh_state(rt)
     server_log("[hexnpu-server] Switched active model -> ${rt.model_name} (ctx=${chosen_opts.ctx_len})\n")
     .Ok(rt.model_name.clone())
 }

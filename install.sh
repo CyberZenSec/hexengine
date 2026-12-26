@@ -58,6 +58,9 @@ install_file() (
 
 mkdir -p "$PREFIX/bin" "$dest"
 install_file bin/hexnpu 755
+if [ -f "$skels/SKILL.md" ]; then
+    install_file share/hexengine/SKILL.md 644
+fi
 if [ -f "$src/lib/libhexengine.so" ] && [ -f "$src/include/hexengine.h" ]; then
     mkdir -p "$PREFIX/lib" "$PREFIX/include"
     install_file lib/libhexengine.so 755

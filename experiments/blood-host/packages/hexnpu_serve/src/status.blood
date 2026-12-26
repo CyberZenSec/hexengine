@@ -1,0 +1,96 @@
+namespace hexnpu_serve
+
+priv const START_HINT: str = "Start the server with: hexnpu serve <model.gguf>"
+
+@derive(std.Json)
+priv struct StatusReport {
+    ok: bool = false,
+    running: bool = false,
+    stale_state: bool = false,
+    pid: u32 = 0,
+    host: str = "",
+    port: u16 = 0,
+    base_url: str = "",
+    model: str = "",
+    alias: str = "",
+    backend: str = "",
+    ctx: u32 = 0,
+    state_file: str,
+    endpoints: Vec<str> = [],
+    hint: str = START_HINT,
+    @std.Json(omit_empty: true) code: str = "",
+    @std.Json(omit_empty: true) error: str = "",
+}
+
+// Keep liveness separate from interpreting the record. No HTTP or CDSP probe.
+priv fn status_from_record(path: str, record: ServerStateRecord, pid_alive: bool) -> StatusReport {
+    let running = record.pid != 0 && pid_alive
+    StatusReport {
+        ok: running, running, stale_state: !running, pid: record.pid, host: record.host.clone(),
+        port: record.port, base_url: record.base_url.clone(), model: record.model.clone(),
+        alias: record.alias.clone(), backend: record.backend.clone(), ctx: record.ctx,
+        state_file: path.clone(), endpoints: record.endpoints.clone(),
+        hint: if running { "" } else { START_HINT },
+        code: if running { "" } else { "stale_state" },
+        error: if running { "" } else { "Server PID ${record.pid} is no longer running" },
+    }
+}
+
+priv fn invalid_state(path: str) -> StatusReport {
+    StatusReport {
+        state_file: path.clone(), stale_state: true, code: "invalid_state",
+        error: "Invalid or unsupported server state",
+        hint: "Check --state-file and the hexnpu version. $START_HINT",
+    }
+}
+
+priv fn server_status(path: str) -> StatusReport needs { std.sys.Fs } {
+    if path.is_empty() {
+        return StatusReport {
+            state_file: "", code: "state_path_missing", error: "No state directory configured",
+            hint: "Set HEXENGINE_STATE_FILE for both serve and status. $START_HINT",
+        }
+    }
+    let record = read_state(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return StatusReport {
+            state_file: path.clone(), code: "not_running", error: "No server state file found",
+        }
+        std.sys.IoError { .. } => return StatusReport {
+            state_file: path.clone(), code: "state_unreadable", error: "Cannot read server state",
+            hint: "Check read permissions or pass --state-file PATH",
+        }
+        std.json.Bad { .. } => return invalid_state(path)
+    }
+    if record.schema_version != STATE_SCHEMA_VERSION || record.port == 0 || record.host.is_empty() ||
+        record.base_url.is_empty() { return invalid_state(path) }
+    let alive = std.sys.Fs.exists("/proc/${record.pid}") catch {
+        std.sys.IoError { .. } => return StatusReport {
+            state_file: path.clone(), pid: record.pid, host: record.host.clone(), port: record.port,
+            base_url: record.base_url.clone(), model: record.model.clone(), alias: record.alias.clone(),
+            backend: record.backend.clone(), ctx: record.ctx, endpoints: record.endpoints.clone(),
+            code: "pid_unreadable", error: "Cannot check the server PID",
+            hint: "Check access to /proc/${record.pid} and verify the server with GET /health",
+        }
+    }
+    status_from_record(path, record, alive)
+}
+
+priv fn format_status(report: StatusReport) -> str {
+    let state = if report.running { "running" } else if report.stale_state { "stale" } else { "not running" }
+    let out = "Status      $state\n"
+    if report.pid != 0 {
+        out.push("PID         ${report.pid}\nBase URL    ${table_cell(report.base_url)}\n")
+        out.push("Model       ${table_cell(report.model)}\n")
+        if !report.alias.is_empty() { out.push("Alias       ${table_cell(report.alias)}\n") }
+        out.push("Backend     ${table_cell(report.backend)}\nContext     ${report.ctx}\n")
+    }
+    out.push("State file  ${table_cell(report.state_file)}\n")
+    if !report.running { out.push("${report.error}. ${report.hint}\n") }
+    out
+}
+
+priv fn run_status(opts: StatusArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let report = server_status(opts.state_file.clone() ?? state_file_path())
+    write_line(if opts.json { "${std.json.encode(report)}\n" } else { format_status(report) })
+    if report.running { 0 } else { 1 }
+}

@@ -3,22 +3,16 @@ namespace hexnpu_serve
 // Keep main as the single build entry in this file.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args = std.os.args()
-        match parse_command(args) {
-            .Err(msg) => cli_error(msg)
+        match parse_cli(std.os.args()) {
+            .Err(code) => code
             .Ok(.Help) => { write_line("$HELP\n"); 0u8 }
+            .Ok(.Status(opts)) => run_status(opts)
             .Ok(.Doctor(opts)) => provide { hexnpu_cdsp.Runtime } { run_doctor(opts) }
-            .Ok(.List(dirs)) => { write_line(format_models_table(discover_local_models(dirs))); 0u8 }
-            .Ok(.Pull(pull)) => {
-                let dest = pull.dir.clone() ?? default_pull_dest_dir()
-                match pull_hf_gguf(pull.repo, pull.filename, dest) {
-                    .Ok(saved) => { write_line("Pulled $saved\n"); 0u8 }
-                    .Err(msg) => cli_error(msg)
-                }
-            }
-            .Ok(.PlanMoe(model)) => provide { std.os.Libc } { run_plan_moe_cli(model) }
-            .Ok(.Embed(embed)) => provide { std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
-                run_embed_cli_texts(resolve_cli_model_path(embed.model), embed.texts, embed.pooling != "mean")
+            .Ok(.List(opts)) => run_list(opts)
+            .Ok(.Pull(opts)) => run_pull(opts)
+            .Ok(.PlanMoe(opts)) => provide { std.os.Libc } { run_plan_moe_cli(opts) }
+            .Ok(.Embed(opts)) => provide { std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
+                run_embed_cli_texts(resolve_cli_model_path(opts.model), opts.texts, opts.pooling != "mean", opts.json)
             }
             .Ok(.Run(opts)) => provide { std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
                 execute_run(opts.clone())

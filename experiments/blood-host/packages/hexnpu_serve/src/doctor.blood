@@ -2,6 +2,10 @@ namespace hexnpu_serve
 
 @derive(std.Json)
 priv struct DoctorReport {
+    ok: bool,
+    @std.Json(omit_empty: true) code: str = "",
+    @std.Json(omit_empty: true) error: str = "",
+    @std.Json(omit_empty: true) hint: str = "",
     ready: bool,
     soc_id: str,
     chip_id: str,
@@ -67,11 +71,23 @@ priv fn doctor_report(
         }
         .Some(fit)
     } else { .None }
-    DoctorReport {
-        ready, soc_id, chip_id, machine, family: soc_field("family"), sku, fastrpc,
+    let report = DoctorReport {
+        ok: ready, ready, soc_id, chip_id, machine, family: soc_field("family"), sku, fastrpc,
         total_ram_mib: hexnpu_ir.parse_meminfo_kb(mem, "MemTotal") / 1024, avail_ram_mib: avail / 1024,
         npu_c: temp.npu_c, cpu_c: temp.cpu_c, gpu_c: temp.gpu_c, ctx: args.ctx, model_fit,
     }
+    if !ready {
+        if report.model_fit is .Some(fit) {
+            report.code = if fit.verdict == .InvalidModel { "invalid_model" } else { "model_not_ready" }
+            report.error = fit.reason.clone()
+            report.hint = "Run hexnpu list --json to choose a local model and check --ctx"
+        } else {
+            report.code = "hardware_not_ready"
+            report.error = "CDSP could not be opened"
+            report.hint = "Check FastRPC permissions, libcdsprpc and the DSP skeleton with hexnpu doctor"
+        }
+    }
+    report
 }
 
 priv fn temperature(c: i32) -> str {

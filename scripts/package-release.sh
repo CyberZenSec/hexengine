@@ -28,6 +28,7 @@ mkdir -p "$stage"/{bin,lib,include,share/hexengine} "$root/dist"
 install -m 755 "$bin" "$stage/bin/hexnpu"
 install -m 755 "$lib" "$stage/lib/"
 install -m 644 "$header" "$stage/include/"
+install -m 644 "$root/skills/hexengine/SKILL.md" "$stage/share/hexengine/SKILL.md"
 install -m 644 "$dsp/libhex2_skel.so" "$stage/share/hexengine/"
 if [[ -f "$dsp/libhex2_skel_v79.so" ]]; then
     install -m 644 "$dsp/libhex2_skel_v79.so" "$stage/share/hexengine/"

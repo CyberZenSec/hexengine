@@ -1,0 +1,115 @@
+namespace hexnpu_serve
+
+priv const STATE_SCHEMA_VERSION: u32 = 1
+
+@derive(std.Json)
+priv struct ServerStateRecord {
+    schema_version: u32,
+    pid: u32,
+    host: str,
+    port: u16,
+    base_url: str,
+    model: str,
+    alias: str,
+    backend: str,
+    ctx: u32,
+    started_unix_s: i64,
+    endpoints: Vec<str>,
+}
+
+priv fn state_file_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HEXENGINE_STATE_FILE") is .Some(path) { return path }
+    let relative = "hexengine/state.json"
+    if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(root) { return std.path.join(root, relative) }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) { return std.path.join(home, ".local/state/$relative") }
+    if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(root) { return std.path.join(root, relative) }
+    ""
+}
+
+priv fn read_state(path: str) -> ServerStateRecord needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576)?
+    std.json.decode_bytes<ServerStateRecord>(bytes)?
+}
+
+priv fn active_model_info(rt: ServerRuntime) -> (str, str) {
+    if !rt.has_llm || !rt.active_asr.is_empty() { return (model_display_name(rt.asr_gguf_path), "asr-npu") }
+    (model_display_name(rt.gguf_path), "npu")
+}
+
+// The bind address can be a wildcard. Give local clients a connectable URL.
+priv fn server_record(
+    rt: ServerRuntime, host: str, port: u16, pid: u32, started_unix_s: i64,
+) -> ServerStateRecord {
+    let local = if host == "0.0.0.0" { "127.0.0.1" } else { host.clone() }
+    let endpoints: Vec<str> = []
+    for (_, path, _) in server_routes() { endpoints.push(path.clone()) }
+    let (model, backend) = active_model_info(rt)
+    ServerStateRecord {
+        schema_version: STATE_SCHEMA_VERSION, pid, host: host.clone(), port, base_url: "http://$local:$port",
+        model, alias: if rt.aliased { rt.model_name.clone() } else { "" },
+        backend, ctx: rt.compile_opts.ctx_len, started_unix_s, endpoints,
+    }
+}
+
+priv struct StateFile {
+    path: str,
+    pid: u32,
+}
+
+// A sibling lock serializes publication with the ownership check and rename
+// or unlink. Locking state.json itself would lock the old inode after a rename.
+priv fn publish_state(path: str, record: ServerStateRecord) -> Option<StateFile> needs { std.sys.Fs, std.sys.Stdio } {
+    if path.is_empty() {
+        std.sys.Stdio.eprintln("[hexnpu-server] warning: no state directory. Set HEXENGINE_STATE_FILE for discovery")
+        return .None
+    }
+    let dir = std.path.parent(path) ?? ""
+    try {
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.with_lock("$path.lock", .ExclusiveNonBlocking) {
+            std.sys.Fs.write_atomic(path, std.json.encode(record))?
+        }?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("[hexnpu-server] warning: cannot write $path. Set HEXENGINE_STATE_FILE to a writable path")
+            return .None
+        }
+    }
+    .Some(StateFile { path: path.clone(), pid: record.pid })
+}
+
+priv fn owned_state(file: StateFile) -> Option<ServerStateRecord> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let record = read_state(file.path) catch {
+        std.sys.IoError { kind: .NotFound, .. } | std.json.Bad { .. } => return .None
+        e => fail e
+    }
+    if record.pid != file.pid || record.schema_version != STATE_SCHEMA_VERSION { return .None }
+    .Some(record)
+}
+
+priv fn update_state(file: StateFile, model: str, backend: str, ctx: u32) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.with_lock("${file.path}.lock", .ExclusiveNonBlocking) {
+        let .Some(record) = owned_state(file)? else { return }
+        if record.model == model && record.ctx == ctx && record.backend == backend { return }
+        record.model = model.clone()
+        record.backend = backend.clone()
+        record.ctx = ctx
+        std.sys.Fs.write_atomic(file.path, std.json.encode(record))?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("[hexnpu-server] warning: cannot update ${file.path}")
+    }
+}
+
+priv fn refresh_state(rt: ServerRuntime) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(file) = rt.state_file else { return }
+    let (model, backend) = active_model_info(rt)
+    update_state(file, model, backend, rt.compile_opts.ctx_len)
+}
+
+priv fn remove_state(file: StateFile) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.with_lock("${file.path}.lock", .ExclusiveNonBlocking) {
+        if owned_state(file)?.is_some() { std.sys.Fs.remove(file.path)? }
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("[hexnpu-server] warning: cannot remove ${file.path}")
+    }
+}

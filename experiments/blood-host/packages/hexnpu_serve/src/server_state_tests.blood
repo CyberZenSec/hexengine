@@ -1,0 +1,198 @@
+namespace hexnpu_serve
+
+priv fn sample_state(pid: u32) -> ServerStateRecord {
+    ServerStateRecord {
+        schema_version: 1, pid, host: "127.0.0.1", port: 8089, base_url: "http://127.0.0.1:8089",
+        model: "demo", alias: "local", backend: "npu", ctx: 4096, started_unix_s: 123456,
+        endpoints: ["/health", "/v1/models"],
+    }
+}
+
+test "state discovery respects override, XDG, HOME and LOCALAPPDATA in order" {
+    provide { std.sys.Env.Test } {
+        assert state_file_path().is_empty()
+        std.sys.Env.Test.set("LOCALAPPDATA", "/appdata")
+        assert state_file_path() == "/appdata/hexengine/state.json"
+        std.sys.Env.Test.set("HOME", "/user")
+        assert state_file_path() == "/user/.local/state/hexengine/state.json"
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/state")
+        assert state_file_path() == "/state/hexengine/state.json"
+        std.sys.Env.Test.set("HEXENGINE_STATE_FILE", "custom.json")
+        assert state_file_path() == "custom.json"
+        std.sys.Env.Test.set("HEXENGINE_STATE_FILE", "")
+        std.sys.Env.Test.set("XDG_STATE_HOME", "")
+        assert state_file_path() == "/user/.local/state/hexengine/state.json"
+    }
+}
+
+test "bound state advertises the real port, local URL, alias and registered API routes" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+        let rt = test_runtime(1, true, "local-chat", true)?
+        defer server_runtime_close(move rt)
+        rt.has_llm = true
+        rt.gguf_path = "/private/Model.GGUF"
+        let record = server_record(rt, "0.0.0.0", 4242, 17, 456)
+        assert record.host == "0.0.0.0" && record.port == 4242 && record.base_url == "http://127.0.0.1:4242"
+        assert record.model == "Model" && record.alias == "local-chat" && record.backend == "npu"
+        assert record.schema_version == 1 && record.pid == 17 && record.started_unix_s == 456 && record.ctx == 1024
+        assert record.endpoints.contains("/v1/models") && record.endpoints.contains("/v1/chat/completions")
+        assert record.endpoints.contains("/v1/audio/transcriptions") && record.endpoints.contains("/v1/embeddings")
+        assert record.endpoints.contains("/v1/messages") && record.endpoints.contains("/health")
+        assert !std.json.encode(record).contains("/private/")
+    }
+}
+
+test "state creates parents, updates ASR and chat with the chosen context and cleans up on shutdown" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+        let path = "/user/nested/state.json"
+        let rt = test_runtime(1, true, "managed")?
+        defer server_runtime_close(move rt)
+        rt.asr_gguf_path = "/models/speech.gguf"
+        let record = server_record(rt, "127.0.0.1", 8089, 12, 789)
+        let .Some(file) = publish_state(path, record) else { assert false; return }
+        assert read_state(path)?.model == "speech" && read_state(path)?.backend == "asr-npu"
+        rt.state_file = .Some(file.clone())
+        rt.has_llm = true
+        rt.gguf_path = "/models/chat.gguf"
+        rt.compile_opts.ctx_len = 2048
+        refresh_state(rt)
+        let chat = read_state(path)?
+        assert chat.model == "chat" && chat.backend == "npu" && chat.ctx == 2048
+        assert chat.started_unix_s == 789 && chat.alias == "managed" && chat.pid == 12
+        update_state(file, "another", "asr-npu", 2048)
+        assert read_state(path)?.model == "another"
+        remove_state(file)
+        assert !std.sys.Fs.exists(path)?
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "an older PID cannot overwrite or remove the newer publication" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let path = "state.json"
+        let .Some(old) = publish_state(path, sample_state(21)) else { assert false; return }
+        let .Some(newer) = publish_state(path, sample_state(22)) else { assert false; return }
+        update_state(old, "other", "npu", 1000)
+        remove_state(old)
+        let saved = read_state(path)?
+        assert saved.pid == 22 && saved.model == "demo" && saved.ctx == 4096
+        std.sys.write_text(path, "unrelated")?
+        remove_state(newer)
+        assert std.sys.Fs.read_text(path)? == "unrelated"
+    }
+}
+
+// Fail at the rename boundary and verify that readers still see the old data.
+priv layer RejectStateRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(src: std.path.OsPath, dst: std.path.OsPath) fails { std.sys.IoError } {
+        let temp = src.to_str() ?? ""
+        let path = dst.to_str() ?? ""
+        assert path == "/runtime/state.json" && temp != path
+        assert (std.path.parent(temp) ?? "") == "/runtime"
+        assert (std.sys.Fs.read_text(path) ?? "").contains("demo")
+        assert (std.sys.Fs.read_text(temp) ?? "").contains("replacement")
+        fail std.sys.IoError { kind: .Denied, path }
+    }
+    ..
+}
+
+test "atomic rename failure preserves the old record and leaves no temporary file" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let path = "/runtime/state.json"
+        let .Some(file) = publish_state(path, sample_state(5)) else { assert false; return }
+        let before = std.sys.Fs.list("/runtime")?.len()
+        provide { RejectStateRename } {
+            update_state(file, "replacement", "npu", 2048)
+        }
+        assert read_state(path)?.model == "demo"
+        assert std.sys.Fs.list("/runtime")?.len() == before
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("warning")
+    }
+}
+
+test "a reader holding the previous state inode sees a complete snapshot across replacement" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hexengine_state_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "nested/state.json")
+        let .Some(file) = publish_state(path, sample_state(77)) else { assert false; return }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        update_state(file, "switched", "npu", 8192)
+        let old = std.sys.Fs.read_regular_bounded_fd(fd, 4096)?
+        assert std.json.decode_bytes<ServerStateRecord>(old)?.model == "demo"
+        let current = read_state(path)?
+        assert current.model == "switched" && current.ctx == 8192 && current.alias == "local"
+        remove_state(file)
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "unwritable state location only warns and disables discovery" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/blocked", "file")?
+        assert publish_state("/blocked/state.json", sample_state(9)).is_none()
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("HEXENGINE_STATE_FILE")
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+        assert std.sys.Fs.read_text("/blocked")? == "file"
+    }
+}
+
+test "status parses a state path and outputs one JSON object for a simulated live PID" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("HEXENGINE_STATE_FILE", "/other")
+        let path = "/server/state.json"
+        let .Ok(.Status(opts)) = parse_command(["status", "--state-file", path.clone(), "--json"]) else { assert false; return }
+        assert opts.json && opts.state_file is .Some(p) && p == path
+        assert publish_state(path, sample_state(42)).is_some()
+        std.sys.Fs.make_dir_all("/proc/42")?
+        assert run_status(opts) == 0
+        let json = std.sys.Stdio.Capture.stdout_text()?
+        let report = std.json.decode<StatusReport>(json)?
+        assert report.ok && report.running && !report.stale_state && report.pid == 42
+        assert report.host == "127.0.0.1" && report.port == 8089 && report.base_url == "http://127.0.0.1:8089"
+        assert report.state_file == path && report.model == "demo" && report.alias == "local"
+        assert report.backend == "npu" && report.ctx == 4096 && report.endpoints.contains("/v1/models")
+        assert report.hint.is_empty() && !json.contains("\"error\"")
+        let table = format_status(report)
+        assert table.contains("running") && table.contains(path) && table.contains("http://127.0.0.1:8089")
+    }
+}
+
+test "status missing and stale states exit one with actionable JSON and leave the file alone" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let path = "/run/state.json"
+        std.sys.Env.Test.set("HEXENGINE_STATE_FILE", path)
+        let .Ok(.Status(opts)) = parse_command(["status", "--json"]) else { assert false; return }
+        assert run_status(opts) == 1
+        let missing = std.json.decode<StatusReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !missing.ok && !missing.running && !missing.stale_state && missing.code == "not_running"
+        assert missing.pid == 0 && missing.state_file == path && missing.endpoints.is_empty()
+        assert missing.hint.contains("hexnpu serve") && format_status(missing).contains("not running")
+        assert !std.sys.Fs.exists("/run")?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert publish_state(path, sample_state(42)).is_some()
+        assert run_status(opts) == 1
+        let stale = std.json.decode<StatusReport>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert !stale.ok && !stale.running && stale.stale_state && stale.pid == 42
+        assert stale.code == "stale_state" && stale.error.contains("42") && stale.hint.contains("hexnpu serve")
+        assert stale.model == "demo" && std.sys.Fs.exists(path)?
+        assert status_from_record(path, sample_state(42), true).running
+        assert !status_from_record(path, sample_state(0), true).running
+    }
+}
+
+test "status rejects malformed or incompatible records even with a live PID" {
+    provide { std.sys.MemFs } {
+        let path = "/state.json"
+        std.sys.Fs.make_dir_all("/proc/42")?
+        for invalid in ["{", "{}", "{\"pid\":42}"] {
+            std.sys.write_text(path, invalid)?
+            assert server_status(path).code == "invalid_state"
+        }
+        let record = sample_state(42)
+        record.schema_version = 2
+        std.sys.write_text(path, std.json.encode(record))?
+        assert !server_status(path).running && server_status(path).code == "invalid_state"
+    }
+}

@@ -92,9 +92,9 @@ test "CLI verbs and flag spellings choose the same execution modes" {
 
 test "CLI planning, discovery, pull and embedding have separate operand rules" {
     provide { std.sys.Env.Empty, std.sys.MemFs } {
-        assert parse_command(["list"]) is .Ok(.List(dirs)) && dirs.is_empty()
-        assert parse_command(["list", "serve", "gguf"]) is .Ok(.List(dirs)) && dirs == ["serve", "gguf"]
-        assert parse_command(["plan-moe", "alias"]) is .Ok(.PlanMoe("alias"))
+        assert parse_command(["list"]) is .Ok(.List(l)) && l.dirs.is_empty() && !l.json
+        assert parse_command(["list", "serve", "gguf"]) is .Ok(.List(l)) && l.dirs == ["serve", "gguf"]
+        assert parse_command(["plan-moe", "alias"]) is .Ok(.PlanMoe(p)) && p.model == "alias" && !p.json
         assert parse_command(["plan-safetensors", "model"]) is .Ok(.PlanSafetensors("model"))
         assert parse_command(["plan-batch", "trace"]) is .Ok(.PlanBatch("trace", 1))
         assert parse_command(["plan-batch", "--cc", "4", "trace"]) is .Ok(.PlanBatch("trace", 4))

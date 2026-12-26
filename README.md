@@ -55,6 +55,11 @@ hexnpu serve Qwen3-8B --port 8080 --cc 4
 hexnpu transcribe cohere-nano audio.wav --lang en
 ```
 
+Use `hexnpu status --json` to find a running server's URL, active model and endpoints.
+`doctor`, `list`, `pull`, `plan-moe` and `embed` also accept `--json`.
+The installer puts the [HexEngine agent skill](skills/hexengine/SKILL.md) in
+`$PREFIX/share/hexengine/SKILL.md` (by default `~/.local/share/hexengine/SKILL.md`).
+
 For C or JNI, include `hexengine.h` and link `libhexengine.so` with `-lhexengine`.
 Pass the GGUF path and prompt as UTF-8 bytes with their lengths. Use `NULL` only with length zero.
 With a `uint8_t out[4096]` buffer, `n` is the byte count without a trailing NUL or a negative error code.

@@ -581,7 +581,6 @@ pub fn run_http_server(
     }
     let _ = warm_ok
 
-    let rt_s = std.sync.Shared.new_mutex(move rt)
     let tick_interval: u64 = if eff_cc > 1u16 { 4u64 } else { 1000u64 }
     let cfg = http.ServerConfig {
         addr: host.bits(),
@@ -593,6 +592,10 @@ pub fn run_http_server(
     match bind_res {
         .Ok((server, handle)) => {
             let bound_port = server.port()
+            let record = server_record(rt, host.text(), bound_port, std.os.current_pid(), std.time.wall_ns() / 1_000_000_000)
+            let state = publish_state(state_file_path(), record)
+            rt.state_file = state.clone()
+            let rt_s = std.sync.Shared.new_mutex(move rt)
             let auth = if api_key.is_empty() { "off" } else { "on" }
             server_log("[hexnpu-server] Listening on http://${host.text()}:$bound_port (auth=$auth, locked=$no_model_switch, cc=$eff_cc, idle=$idle_ms ms)\n")
             let _ = provide {
@@ -613,12 +616,12 @@ pub fn run_http_server(
                 }
             }
             handle.release()
+            drop_server_runtime_shared(move rt_s)
+            if state is .Some(file) { remove_state(file) }
         }
         .Err(_) => {
-            drop_server_runtime_shared(move rt_s)
+            server_runtime_close(move rt)
             fail hexnpu_cdsp.NpuError.OpenFailed { code: -98i32 }
         }
     }
-
-    drop_server_runtime_shared(move rt_s)
 }

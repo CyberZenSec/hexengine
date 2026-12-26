@@ -80,6 +80,19 @@ priv fn drop_exchange_state(
     drop_server_runtime_shared(move rt_s)
 }
 
+// Keep discovery in sync with the routes registered on the bound server.
+priv fn server_routes() -> Vec<(http.Method, str, u32)> {
+    [
+        (.Get, "/health", 1),
+        (.Get, "/v1/models", 2),
+        (.Post, "/v1/chat/completions", 3),
+        (.Post, "/v1/messages", 4),
+        (.Post, "/v1/models/load", 5),
+        (.Post, "/v1/audio/transcriptions", 6),
+        (.Post, "/v1/embeddings", 7),
+    ]
+}
+
 pub layer HexEngineHttpExchange(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
     move api_key: str,
@@ -87,13 +100,7 @@ pub layer HexEngineHttpExchange(
 ): http.Exchange needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, hexnpu_cdsp.Runtime } {
     defer drop_exchange_state(move rt_s, move wake_h)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Get, "/health", 1u32)?
-        b.add(http.Method.Get, "/v1/models", 2u32)?
-        b.add(http.Method.Post, "/v1/chat/completions", 3u32)?
-        b.add(http.Method.Post, "/v1/messages", 4u32)?
-        b.add(http.Method.Post, "/v1/models/load", 5u32)?
-        b.add(http.Method.Post, "/v1/audio/transcriptions", 6u32)?
-        b.add(http.Method.Post, "/v1/embeddings", 7u32)?
+        for (method, path, id) in server_routes() { b.add(method, path, id)? }
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {

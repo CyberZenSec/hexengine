@@ -1,0 +1,100 @@
+namespace hexnpu_serve
+
+@derive(std.Json)
+priv struct CliFailure {
+    ok: bool = false,
+    code: str,
+    error: str,
+    hint: str,
+}
+
+@derive(std.Json)
+priv struct ListedModel {
+    name: str,
+    path: str,
+    size_bytes: u64,
+    size_mib: f64,
+    arch: str,
+    family: str,
+    kind: str,
+    backend_hint: str,
+}
+
+@derive(std.Json)
+priv struct ListReport {
+    ok: bool = true,
+    models: Vec<ListedModel>,
+}
+
+priv fn format_models_json(models: [DiscoveredModel]) -> str {
+    let entries: Vec<ListedModel> = Vec.with_capacity(models.len())
+    for m in models {
+        let family = if m.kind == "embedding" || m.arch is "nomic-bert" | "bert" | "jina-bert-v2" {
+            "Embedding"
+        } else if m.arch.is_empty() { "" } else {
+            std.text.show(hexnpu_ir.classify_arch_family(m.arch)).strip_prefix("ArchFamily.") ?? ""
+        }
+        entries.push(ListedModel {
+            name: m.id.clone(), path: m.path.clone(), size_bytes: m.size_bytes,
+            size_mib: m.size_bytes.to_f64() / 1_048_576.0, arch: m.arch.clone(),
+            family, kind: m.kind.clone(), backend_hint: m.backend_hint.clone(),
+        })
+    }
+    std.json.encode(ListReport { models: entries })
+}
+
+@derive(std.Json)
+priv struct PullReport {
+    ok: bool = true,
+    repo: str,
+    filename: str,
+    saved: str,
+}
+
+@derive(std.Json)
+priv struct EmbedReport {
+    ok: bool = true,
+    model: str,
+    pooling: str,
+    dim: u64,
+    total_tokens: u64,
+    embeddings: Vec<Vec<f32>>,
+}
+
+@derive(std.Json)
+priv struct MoeReport {
+    ok: bool = true,
+    model: str,
+    arch: str,
+    n_layers: u32,
+    n_experts: u32,
+    top_k: u32,
+    dense_attn_bytes: u64,
+    router_bytes: u64,
+    shared_expert_bytes: u64,
+    routed_expert_bytes: u64,
+    total_bytes: u64,
+    unique_active_bytes: u64,
+    active_bytes_per_tok: u64,
+    n_gpu_ssbos: u64,
+    fits_npu_va: bool,
+    recommended_regime: str,
+    est_tok_s_at_140gbs: f64,
+}
+
+priv fn plan_moe_summary(path: str, bytes: [u8], json: bool) -> Result<str, str> {
+    let file = hexnpu_gpu.inspect_moe_gguf(bytes, bytes.len())?
+    let spec = hexnpu_gpu.parse_moe_gguf_spec(file)?
+    let plan = hexnpu_gpu.plan_moe_memory(spec, file)?
+    if !json { return .Ok(hexnpu_gpu.format_moe_plan(spec, plan)) }
+    .Ok(std.json.encode(MoeReport {
+        model: path.clone(), arch: gguf.get_str(bytes, "general.architecture") ?? "",
+        n_layers: spec.n_layers, n_experts: spec.n_experts, top_k: spec.top_k,
+        dense_attn_bytes: plan.dense_attn_bytes, router_bytes: plan.router_bytes,
+        shared_expert_bytes: plan.shared_expert_bytes, routed_expert_bytes: plan.routed_expert_bytes,
+        total_bytes: plan.total_bytes, unique_active_bytes: plan.unique_active_bytes,
+        active_bytes_per_tok: plan.active_bytes_per_tok, n_gpu_ssbos: plan.n_gpu_ssbos,
+        fits_npu_va: plan.fits_npu_va, recommended_regime: plan.recommended_regime,
+        est_tok_s_at_140gbs: plan.est_tok_s_at_140gbs,
+    }))
+}

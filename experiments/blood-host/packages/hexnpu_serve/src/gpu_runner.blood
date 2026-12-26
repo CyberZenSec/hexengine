@@ -1283,11 +1283,12 @@ pub fn run_live_gpu_hex2(
     // 2. Open AdrenoSession passing `hex2_fd` so `avk_create` streams SEG_TILES straight into <=1 GiB SSBOs!
     let (gpu_kv_type, kv_name) = configure_gpu_kv(mut ext_cfg, opts_in)
     let eff_ctx = if ctx_explicit { opts_in.ctx_len } else if hdr.max_seq > 0u32 { hdr.max_seq } else { 4096u32 }
-    let raw_fd = std.os.Fd.borrow(fd).raw_fd()
     let sess = match try {
-        hexnpu_gpu.adreno_session_open(
-            hdr, ir_ops.view_of(), sram_raw.view_of(), raw_fd, hdr.tiles_off, hdr.tiles_bytes, eff_ctx, gpu_kv_type, ext_cfg,
-        )?
+        hexnpu_gpu.with_weight_fd(std.os.Fd.borrow(fd)) { raw_fd =>
+            hexnpu_gpu.adreno_session_open(
+                hdr, ir_ops.view_of(), sram_raw.view_of(), raw_fd, hdr.tiles_off, hdr.tiles_bytes, eff_ctx, gpu_kv_type, ext_cfg,
+            )?
+        }?
     } {
         .Ok(s) => s
         .Err(e) => {

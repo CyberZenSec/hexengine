@@ -25,7 +25,8 @@ Package {
                 "-Wextra",
                 "-Werror",
             ],
-            libs: ["dl", "m"],
         },
+        linux: Link { libs: ["dl", "m"] },
+        windows: Link { libs: [] },
     },
 }

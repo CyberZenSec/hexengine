@@ -1,12 +1,12 @@
 namespace hexnpu_cdsp
 
 // ============================================================================
-// M5b Zero-C FastRPC: Pure-Blood `dlopen("libcdsprpc.so.1")` + Pure-Blood QAIC
-// `remote_handle64_invoke` Marshaling!
+// Blood owns FastRPC library selection and QAIC marshaling.
 //   - ZERO Qualcomm SDK headers (`c_src/fastrpc/*.h`, `hex2.h`, `qcom_types.h` deleted)
 //   - ZERO QAIC C stubs (`hex2_stub.c`, `hex2_stub_wrap.c` deleted)
 //   - ZERO `fastrpc_shim.c` and ZERO link-time `-lcdsprpc` (`LD_LIBRARY_PATH` not needed!)
-//   - Probes `HEXENGINE_CDSPRPC`, `libcdsprpc.so.1`, `./libcdsprpc.so.1`,
+//   - Try HEXENGINE_CDSPRPC first. On Windows prefer the MCDM package over the DLL search path.
+//   - POSIX candidates include `libcdsprpc.so.1`, `./libcdsprpc.so.1`,
 //     `packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1`,
 //     `experiments/blood-host/packages/hexnpu_cdsp/c_src/lib/libcdsprpc.so.1`,
 //     `/usr/lib/libcdsprpc.so.1`, `/usr/lib64/libcdsprpc.so.1`,
@@ -14,17 +14,22 @@ namespace hexnpu_cdsp
 //     `/vendor/lib64/libcdsprpc.so`, and `$HOME/.local/share/hexengine/libcdsprpc.so.1`.
 // ============================================================================
 
+shareable extern service ProcessProbe {
+    fn pid_alive(pid: u32) -> i32 = "oryon_pid_alive"
+}
+
 priv shareable extern service FastrpcDl {
-    fn dlopen_cstr(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
-    fn dlopen_raw(path_ptr: u64, flags: i32) -> u64 = "dlopen"
-    fn dlopen_bytes(@ptr path: [u8], flags: i32) -> u64 = "dlopen"
-    fn dlsym(handle: u64, symbol: std.ffi.CStr) -> u64 = "dlsym"
-    fn dlclose(handle: u64) -> i32 = "dlclose"
+    fn open_cstr(path: std.ffi.CStr) -> u64 = "oryon_dl_open"
+    fn open_raw(path_ptr: u64) -> u64 = "oryon_dl_open"
+    fn open_bytes(@ptr path: [u8]) -> u64 = "oryon_dl_open"
+    fn sym(handle: u64, symbol: std.ffi.CStr) -> u64 = "oryon_dl_sym"
+    fn close(handle: u64) -> i32 = "oryon_dl_close"
+    fn find_mcdm_cdsprpc(mut out: [u8]) -> i32 = "oryon_find_mcdm_cdsprpc"
     fn getenv(name: std.ffi.CStr) -> u64 = "getenv"
-    fn setenv_bytes(name: std.ffi.CStr, @ptr val: [u8], overwrite: i32) -> i32 = "setenv"
+    fn env_set(name: std.ffi.CStr, @ptr val: [u8]) -> i32 = "oryon_env_set"
     fn strnlen_raw(s: u64, max_len: u64) -> u64 = "strnlen"
-    fn access_cstr(path: std.ffi.CStr, mode: i32) -> i32 = "access"
-    fn access_bytes(@ptr path: [u8], mode: i32) -> i32 = "access"
+    fn access_cstr(path: std.ffi.CStr, mode: i32) -> i32 = "oryon_file_access"
+    fn access_bytes(@ptr path: [u8], mode: i32) -> i32 = "oryon_file_access"
     fn malloc(bytes: u64) -> u64 = "malloc"
     fn free(ptr: u64) = "free"
     fn memset_raw(dst: u64, val: i32, len: u64) -> u64 = "memset"
@@ -35,9 +40,6 @@ priv shareable extern service FastrpcDl {
 }
 
 priv bundle FastrpcShim = { FastrpcDl, ArmOryonIsa }
-
-// Linux aarch64 glibc <dlfcn.h>: RTLD_LAZY (1) | RTLD_LOCAL (0) | RTLD_NODELETE (0x1000 = 4096)
-priv const FASTRPC_DLOPEN_FLAGS: i32 = 4097i32
 
 // FastRPC ABI constants (verified against Qualcomm Hexagon SDK remote.h / rpcmem.h)
 priv const CDSP_DOMAIN_ID: i32 = 3i32
@@ -78,11 +80,25 @@ priv fn fastrpc_env(name: std.ffi.CStr) -> str needs { FastrpcDl } {
     std.text.from_utf8(bytes) ?? ""
 }
 
-priv fn fastrpc_probe_dlopen() -> u64 needs { FastrpcDl } {
+// A missing or unloadable DriverStore DLL still permits a packaged runtime.
+priv fn open_windows_cdsprpc(mcdm: [u8], load: [u8] -> u64) -> u64 {
+    if !mcdm.is_empty() && mcdm[0] != 0 {
+        let h = load(mcdm)
+        if h != 0 { return h }
+    }
+    load("libcdsprpc.dll\0")
+}
+
+priv fn fastrpc_probe_library() -> u64 needs { FastrpcDl } {
     let env_p = FastrpcDl.getenv(c"HEXENGINE_CDSPRPC")
     if env_p != 0u64 && FastrpcDl.strnlen_raw(env_p, 1u64) > 0u64 {
-        let h = FastrpcDl.dlopen_raw(env_p, FASTRPC_DLOPEN_FLAGS)
+        let h = FastrpcDl.open_raw(env_p)
         if h != 0u64 { return h }
+    }
+    if std.os.target() is .Windows {
+        let path: [u8; 512] = [0; 512]
+        let _ = FastrpcDl.find_mcdm_cdsprpc(mut path)
+        return open_windows_cdsprpc(path) { p => FastrpcDl.open_bytes(p) }
     }
     let candidates: [std.ffi.CStr; 9] = [
         c"libcdsprpc.so.1",
@@ -97,13 +113,13 @@ priv fn fastrpc_probe_dlopen() -> u64 needs { FastrpcDl } {
     ]
     let i: u64 = 0u64
     while i < candidates.len() {
-        let h = FastrpcDl.dlopen_cstr(candidates[i], FASTRPC_DLOPEN_FLAGS)
+        let h = FastrpcDl.open_cstr(candidates[i])
         if h != 0u64 { return h }
         i += 1u64
     }
     let home = fastrpc_env(c"HOME")
     if home.is_empty() { return 0 }
-    FastrpcDl.dlopen_bytes("$home/.local/share/hexengine/libcdsprpc.so.1\0", FASTRPC_DLOPEN_FLAGS)
+    FastrpcDl.open_bytes("$home/.local/share/hexengine/libcdsprpc.so.1\0")
 }
 
 priv fn skel_readable(dir: str, name: str) -> bool needs { FastrpcDl } {
@@ -139,7 +155,7 @@ priv fn fastrpc_ensure_dsp_library_path() -> str needs { CdspHw } {
         let old = fastrpc_env(key)
         if old == dir || old.starts_with("$dir;") { continue }
         let path = if old.is_empty() { "$dir\0" } else { "$dir;$old\0" }
-        let _ = FastrpcDl.setenv_bytes(key, path, 1)
+        let _ = FastrpcDl.env_set(key, path)
     }
     dir
 }
@@ -147,11 +163,11 @@ priv fn fastrpc_ensure_dsp_library_path() -> str needs { CdspHw } {
 priv fn fastrpc_ensure_lib() -> u64 needs { FastrpcShim } {
     let cached = ArmOryonIsa.dl_cache_get()
     if cached != 0u64 { return cached }
-    let h = fastrpc_probe_dlopen()
+    let h = fastrpc_probe_library()
     if h == 0u64 { return 0u64 }
     let winner = ArmOryonIsa.dl_cache_cas(0u64, h)
     if winner != h {
-        let _ = FastrpcDl.dlclose(h)
+        let _ = FastrpcDl.close(h)
     }
     winner
 }
@@ -159,7 +175,7 @@ priv fn fastrpc_ensure_lib() -> u64 needs { FastrpcShim } {
 priv fn fastrpc_sym(name: std.ffi.CStr) -> u64 needs { FastrpcShim } {
     let lib = fastrpc_ensure_lib()
     if lib == 0u64 { return 0u64 }
-    FastrpcDl.dlsym(lib, name)
+    FastrpcDl.sym(lib, name)
 }
 
 pub fn fastrpc_rpcmem_init() needs { CdspHw } {

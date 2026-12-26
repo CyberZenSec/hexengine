@@ -146,7 +146,7 @@ test "status parses a state path and outputs one JSON object for a simulated liv
         assert opts.json && opts.state_file is .Some(p) && p == path
         assert publish_state(path, sample_state(42)).is_some()
         std.sys.Fs.make_dir_all("/proc/42")?
-        assert run_status(opts) == 0
+        assert run_status(opts, proc_pid_alive) == 0
         let json = std.sys.Stdio.Capture.stdout_text()?
         let report = std.json.decode<StatusReport>(json)?
         assert report.ok && report.running && !report.stale_state && report.pid == 42
@@ -164,7 +164,7 @@ test "status missing and stale states exit one with actionable JSON and leave th
         let path = "/run/state.json"
         std.sys.Env.Test.set("HEXENGINE_STATE_FILE", path)
         let .Ok(.Status(opts)) = parse_command(["status", "--json"]) else { assert false; return }
-        assert run_status(opts) == 1
+        assert run_status(opts, proc_pid_alive) == 1
         let missing = std.json.decode<StatusReport>(std.sys.Stdio.Capture.stdout_text()?)?
         assert !missing.ok && !missing.running && !missing.stale_state && missing.code == "not_running"
         assert missing.pid == 0 && missing.state_file == path && missing.endpoints.is_empty()
@@ -172,7 +172,7 @@ test "status missing and stale states exit one with actionable JSON and leave th
         assert !std.sys.Fs.exists("/run")?
         std.sys.Stdio.Capture.clear_stdout()
         assert publish_state(path, sample_state(42)).is_some()
-        assert run_status(opts) == 1
+        assert run_status(opts, proc_pid_alive) == 1
         let stale = std.json.decode<StatusReport>(std.sys.Stdio.Capture.stdout_text()?)?
         assert !stale.ok && !stale.running && stale.stale_state && stale.pid == 42
         assert stale.code == "stale_state" && stale.error.contains("42") && stale.hint.contains("hexnpu serve")
@@ -182,17 +182,29 @@ test "status missing and stale states exit one with actionable JSON and leave th
     }
 }
 
+test "status keeps unreadable PIDs distinct from stale state without procfs" {
+    provide { std.sys.MemFs } {
+        let path = "/state.json"
+        std.sys.write_text(path, std.json.encode(sample_state(42)))?
+        let live = server_status(path) { pid => if pid == 42 { 1 } else { 0 } }
+        assert live.running
+        let denied = server_status(path) { _ => -1 }
+        assert denied.code == "pid_unreadable" && !denied.running && !denied.stale_state
+        assert denied.pid == 42 && denied.hint.contains("GET /health")
+    }
+}
+
 test "status rejects malformed or incompatible records even with a live PID" {
     provide { std.sys.MemFs } {
         let path = "/state.json"
         std.sys.Fs.make_dir_all("/proc/42")?
         for invalid in ["{", "{}", "{\"pid\":42}"] {
             std.sys.write_text(path, invalid)?
-            assert server_status(path).code == "invalid_state"
+            assert server_status(path, proc_pid_alive).code == "invalid_state"
         }
         let record = sample_state(42)
         record.schema_version = 2
         std.sys.write_text(path, std.json.encode(record))?
-        assert !server_status(path).running && server_status(path).code == "invalid_state"
+        assert !server_status(path, proc_pid_alive).running && server_status(path, proc_pid_alive).code == "invalid_state"
     }
 }

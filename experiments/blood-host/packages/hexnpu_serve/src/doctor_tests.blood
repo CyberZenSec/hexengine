@@ -19,6 +19,25 @@ test "doctor reports missing hardware without opening a device" {
     }
 }
 
+test "doctor explains Windows error 0x80000406 and the unsigned GPU option in text and JSON" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let args = cli.parse<DoctorArgs>(["--json"])?
+        let probe = offline_probe()
+        probe.libcdsprpc_found = true
+        probe.cdsp_open_rc = -2147482618
+        let report = doctor_report(args, probe.clone())
+        let text = format_doctor(report)
+        assert !report.ready && text.contains("0x80000406") && !text.contains("skipped")
+        assert report.hint.contains("Windows Code Integrity") && report.hint.contains("signed .cat")
+        assert report.hint.contains("libhex2_skel.so") && report.hint.contains("--backend gpu")
+        assert report.hint.contains("Adreno Vulkan") && text.contains(report.hint)
+        let json = std.json.encode(report)
+        assert std.json.Cursor.new(json).field("hint")?.as_str()? == report.hint
+        probe.cdsp_open_rc = 0x72
+        assert !doctor_report(args, probe).hint.contains(".cat")
+    }
+}
+
 test "doctor uses the GGUF prefix and available RAM while allowing non-NPU backends" {
     provide { std.sys.Env.Empty, std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/sys/devices/soc0")?

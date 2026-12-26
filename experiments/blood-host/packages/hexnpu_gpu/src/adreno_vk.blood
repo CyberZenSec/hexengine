@@ -2,7 +2,7 @@ namespace hexnpu_gpu
 
 // ============================================================================
 // Linear-Typestate Blood Wrapper over Zero-Spill Adreno X2-90 Vulkan `dp4acc` Leaf
-//   - `extern service AdrenoVkShim` maps 1:1 to `c_src/adreno_vk_shim.c` (`dlopen("libvulkan.so.1")`).
+//   - `extern service AdrenoVkShim` maps 1:1 to `c_src/adreno_vk_shim.c` for both Vulkan loaders.
 //   - `linear struct AdrenoSession` makes it a COMPILE-TIME ERROR to leak Vulkan
 //     VkBuffer / VkPipeline / VkDevice / VkInstance handles on any exit path!
 //   - Supports BOTH `.hex2` fd streaming AND direct `.gguf` chunk uploads, plus
@@ -10,6 +10,8 @@ namespace hexnpu_gpu
 // ============================================================================
 
 shareable extern service AdrenoVkShim {
+    @target(os: "windows") fn reopen_weights(handle: u64) -> i32 = "avk_reopen_weights"
+    @target(os: "windows") fn close_weights(fd: i32) = "avk_close_weights"
     fn gmem_spv_bytes() -> u64 = "avk_gmem_spv_bytes"
     fn probe(@ptr mut out_name: [u8], name_cap: u64, @ptr mut out_u64: [u64], @ptr mut out_u32: [u32]) -> i32 = "avk_probe"
     fn create(
@@ -107,6 +109,19 @@ pub linear struct AdrenoSession {
     pub lease: gpu.LeaseTracker,
     pub ring: gpu.FrameRing,
     pub step_count: u64,
+}
+
+// A Windows Blood descriptor indexes the runtime table. Only pass CRT descriptors to C.
+pub fn with_weight_fd<R: ?Discard>(
+    fd: std.os.BorrowedFd, body: i32 -> R from { body } fails E,
+) -> R needs { AdrenoVkShim } fails { AdrenoError, E } {
+    if std.os.target() is .Windows {
+        let raw = std.os.with_win32_handle(fd) { handle => AdrenoVkShim.reopen_weights(handle) } ?? -1
+        if raw < 0 { fail AdrenoError.CreateFailed }
+        defer AdrenoVkShim.close_weights(raw)
+        return body(raw)?
+    }
+    body(fd.raw_fd())?
 }
 
 // Pre-flight validated open: runs pure `plan_weight_chunks` + `plan_kv_chunks` + UMA check BEFORE Vulkan alloc!

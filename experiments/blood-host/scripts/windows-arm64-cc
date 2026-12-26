@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Linux cross-build with Blood 0.0.23, Clang and Zig's Windows ARM64 UCRT.
+# BLOOD_CC="$PWD/scripts/windows-arm64-cc" blood build hexnpu_serve.main --target windows-arm64 --release -o .blood/hexnpu.exe
+set -euo pipefail
+
+# Keep Blood's Clang for LLVM IR, compiler queries and all other targets.
+if [[ " $* " != *" --target=aarch64-pc-windows-msvc "* ]]; then
+    exec clang "$@"
+fi
+case "$1" in
+    @*) args=(-O3) ;; # Blood's linker response file includes the Windows resource.
+    -E|-c)
+        if [[ ${!#} != *.c ]]; then exec clang "$@"; fi
+        args=()
+        ;;
+    *) exec clang "$@" ;;
+esac
+
+# Translate MSVC driver options to Zig's GNU driver. Zig supplies the CRT.
+while (( $# )); do
+    case "$1" in
+        --target=*|--|-fms-runtime-lib=dll|-mno-incremental-linker-compatible|-fuse-ld=lld) ;;
+        -march=armv8-a+lse+crypto) args+=(-mcpu=generic+lse+crypto) ;;
+        -Wl,/DEBUG:NONE) args+=(-s) ;;
+        -Wl,/STACK:*) args+=("-Wl,--stack,${1#*:}") ;;
+        -Wl,/OPT:REF) args+=(-Wl,--gc-sections) ;;
+        -Wl,/Brepro|-Wl,/OPT:SAFEICF|-Wl,/MANIFEST:NO|-Wl,/NODEFAULTLIB:libcmt) ;;
+        -lsynchronization) args+=(-lapi-ms-win-core-synch-l1-2-0) ;;
+        -llegacy_stdio_definitions|-lmsvcrt|-lucrt|-lvcruntime) ;;
+        -Xlinker)
+            if [[ ${2:-} == /IMPLIB:* ]]; then
+                args+=("-Wl,--out-implib,${2#/IMPLIB:}")
+                shift
+            else
+                args+=("$1")
+            fi
+            ;;
+        *) args+=("$1") ;;
+    esac
+    shift
+done
+exec zig cc -target aarch64-windows-gnu "${args[@]}"

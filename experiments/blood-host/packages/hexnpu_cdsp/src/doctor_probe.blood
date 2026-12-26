@@ -31,16 +31,22 @@ priv fn probe_open() -> i32 needs { CdspHw } {
     rc
 }
 
+// On Windows the driver resolves the skeleton, including from its own search path.
+pub fn FastrpcEnvProbe.can_probe(p: FastrpcEnvProbe, windows: bool) -> bool {
+    p.libcdsprpc_found && (windows || (p.cdsp_dev_rw && !p.skel_dir.is_empty()))
+}
+
 priv fn probe_fastrpc_env() -> FastrpcEnvProbe needs { CdspHw, std.sys.Fs } {
     let skel_dir = fastrpc_ensure_dsp_library_path()
+    let windows = std.os.target() is .Windows
     let probe = FastrpcEnvProbe {
-        cdsp_dev_exists: std.sys.Fs.exists("/dev/fastrpc-cdsp") ?? false,
-        cdsp_dev_rw: FastrpcDl.access_cstr(c"/dev/fastrpc-cdsp", 6) == 0,
+        cdsp_dev_exists: !windows && (std.sys.Fs.exists("/dev/fastrpc-cdsp") ?? false),
+        cdsp_dev_rw: !windows && FastrpcDl.access_cstr(c"/dev/fastrpc-cdsp", 6) == 0,
         libcdsprpc_found: fastrpc_ensure_lib() != 0,
         skel_v79_found: skel_readable(skel_dir, "libhex2_skel_v79.so"),
         skel_dir,
     }
-    if probe.cdsp_dev_rw && probe.libcdsprpc_found && !probe.skel_dir.is_empty() {
+    if probe.can_probe(windows) {
         probe.cdsp_open_rc = probe_open()
         probe.cdsp_open_ok = probe.cdsp_open_rc == 0
     }

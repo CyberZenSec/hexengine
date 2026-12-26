@@ -1,5 +1,8 @@
 namespace hexnpu_serve
 
+priv const AEE_EUNABLETOLOAD: i32 = -2147482618 // 0x80000406
+priv const CATALOG_HINT: str = "Windows Code Integrity requires a Windows-trusted signed .cat catalog for libhex2_skel.so. Install the catalog or use --backend gpu for Adreno Vulkan without signing."
+
 @derive(std.Json)
 priv struct DoctorReport {
     ok: bool,
@@ -87,6 +90,9 @@ priv fn doctor_report(
             report.hint = "Check FastRPC permissions, libcdsprpc and the DSP skeleton with hexnpu doctor"
         }
     }
+    if report.fastrpc.cdsp_open_rc == AEE_EUNABLETOLOAD && report.code != "invalid_model" {
+        report.hint = CATALOG_HINT
+    }
     report
 }
 
@@ -96,19 +102,27 @@ priv fn temperature(c: i32) -> str {
 
 priv fn format_doctor(report: DoctorReport) -> str {
     let p = report.fastrpc
-    let device = if !p.cdsp_dev_exists { "missing. Check the FastRPC driver" }
-        else if !p.cdsp_dev_rw { "access denied. Check udev permissions" } else { "read/write" }
+    let windows = std.os.target() is .Windows
     let library = if p.libcdsprpc_found { "found" } else { "missing. Install libcdsprpc or set HEXENGINE_CDSPRPC" }
     let skel = hexnpu_ir.recommended_skel_name(report.sku)
     let dir = if p.skel_dir.is_empty() { "missing. Install $skel or set HEXENGINE_SKEL_DIR" } else { table_cell(p.skel_dir) }
     let status = if p.cdsp_open_ok { "passed" }
-        else if !p.cdsp_dev_rw || !p.libcdsprpc_found || p.skel_dir.is_empty() { "skipped" }
+        else if p.cdsp_open_rc == AEE_EUNABLETOLOAD { "failed (0x80000406 AEE_EUNABLETOLOAD)" }
+        else if !p.can_probe(windows) { "skipped" }
         else if p.cdsp_open_rc == -16 { "busy. Close the active NPU session" }
         else { "failed (rc=${p.cdsp_open_rc}). Check $skel and firmware" }
     let out = "SoC                ${hexnpu_ir.soc_sku_label(report.sku)}\n"
     out.push("RAM                ${report.total_ram_mib} MiB total, ${report.avail_ram_mib} MiB available\n")
-    out.push("/dev/fastrpc-cdsp  $device\nlibcdsprpc         $library\nDSP skeleton       $dir\n")
+    if windows {
+        out.push("FastRPC driver     Windows MCDM\n")
+    } else {
+        let device = if !p.cdsp_dev_exists { "missing. Check the FastRPC driver" }
+            else if !p.cdsp_dev_rw { "access denied. Check udev permissions" } else { "read/write" }
+        out.push("/dev/fastrpc-cdsp  $device\n")
+    }
+    out.push("libcdsprpc         $library\nDSP skeleton       $dir\n")
     out.push("CDSP open/close    $status\n")
+    if p.cdsp_open_rc == AEE_EUNABLETOLOAD { out.push("                   ${report.hint}\n") }
     out.push("Temperatures       NPU ${temperature(report.npu_c)}  CPU ${temperature(report.cpu_c)}  GPU ${temperature(report.gpu_c)}\n")
     if report.model_fit is .Some(fit) {
         let verdict = std.text.show(fit.verdict).strip_prefix("ModelFitVerdict.") ?? "Unknown"

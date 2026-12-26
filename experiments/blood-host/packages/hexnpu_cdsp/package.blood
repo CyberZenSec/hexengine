@@ -14,13 +14,8 @@ Package {
     ffi: Ffi {
         symbols: [
             "oryon_*",
-            "dlopen",
-            "dlsym",
-            "dlclose",
             "getenv",
-            "setenv",
             "strnlen",
-            "access",
             "malloc",
             "free",
             "memset",
@@ -40,8 +35,8 @@ Package {
                 "-Wextra",
                 "-Werror",
             ],
-            libs: ["dl", "m"],
         },
-        linux: Link { libs: ["pthread"] },
+        linux: Link { libs: ["dl", "m", "pthread"] },
+        windows: Link { libs: [] },
     },
 }

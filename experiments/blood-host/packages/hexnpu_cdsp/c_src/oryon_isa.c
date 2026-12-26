@@ -1,4 +1,6 @@
+#ifndef _WIN32
 #define _GNU_SOURCE
+#endif
 /*
  * Narrow Oryon Gen-3 ARM64 ISA micro-leaves (`extern service ArmOryonIsa`).
  * Audited with `hwkb audit --strict`:
@@ -8,11 +10,26 @@
  */
 
 #include <arm_neon.h>
-#ifndef __ANDROID__
-#include <arm_sme.h>
-#elif __ANDROID_API__ < 34
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef _WIN32
 #include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+#ifndef __ANDROID__
+#include <arm_sme.h>
+#include <sys/auxv.h>
+#define ORYON_USE_SME 1
+#elif __ANDROID_API__ < 34
 #include <spawn.h>
 
 /* Blood's process layer references this API 34 operation even for an empty cwd. */
@@ -21,17 +38,34 @@ int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, co
     return fn ? fn(actions, path) : ENOSYS;
 }
 #endif
-#include <math.h>
-#include <pthread.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <sys/mman.h>
-#include <time.h>
-#include <unistd.h>
+#else
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <io.h>
+#endif
+
+/* Keep the Windows SME calling convention out of the ABI until verified. */
+#ifndef ORYON_USE_SME
+#define ORYON_USE_SME 0
+#endif
+
+int32_t oryon_has_sme(void) {
+#if ORYON_USE_SME
+    return (getauxval(AT_HWCAP2) & HWCAP2_SME) != 0;
+#else
+    return 0;
+#endif
+}
 
 /* 1. Page-cache drop on packed weight tiles (strictly page-aligned interior, never drops shared header/vocab pages). */
 int32_t oryon_madv_dontneed(const uint8_t *base, uint64_t off, uint64_t len) {
+#ifdef _WIN32
+    (void)base;
+    (void)off;
+    (void)len;
+    return 0;
+#else
     if (base == nullptr || len < 4096ULL) return 0;
     const uintptr_t raw_start = (uintptr_t)base + (uintptr_t)off;
     const uintptr_t raw_end = raw_start + (uintptr_t)len;
@@ -40,17 +74,24 @@ int32_t oryon_madv_dontneed(const uint8_t *base, uint64_t off, uint64_t len) {
     const uintptr_t end = raw_end & ~(uintptr_t)4095ULL;
     if (end <= start) return 0;
     return (int32_t)madvise((void *)start, (size_t)(end - start), MADV_DONTNEED);
+#endif
 }
 
 /* 2. Unified 19.2 MHz Snapdragon QTimer counter (52.08 ns/tick, shared across Oryon + Hexagon + Adreno). */
 uint64_t oryon_qtimer_now(void) {
+#if defined(_WIN32) && !defined(__GNUC__) && !defined(__clang__)
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return (uint64_t)counter.QuadPart;
+#else
     uint64_t v = 0;
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
     return v;
+#endif
 }
 
-/* 3. Gen-2 uses bounded acquire polling. Only Gen-3 has LRCPC3 and WFxT. */
-#ifdef __ANDROID__
+/* 3. Android and Windows use bounded acquire polling. */
+#if defined(__ANDROID__) || defined(_WIN32)
 #define ORYON_WAIT_ISA
 #else
 #define ORYON_WAIT_ISA __attribute__((target("+rcpc3,+wfxt")))
@@ -71,7 +112,7 @@ static inline __attribute__((always_inline)) uint32_t oryon_wait_u32(
         if (oryon_ready(cur, want, kind)) return cur;
         __asm__ volatile("yield" ::: "memory");
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(_WIN32)
     (void)ticks; /* Blood checks the overall deadline and RPC liveness between polls. */
 #else
     uint32_t cur;
@@ -98,7 +139,7 @@ ORYON_WAIT_ISA uint32_t oryon_wfet_wait_ne_u32(const uint32_t *p, uint32_t old, 
     return oryon_wait_u32(p, old, ticks, WAIT_NE);
 }
 
-#ifndef __ANDROID__
+#if ORYON_USE_SME
 /* 4. Isolated 512-bit SME outer-product INT8->INT32 16x16 tile (`SVL = 64 B`, `svmopa_za32_s8_m`). */
 __attribute__((target("+sme"), noinline))
 __arm_locally_streaming __arm_new("za")
@@ -142,6 +183,35 @@ void oryon_sme_fmopa_f32(
     }
 }
 
+#else
+/* Same packed 16x16 tiles. Each SDOT lane reduces one column of four bytes. */
+__attribute__((target("+dotprod")))
+void oryon_sme_smopa_i8(const int8_t *a, const int8_t *b, int32_t *c, uint64_t k4) {
+    for (int row = 0; row < 16; ++row) {
+        for (int col = 0; col < 16; col += 4) {
+            int32x4_t acc = vdupq_n_s32(0);
+            for (uint64_t t = 0; t < k4; ++t) {
+                int32_t group;
+                memcpy(&group, a + t * 64 + row * 4, sizeof(group));
+                int8x16_t av = vreinterpretq_s8_s32(vdupq_n_s32(group));
+                acc = vdotq_s32(acc, av, vld1q_s8(b + t * 64 + col * 4));
+            }
+            vst1q_s32(c + row * 16 + col, acc);
+        }
+    }
+}
+
+void oryon_sme_fmopa_f32(const float *a, const float *b, float *c, uint64_t k) {
+    for (int row = 0; row < 16; ++row) {
+        for (int col = 0; col < 16; col += 4) {
+            float32x4_t acc = vdupq_n_f32(0);
+            for (uint64_t t = 0; t < k; ++t) {
+                acc = vfmaq_n_f32(acc, vld1q_f32(b + t * 16 + col), a[t * 16 + row]);
+            }
+            vst1q_f32(c + row * 16 + col, acc);
+        }
+    }
+}
 #endif
 
 /* 6. Inline `i8mm` 2x2 matrix multiply (`SMMLA` / `USMMLA`, zero streaming overhead). */
@@ -282,7 +352,94 @@ void oryon_store_u32_rel(uint64_t addr, uint64_t off, uint32_t val) {
     __atomic_store_n((volatile uint32_t *)((uint8_t *)(uintptr_t)addr + off), val, __ATOMIC_RELEASE);
 }
 
-/* 11. Process-wide atomic session guard & dlopen handle cache (ZERO FastRPC headers or SDK types). */
+/* The OS owns library handles. Blood chooses candidates and resolves the FastRPC ABI. */
+uint64_t oryon_dl_open(const char *path) {
+#ifdef _WIN32
+    return (uintptr_t)LoadLibraryA(path);
+#else
+    return (uintptr_t)dlopen(path, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+#endif
+}
+
+uint64_t oryon_dl_sym(uint64_t handle, const char *symbol) {
+#ifdef _WIN32
+    return (uintptr_t)GetProcAddress((HMODULE)(uintptr_t)handle, symbol);
+#else
+    return (uintptr_t)dlsym((void *)(uintptr_t)handle, symbol);
+#endif
+}
+
+int32_t oryon_dl_close(uint64_t handle) {
+#ifdef _WIN32
+    return FreeLibrary((HMODULE)(uintptr_t)handle) ? 0 : -1;
+#else
+    return dlclose((void *)(uintptr_t)handle);
+#endif
+}
+
+int32_t oryon_env_set(const char *name, const char *value) {
+#ifdef _WIN32
+    return _putenv_s(name, value);
+#else
+    return setenv(name, value, 1);
+#endif
+}
+
+int32_t oryon_file_access(const char *path, int32_t mode) {
+#ifdef _WIN32
+    return _access(path, mode);
+#else
+    return access(path, mode);
+#endif
+}
+
+int32_t oryon_find_mcdm_cdsprpc(char *out, size_t cap) {
+    if (!out || !cap) return 0;
+    out[0] = '\0';
+#ifdef _WIN32
+    /* Only enumerate Compute NPU packages. The legacy ADSP DLL has the same name. */
+    char system[MAX_PATH], pattern[MAX_PATH];
+    const UINT len = GetSystemDirectoryA(system, sizeof(system));
+    if (!len || len >= sizeof(system)) return 0;
+    const char repo[] = "\\DriverStore\\FileRepository\\";
+    int n = snprintf(pattern, sizeof(pattern), "%s%sqcnspmcdm*", system, repo);
+    if (n < 0 || (size_t)n >= sizeof(pattern)) return 0;
+    WIN32_FIND_DATAA entry;
+    HANDLE search = FindFirstFileA(pattern, &entry);
+    if (search == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (!(entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        n = snprintf(out, cap, "%s%s%s\\libcdsprpc.dll", system, repo, entry.cFileName);
+        if (n < 0 || (size_t)n >= cap) continue;
+        const DWORD attrs = GetFileAttributesA(out);
+        if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            FindClose(search);
+            return 1;
+        }
+    } while (FindNextFileA(search, &entry));
+    FindClose(search);
+    out[0] = '\0';
+#endif
+    return 0;
+}
+
+int32_t oryon_pid_alive(uint32_t pid) {
+    if (!pid) return 0;
+#ifdef _WIN32
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return GetLastError() == ERROR_INVALID_PARAMETER ? 0 : -1;
+    DWORD code;
+    const BOOL ok = GetExitCodeProcess(process, &code);
+    CloseHandle(process);
+    return ok ? (code == STILL_ACTIVE) : -1;
+#else
+    if (pid > INT32_MAX) return 0;
+    if (kill((pid_t)pid, 0) == 0) return 1;
+    return errno == ESRCH ? 0 : -1;
+#endif
+}
+
+/* 11. Process-wide atomic session guard & dynamic library handle cache. */
 static uint32_t g_oryon_cdsp_lock = 0U;
 static uint64_t g_oryon_dl_cache = 0ULL;
 static uint32_t g_oryon_dsp_path_once = 0U;
@@ -363,7 +520,7 @@ int32_t oryon_call_i_iiu64u64(uint64_t fp, int32_t a0, int32_t a1, uint64_t a2, 
         : -2;
 }
 
-/* 13. Generic OS pthread runner for a blocking RPC invoke(handle, scalar, pra) loop. */
+/* 13. OS worker for a blocking RPC invoke(handle, scalar, pra) loop. */
 typedef struct {
     void  *pv;
     size_t len;
@@ -377,12 +534,21 @@ typedef struct {
     oryon_rpc_invoke_fn invoke_fn;
     uint64_t            handle;
     uint32_t            scalar;
+#ifdef _WIN32
+    HANDLE              th;
+#else
     pthread_t           th;
+#endif
     int                 alive;
     int                 rc;
 } oryon_serve_t;
 
 static int oryon_serve_join(oryon_serve_t *s, int seconds) {
+#ifdef _WIN32
+    if (WaitForSingleObject(s->th, (DWORD)seconds * 1000U) != WAIT_OBJECT_0) return -1;
+    CloseHandle(s->th);
+    return 0;
+#else
     struct timespec deadline;
 #ifdef __ANDROID__
     /* Bionic has no pthread_timedjoin_np. Wait for the RPC to return before joining. */
@@ -401,15 +567,20 @@ static int oryon_serve_join(oryon_serve_t *s, int seconds) {
     deadline.tv_sec += seconds;
     return pthread_timedjoin_np(s->th, nullptr, &deadline);
 #endif
+#endif
 }
 
+#ifdef _WIN32
+static DWORD WINAPI oryon_serve_main(void *arg) {
+#else
 static void *oryon_serve_main(void *arg) {
+#endif
     oryon_serve_t *s = (oryon_serve_t *)arg;
     uint32_t steps_done = 0U;
     oryon_rpc_buf_t pra[1] = { { .pv = &steps_done, .len = sizeof(steps_done) } };
     s->rc = s->invoke_fn(s->handle, s->scalar, pra);
     __atomic_store_n(&s->alive, 0, __ATOMIC_RELEASE);
-    return nullptr;
+    return 0;
 }
 
 uint64_t oryon_serve_spawn(
@@ -427,15 +598,28 @@ uint64_t oryon_serve_spawn(
     s->handle = handle;
     s->scalar = scalar;
     s->alive = 1;
+#ifdef _WIN32
+    s->th = CreateThread(NULL, 0, oryon_serve_main, s, 0, NULL);
+    if (!s->th) {
+#else
     if (pthread_create(&s->th, nullptr, oryon_serve_main, s) != 0) {
+#endif
         free(s);
         return 0ULL;
     }
+#ifdef _WIN32
+    const ULONGLONG start = GetTickCount64();
+    while (GetTickCount64() - start < 10000U) {
+        if (oryon_load_u32_acq(mbox_addr, serving_off) != 0U) return (uint64_t)(uintptr_t)s;
+        if (WaitForSingleObject(s->th, 1) != WAIT_TIMEOUT) break;
+    }
+#else
     for (int i = 0; i < 200000; ++i) {
         if (oryon_load_u32_acq(mbox_addr, serving_off) != 0U) return (uint64_t)(uintptr_t)s;
         if (__atomic_load_n(&s->alive, __ATOMIC_ACQUIRE) == 0) break;
         usleep(50U);
     }
+#endif
     oryon_store_u32_rel(mbox_addr, stop_off, 1U);
     if (oryon_serve_join(s, 5) == 0) {
         oryon_store_u32_rel(mbox_addr, stop_off, 0U);
@@ -460,7 +644,7 @@ int32_t oryon_serve_stop(uint64_t serve_ctx, uint64_t mbox_addr, uint64_t stop_o
     return 0;
 }
 
-#ifndef __ANDROID__
+#if ORYON_USE_SME
 /* ============================================================================
  * 14. Oryon Gen-3 512-bit ARM SME (`SVL = 64 B`, 4x `16x16` ZA tiles) + `rpres`
  *     Pure stateless tile kernels - safe to call concurrently from 1T, 12T, or
@@ -1642,11 +1826,11 @@ void blood_rmsnorm_f32_rpres(
 }
 
 /* Thin `oryon_*` aliases matching existing `package.blood` `"oryon_*"` FFI whitelist. */
-#ifdef __ANDROID__
+#if !ORYON_USE_SME
 /* NEON fallback for the FP32 projection used by the audio frontend. */
-void oryon_sme_sgemm_f32(
+void oryon_sme_sgemm_f32_ldc(
     const float *a, const float *bt, const float *bias, float *c,
-    int m, int n, int k, int relu
+    int m, int n, int k, int ldc, int relu
 ) {
     for (int i = 0; i < m; ++i, a += k) {
         for (int j = 0; j < n; ++j) {
@@ -1657,9 +1841,16 @@ void oryon_sme_sgemm_f32(
             float sum = vaddvq_f32(acc);
             for (; t < k; ++t) sum += a[t] * b[t];
             if (bias) sum += bias[j];
-            *c++ = relu && sum < 0 ? 0 : sum;
+            c[(size_t)i * ldc + j] = relu && sum < 0 ? 0 : sum;
         }
     }
+}
+
+void oryon_sme_sgemm_f32(
+    const float *a, const float *bt, const float *bias, float *c,
+    int m, int n, int k, int relu
+) {
+    oryon_sme_sgemm_f32_ldc(a, bt, bias, c, m, n, k, n, relu);
 }
 #else
 void oryon_sme_sgemm_f32_ldc(

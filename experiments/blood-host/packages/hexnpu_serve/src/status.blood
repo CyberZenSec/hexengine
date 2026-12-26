@@ -44,7 +44,12 @@ priv fn invalid_state(path: str) -> StatusReport {
     }
 }
 
-priv fn server_status(path: str) -> StatusReport needs { std.sys.Fs } {
+priv fn proc_pid_alive(pid: u32) -> i32 needs { std.sys.Fs } {
+    let alive = std.sys.Fs.exists("/proc/$pid") catch { std.sys.IoError { .. } => return -1 }
+    if alive { 1 } else { 0 }
+}
+
+priv fn server_status(path: str, check_pid: u32 -> i32) -> StatusReport needs { std.sys.Fs } {
     if path.is_empty() {
         return StatusReport {
             state_file: "", code: "state_path_missing", error: "No state directory configured",
@@ -63,16 +68,18 @@ priv fn server_status(path: str) -> StatusReport needs { std.sys.Fs } {
     }
     if record.schema_version != STATE_SCHEMA_VERSION || record.port == 0 || record.host.is_empty() ||
         record.base_url.is_empty() { return invalid_state(path) }
-    let alive = std.sys.Fs.exists("/proc/${record.pid}") catch {
-        std.sys.IoError { .. } => return StatusReport {
+    let alive = check_pid(record.pid)
+    if alive < 0 {
+        let target = if std.os.target() is .Windows { "PID ${record.pid}" } else { "/proc/${record.pid}" }
+        return StatusReport {
             state_file: path.clone(), pid: record.pid, host: record.host.clone(), port: record.port,
             base_url: record.base_url.clone(), model: record.model.clone(), alias: record.alias.clone(),
             backend: record.backend.clone(), ctx: record.ctx, endpoints: record.endpoints.clone(),
             code: "pid_unreadable", error: "Cannot check the server PID",
-            hint: "Check access to /proc/${record.pid} and verify the server with GET /health",
+            hint: "Check access to $target and verify the server with GET /health",
         }
     }
-    status_from_record(path, record, alive)
+    status_from_record(path, record, alive == 1)
 }
 
 priv fn format_status(report: StatusReport) -> str {
@@ -89,8 +96,8 @@ priv fn format_status(report: StatusReport) -> str {
     out
 }
 
-priv fn run_status(opts: StatusArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let report = server_status(opts.state_file.clone() ?? state_file_path())
+priv fn run_status(opts: StatusArgs, check_pid: u32 -> i32) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let report = server_status(opts.state_file.clone() ?? state_file_path(), check_pid)
     write_line(if opts.json { "${std.json.encode(report)}\n" } else { format_status(report) })
     if report.running { 0 } else { 1 }
 }

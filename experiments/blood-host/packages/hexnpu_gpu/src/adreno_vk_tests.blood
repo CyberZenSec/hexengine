@@ -1,5 +1,35 @@
 namespace hexnpu_gpu
 
+// Keep c_src/vk_min.h and c_src/shaders_spv.h byte-identical to the repository's gpu/ headers.
+priv extern service WeightReader {
+    fn read_at(fd: i32, mut buf: [u8], offset: u64) -> i32 = "avk_pread_all"
+}
+
+test "Adreno weight reads preserve the file cursor and never truncate offsets to 32 bits" {
+    provide { std.sys.Host, std.os.Libc, AdrenoVkShim, WeightReader } {
+        let dir = std.r#test.TempDir.with_prefix("hexengine_weights_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "tiles")
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let high: u64 = (1 << 32) + 2
+        assert fd.pwrite("abcd", 0)? == 4
+        // A sparse file is cheap on Linux. On Windows check EOF above the same low word.
+        if !std.os.windows() { assert fd.pwrite("xy", high)? == 2 }
+        with_weight_fd(fd.borrow()) { raw =>
+            let buf: [u8; 2] = [0, 0]
+            assert WeightReader.read_at(raw, mut buf, 2) == 0
+            assert buf[0] == 'c' && buf[1] == 'd'
+            let rc = WeightReader.read_at(raw, mut buf, high)
+            if std.os.windows() { assert rc == -1 }
+            else { assert rc == 0 && buf[0] == 'x' && buf[1] == 'y' }
+            assert WeightReader.read_at(raw, mut buf, std.u64.MAX) == -1
+        }?
+        let first: [u8; 1] = [0]
+        assert fd.read(mut first)? == 1 && first[0] == 'a'
+    }
+}
+
 // Single-source-of-truth Adreno compute push-constant uniform (`@derive(abi.C, abi.Wgsl)`)
 @repr(C)
 @derive(Copy, std.Eq, abi.C, abi.Wgsl)

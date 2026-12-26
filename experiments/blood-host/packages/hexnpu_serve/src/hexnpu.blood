@@ -6,7 +6,11 @@ pub fn main() -> u8 {
         match parse_cli(std.os.args()) {
             .Err(code) => code
             .Ok(.Help) => { write_line("$HELP\n"); 0u8 }
-            .Ok(.Status(opts)) => run_status(opts)
+            .Ok(.Status(opts)) => if std.os.target() is .Windows {
+                provide { hexnpu_cdsp.ProcessProbe } {
+                    run_status(opts) { pid => hexnpu_cdsp.ProcessProbe.pid_alive(pid) }
+                }
+            } else { run_status(opts, proc_pid_alive) }
             .Ok(.Doctor(opts)) => provide { hexnpu_cdsp.Runtime } { run_doctor(opts) }
             .Ok(.List(opts)) => run_list(opts)
             .Ok(.Pull(opts)) => run_pull(opts)

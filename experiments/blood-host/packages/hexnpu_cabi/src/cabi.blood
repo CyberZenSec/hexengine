@@ -16,9 +16,12 @@ pub const HEX_ERR_OPEN_FAILED: i32 = -5     // Tokenizer, model or device unavai
 @export("HEX_ERR_RUN_FAILED")
 pub const HEX_ERR_RUN_FAILED: i32 = -6      // Prefill, decode or transcription failed.
 
+// Blood accepts a byte result for a standalone IR entry. Keep the C ABI at uint32_t.
+pub fn hexengine_version() -> u8 { 1 }
+
 @export("hexengine_abi_version")
 pub fn hexengine_abi_version() -> u32 {
-    provide { Host } { 1 }
+    provide { Host } { hexengine_version().to_u32() }
 }
 
 priv fn write_output(mut out: [u8], text: str) -> i32 {

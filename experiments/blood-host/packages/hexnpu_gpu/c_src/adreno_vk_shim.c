@@ -2,7 +2,7 @@
  * HexEngine Blood - Adreno X2-90 Vulkan dp4acc Compute Leaf Shim (C23).
  *
  * Minimal hardware leaf owned by Blood's `linear struct AdrenoSession`:
- *   - Dynamically loads `libvulkan.so.1` via `dlopen` (ZERO external Vulkan SDK headers).
+ *   - Loads the system Vulkan library at runtime without SDK headers.
  *   - Unconditionally enables `VK_KHR_shader_integer_dot_product` (`dp4acc`) even though
  *     Mesa Turnip falsely reports `integerDotProduct*Accelerated == VK_FALSE`.
  *   - ZERO mutable static globals; all state lives in heap `avk_ctx_t` owned by Blood.
@@ -11,22 +11,30 @@
  *     plus extended per-layer SWA ring buffers, `post_norm_eps`, `attn_gated`, and `max_chunk_mib`.
  */
 
-#ifndef _POSIX_C_SOURCE
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "../../../../../gpu/vk_min.h"
-#include "../../../../../gpu/shaders_spv.h"
+#include "vk_min.h"
+#include "shaders_spv.h"
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#else
 #include <dlfcn.h>
 #include <errno.h>
+#include <unistd.h>
+#endif
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 /* ---------------------------------------------------------------- ABI constants (match hexnpu_ir) */
 
@@ -286,12 +294,50 @@ static uint64_t largest_device_local_heap(const VkPhysicalDeviceMemoryProperties
     return best;
 }
 
-static int pread_full(int fd, void *buf, size_t len, uint64_t off) {
+#ifdef _WIN32
+/* Blood owns the pinned HANDLE. Give the CRT a separate overlapped handle to close. */
+int avk_reopen_weights(uint64_t handle) {
+    HANDLE file = ReOpenFile((HANDLE)(uintptr_t)handle, GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             FILE_FLAG_OVERLAPPED);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    const int fd = _open_osfhandle((intptr_t)file, _O_RDONLY | _O_BINARY);
+    if (fd < 0) CloseHandle(file);
+    return fd;
+}
+
+void avk_close_weights(int fd) {
+    if (fd >= 0) _close(fd);
+}
+#endif
+
+int avk_pread_all(int fd, void *buf, size_t len, uint64_t off) {
+    if (fd < 0 || off > INT64_MAX || len > INT64_MAX - off) return -1;
+#ifdef _WIN32
+    HANDLE file = (HANDLE)_get_osfhandle(fd);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+#endif
     uint8_t *p = (uint8_t *)buf;
     size_t done = 0;
     while (done < len) {
         size_t chunk = len - done;
         if (chunk > (64U * 1024U * 1024U)) chunk = 64U * 1024U * 1024U;
+#ifdef _WIN32
+        /* Each outstanding read has its own offset and completion event. */
+        const uint64_t pos = off + done;
+        OVERLAPPED io = {
+            .Offset = (DWORD)pos, .OffsetHigh = (DWORD)(pos >> 32),
+            .hEvent = CreateEventW(NULL, TRUE, FALSE, NULL),
+        };
+        if (!io.hEvent) return -1;
+        DWORD n = 0;
+        BOOL ok = ReadFile(file, p + done, (DWORD)chunk, NULL, &io);
+        if (ok || GetLastError() == ERROR_IO_PENDING) {
+            ok = GetOverlappedResult(file, &io, &n, TRUE);
+        }
+        CloseHandle(io.hEvent);
+        if (!ok) return -1;
+#else
         ssize_t n = pread(fd, p + done, chunk, (off_t)(off + done));
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -299,6 +345,7 @@ static int pread_full(int fd, void *buf, size_t len, uint64_t off) {
                     chunk, (unsigned long long)(off + done), strerror(errno));
             return -1;
         }
+#endif
         if (n == 0) {
             fprintf(stderr, "[adreno_vk] pread unexpected EOF at %llu\n",
                     (unsigned long long)(off + done));
@@ -309,8 +356,24 @@ static int pread_full(int fd, void *buf, size_t len, uint64_t off) {
     return 0;
 }
 
+static void unload_vk_loader(void *dl) {
+#ifdef _WIN32
+    FreeLibrary((HMODULE)dl);
+#else
+    dlclose(dl);
+#endif
+}
+
 static int load_vk_loader(hex2_vk_fn_t *fn) {
     memset(fn, 0, sizeof(*fn));
+#ifdef _WIN32
+    fn->dl = LoadLibraryA("vulkan-1.dll");
+    if (!fn->dl) {
+        fprintf(stderr, "[adreno_vk] LoadLibraryA(vulkan-1.dll) failed: %lu\n", GetLastError());
+        return -1;
+    }
+    fn->GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)GetProcAddress((HMODULE)fn->dl, "vkGetInstanceProcAddr");
+#else
     fn->dl = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!fn->dl) fn->dl = dlopen("libvulkan.so", RTLD_LAZY | RTLD_LOCAL);
     if (!fn->dl) {
@@ -318,14 +381,12 @@ static int load_vk_loader(hex2_vk_fn_t *fn) {
         return -1;
     }
     fn->GetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(fn->dl, "vkGetInstanceProcAddr");
-    if (!fn->GetInstanceProcAddr) {
-        dlclose(fn->dl);
-        fn->dl = NULL;
-        return -1;
+#endif
+    if (fn->GetInstanceProcAddr) {
+        fn->CreateInstance = (PFN_vkCreateInstance)fn->GetInstanceProcAddr(NULL, "vkCreateInstance");
     }
-    fn->CreateInstance = (PFN_vkCreateInstance)fn->GetInstanceProcAddr(NULL, "vkCreateInstance");
     if (!fn->CreateInstance) {
-        dlclose(fn->dl);
+        unload_vk_loader(fn->dl);
         fn->dl = NULL;
         return -1;
     }
@@ -670,8 +731,8 @@ static int setup_weight_chunks(avk_ctx_t *ctx, int hex2_fd,
         const int keep_mapped = (hex2_fd < 0) ? 1 : 1;
         if (create_vk_buf(ctx, &ch->buf, ch->seg_bytes, 0, keep_mapped) != 0) return -1;
         if (hex2_fd >= 0 && ch->seg_bytes > 0ULL) {
-            if (pread_full(hex2_fd, ch->buf.mapped, (size_t)ch->seg_bytes,
-                           tiles_file_off + ch->seg_off) != 0) {
+            if (ch->seg_off > UINT64_MAX - tiles_file_off ||
+                avk_pread_all(hex2_fd, ch->buf.mapped, (size_t)ch->seg_bytes, tiles_file_off + ch->seg_off) != 0) {
                 return -1;
             }
             flush_buf(ctx, &ch->buf);
@@ -787,19 +848,19 @@ int32_t avk_probe(uint8_t *out_name, uint64_t name_cap,
     };
     VkInstance inst = VK_NULL_HANDLE;
     if (fn.CreateInstance(&ici, NULL, &inst) != VK_SUCCESS) {
-        dlclose(fn.dl);
+        unload_vk_loader(fn.dl);
         return -3;
     }
     if (load_instance_fns(&fn, inst) != 0) {
         if (fn.DestroyInstance) fn.DestroyInstance(inst, NULL);
-        dlclose(fn.dl);
+        unload_vk_loader(fn.dl);
         return -4;
     }
 
     VkPhysicalDevice phys = pick_gpu_device(&fn, inst);
     if (!phys) {
         fn.DestroyInstance(inst, NULL);
-        dlclose(fn.dl);
+        unload_vk_loader(fn.dl);
         return -5;
     }
 
@@ -843,7 +904,7 @@ int32_t avk_probe(uint8_t *out_name, uint64_t name_cap,
     out_u32[7] = (uint32_t)nlen;
 
     fn.DestroyInstance(inst, NULL);
-    dlclose(fn.dl);
+    unload_vk_loader(fn.dl);
     return 0;
 }
 
@@ -873,7 +934,7 @@ void avk_destroy(uint64_t handle) {
         if (ctx->fn.DestroyDevice) ctx->fn.DestroyDevice(ctx->device, NULL);
     }
     if (ctx->instance && ctx->fn.DestroyInstance) ctx->fn.DestroyInstance(ctx->instance, NULL);
-    if (ctx->fn.dl) dlclose(ctx->fn.dl);
+    if (ctx->fn.dl) unload_vk_loader(ctx->fn.dl);
     free(ctx->inst_w_off_u32);
     free(ctx->inst_chunk);
     free(ctx->insts);

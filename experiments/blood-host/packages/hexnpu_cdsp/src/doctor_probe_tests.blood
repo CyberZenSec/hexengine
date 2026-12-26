@@ -1,5 +1,40 @@
 namespace hexnpu_cdsp
 
+test "Windows FastRPC prefers the MCDM driver over a same-named DLL on the search path" {
+    let mcdm = "C:\\Windows\\System32\\DriverStore\\FileRepository\\qcnspmcdm8480.inf_arm64_test\\libcdsprpc.dll\0"
+    let preferred = open_windows_cdsprpc(mcdm) { path =>
+        if (std.text.from_utf8_slice(path) ?? "") == mcdm { 41 } else { 72 }
+    }
+    assert preferred == 41
+    assert open_windows_cdsprpc(mcdm) { _ => 0 } == 0
+    for candidate in [mcdm, "\0"] {
+        let fallback = open_windows_cdsprpc(candidate) { path =>
+            if (std.text.from_utf8_slice(path) ?? "") == "libcdsprpc.dll\0" { 42 } else { 0 }
+        }
+        assert fallback == 42
+    }
+}
+
+test "Windows can probe the DLL without a POSIX device or a local skeleton" {
+    let p = FastrpcEnvProbe {
+        cdsp_dev_exists: false, cdsp_dev_rw: false, libcdsprpc_found: true,
+        skel_dir: "", skel_v79_found: false,
+    }
+    assert p.can_probe(true) && !p.can_probe(false)
+    p.libcdsprpc_found = false
+    assert !p.can_probe(true)
+}
+
+test "OS shims reject short driver paths and distinguish the current PID from zero" {
+    provide { FastrpcDl, ProcessProbe } {
+        let tiny: [u8; 2] = [42, 77]
+        assert FastrpcDl.find_mcdm_cdsprpc(mut tiny[..1]) == 0
+        assert tiny[0] == 0 && tiny[1] == 77
+        assert ProcessProbe.pid_alive(0) == 0
+        assert ProcessProbe.pid_alive(std.os.current_pid()) == 1
+    }
+}
+
 test "doctor cannot open a second CDSP handle or release another caller's guard" {
     provide { CdspHw } {
         let guard = process_cdsp_acquire()?

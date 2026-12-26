@@ -5,7 +5,7 @@ namespace hexnpu_cdsp
 //   - Wraps ANY `ComputeBackend` (Hexagon NPU, Co-Stream, Adreno GPU, Mock)
 //     with cached-path sysfs thermal surfing + Guard hysteresis.
 //   - Zero CDSP teardown/restart on thermal ramp!
-//   - Deterministically verifiable via `std.sys.MemFs` + `std.tasks.SimClock`.
+//   - Tests use `std.sys.MemFs` and `std.sys.Clock.Test` to simulate sensor readings and delays.
 // ============================================================================
 
 pub struct ThermalZoneEntry {

@@ -1,15 +1,8 @@
 namespace hexnpu_serve
 
-// ============================================================================
-// Deterministic `Tasks.Deterministic` + `SimClock` Verification Suite for `hexnpu_serve`!
-//   - Proves 6s idle CDSP release AND transparent resume, 429 busy rejection,
-//     flight cancellation, trie prefix KV gating, and @derive(std.Json) encoding
-//     in <1 ms virtual time with ZERO real-time sleeps!
-// ============================================================================
-
-test "verify: M4.0 SimClock + Tasks.Deterministic proves 6s idle release/resume, 429 busy, and cancel in <1ms" {
+test "verify: 6s idle release, resume, 429 while busy, and cancellation in virtual time" {
     provide { std.tasks.Tasks.Deterministic } {
-        provide { std.tasks.SimClock } {
+        provide { std.sys.Clock.Test } {
             let t0_ms = std.sys.Clock.now() / 1000000u64
             let timeout_ms = 6000u64
             let state = CdspIdleState.IdleActive
@@ -18,20 +11,20 @@ test "verify: M4.0 SimClock + Tasks.Deterministic proves 6s idle release/resume,
             let last_ms = t0_ms
 
             // 1. At t+5s: below 6s timeout -> stays active
-            std.sys.Clock.sleep(std.time.seconds(5i64))
+            std.sys.Clock.Test.advance(std.time.seconds(5))
             let t5_ms = std.sys.Clock.now() / 1000000u64
-            assert t5_ms >= t0_ms + 5000u64
+            assert t5_ms == t0_ms + 5000
             assert !should_release_idle_cdsp(state, last_ms, t5_ms, timeout_ms)
 
             // 2. At t+7s: >= 6s idle -> releases CDSP (`Inactive`), increments idle_releases!
-            std.sys.Clock.sleep(std.time.seconds(2i64))
+            std.sys.Clock.Test.advance(std.time.seconds(2))
             let t7_ms = std.sys.Clock.now() / 1000000u64
             assert should_release_idle_cdsp(state, last_ms, t7_ms, timeout_ms)
             state = CdspIdleState.Inactive
             idle_releases += 1u64
 
             // 3. New request arrives at t+10s -> transparent resume (`BusyInFlight`)!
-            std.sys.Clock.sleep(std.time.seconds(3i64))
+            std.sys.Clock.Test.advance(std.time.seconds(3))
             let t10_ms = std.sys.Clock.now() / 1000000u64
             assert !should_release_idle_cdsp(state, last_ms, t10_ms, timeout_ms)
             state = CdspIdleState.BusyInFlight
@@ -39,7 +32,7 @@ test "verify: M4.0 SimClock + Tasks.Deterministic proves 6s idle release/resume,
             last_ms = t10_ms
 
             // 4. Concurrent request while BusyInFlight -> MUST return 429 (`SessionError.Busy`) & block idle release!
-            std.sys.Clock.sleep(std.time.seconds(8i64))
+            std.sys.Clock.Test.advance(std.time.seconds(8))
             let t18_ms = std.sys.Clock.now() / 1000000u64
             assert !should_release_idle_cdsp(state, last_ms, t18_ms, timeout_ms)
             assert hexnpu_ir.session_error_http_status(hexnpu_ir.SessionError.Busy) == 429u16
@@ -55,7 +48,7 @@ test "verify: M4.0 SimClock + Tasks.Deterministic proves 6s idle release/resume,
 
             state = CdspIdleState.IdleActive
             last_ms = t18_ms
-            std.sys.Clock.sleep(std.time.seconds(6i64))
+            std.sys.Clock.Test.advance(std.time.seconds(6))
             let t24_ms = std.sys.Clock.now() / 1000000u64
             assert should_release_idle_cdsp(state, last_ms, t24_ms, timeout_ms)
             idle_releases += 1u64
@@ -508,7 +501,7 @@ test "agent protocol: flight sampler uses the prompt tail, accepted picks and gr
 }
 
 test "agent protocol: full vocabulary projection scores GGUF and packed INT8 rows without hardware" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.PoolTasks } {
         let hidden = Vec.filled(16, 1.0f32)
         let bytes = std.bytes.Bytes.new()
         bytes.push_u32_le(0)

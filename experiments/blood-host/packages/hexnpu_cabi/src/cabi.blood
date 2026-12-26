@@ -89,8 +89,8 @@ priv fn open_error(e: hexnpu_cdsp.NpuError) -> i32 {
     if e is .OpenFailed(-16) { HEX_ERR_BUSY } else { HEX_ERR_OPEN_FAILED }
 }
 
-// Blood 0.0.19 uses the high bit for the library image tag. Reserve it for
-// negative errors and try both tags on lookup. Slot and generation stay intact.
+// The library image tag includes bit 63. Clear it for positive C handles and
+// try both values on lookup, preserving the slot and generation.
 priv const SIGN_BIT: u64 = 1 << 63
 
 @derive(Copy)

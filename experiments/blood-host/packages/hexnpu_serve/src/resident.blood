@@ -385,8 +385,7 @@ pub enum CdspIdleState {
     IdleActive,
 }
 
-// Pure idle-release predicate (tested in virtual time with `SimClock` + `Tasks.Deterministic`!)
-// Uses a 3-state enum so invalid combinations (e.g. Inactive + InFlight) are unrepresentable!
+// Only an active session with no flight can expire, including at the exact timeout.
 pub fn should_release_idle_cdsp(
     state: CdspIdleState,
     last_activity_ms: u64,

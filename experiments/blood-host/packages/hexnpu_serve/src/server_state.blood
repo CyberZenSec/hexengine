@@ -2,7 +2,7 @@ namespace hexnpu_serve
 
 priv const STATE_SCHEMA_VERSION: u32 = 1
 
-@derive(std.Json)
+@derive(std.Json, std.Eq)
 priv struct ServerStateRecord {
     schema_version: u32,
     pid: u32,

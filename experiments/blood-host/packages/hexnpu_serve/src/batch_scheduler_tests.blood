@@ -1,5 +1,128 @@
 namespace hexnpu_serve
 
+// Each request needs prefill and two decode rows. New arrivals and cancellations
+// may interleave with either row, including when all other slots are busy.
+@derive(Copy, std.Eq, std.Hash)
+priv enum SlotWork { Free, Prefill, First, Last }
+
+@derive(Copy)
+priv enum BatchAction { Admit, Ready { slot: u64 }, Dispatch, Cancel { slot: u64 } }
+
+@derive(Copy)
+priv struct BatchModel {
+    cc: u64,
+    leak: bool = false,
+}
+
+impl verify.Named<BatchAction> for BatchModel {
+    fn action_name(_m: Self, a: BatchAction) -> str {
+        match a {
+            .Admit => "admit"
+            .Ready(_) => "prefilled"
+            .Dispatch => "dispatch"
+            .Cancel(_) => "cancel"
+        }
+    }
+}
+
+impl verify.Model<Vec<SlotWork>, BatchAction> for BatchModel {
+    fn init(m: Self, mut out: Vec<Vec<SlotWork>>) { out.push(Vec.filled(m.cc, SlotWork.Free)) }
+
+    fn actions(m: Self, _s: Vec<SlotWork>, mut out: Vec<BatchAction>) {
+        out.push(.Admit)
+        out.push(.Dispatch)
+        for i in 0..m.cc {
+            out.push(.Ready(i))
+            out.push(.Cancel(i))
+        }
+    }
+
+    fn step(m: Self, s: Vec<SlotWork>, a: BatchAction) -> Option<Vec<SlotWork>> {
+        let next = s.clone()
+        match a {
+            .Admit => {
+                for i in 0..m.cc {
+                    if s[i] is .Free { next[i] = .Prefill; break }
+                } else { return .None }
+            }
+            .Ready(i) if s[i] is .Prefill => next[i] = .First
+            .Cancel(i) if s[i] != .Free => next[i] = .Free
+            .Dispatch => for work in mut next {
+                if work is .First { work = .Last }
+                else if work is .Last && !m.leak { work = .Free }
+            }
+            _ => return .None
+        }
+        .Some(next)
+    }
+}
+
+// Only prefill and dispatch must make progress. No client has to cancel
+// and the whole batch need never be empty for each slot to become free.
+impl verify.Temporal<Vec<SlotWork>, BatchAction, u64, u8> for BatchModel {
+    fn holds(_m: Self, i: u64, s: Vec<SlotWork>) -> bool { s[i] is .Free }
+    fn law(_m: Self, a: BatchAction) -> Option<u8> {
+        match a {
+            .Dispatch => .Some(0)
+            .Ready(i) => .Some(i.to_u8() + 1)
+            _ => .None
+        }
+    }
+    fn law_bit(_m: Self, law: u8) -> u8 { law }
+    fn properties(m: Self, mut props: Vec<verify.Property<u64>>, mut fair: Vec<verify.Fairness<u8>>) {
+        fair.push(.Weak { law: 0 })
+        for i in 0..m.cc {
+            fair.push(.Weak { law: i.to_u8() + 1 })
+            props.push(.AlwaysEventually { pred: i })
+        }
+    }
+}
+
+// Replay every edge, including refused admissions at capacity, on the scheduler.
+impl verify.Sut<Vec<SlotWork>, BatchAction> for BatchScheduler {
+    fn reset(mut s: Self) { s = BatchScheduler.new(s.capacity().to_u16()) ?? return }
+    fn apply(mut s: Self, a: BatchAction) fails { verify.Refused } {
+        match a {
+            .Admit => { let _ = s.admit(s.generation) ?? fail verify.Refused {} }
+            .Ready(i) => s.prefilled(s.slots[i].handle, 1, 2) ?? fail verify.Refused {}
+            .Cancel(i) => s.complete(s.slots[i].handle) ?? fail verify.Refused {}
+            .Dispatch => {
+                let next: Vec<Option<u32>> = []
+                for row in s.step_batch().rows {
+                    next.push(if row.token == 2 { .Some(1u32) } else { .None })
+                }
+                s.finish_step(next) ?? fail verify.Refused {}
+            }
+        }
+    }
+    fn observe(s: Self) -> Vec<SlotWork> {
+        let work: Vec<SlotWork> = []
+        for e in s.slots {
+            work.push(match e.phase {
+                .Completed => .Free
+                .Prefill => .Prefill
+                .Decode => if e.position == 1 { .First } else { .Last }
+            })
+        }
+        work
+    }
+}
+
+test "continuous batching frees every admitted slot under fair prefill and dispatch" {
+    // Every combination of the four slot states must be reachable.
+    for (cc, states) in [(1u64, 4u64), (2, 16), (3, 64)] {
+        let spec = verify.spec<BatchModel, Vec<SlotWork>, BatchAction>(BatchModel { cc })
+        let space = spec.explore(.{ deadlock: true })
+        assert space.states_len() == states
+        let scheduler = BatchScheduler.new(cc.to_u16())?
+        spec.conform(space, mut scheduler, .{})
+        spec.liveness(space, .{})
+    }
+    let mutant = verify.spec<BatchModel, Vec<SlotWork>, BatchAction>(BatchModel { cc: 2, leak: true })
+    let proof = mutant.try_liveness(mutant.explore(.{}), .{})
+    verify.breaks("skip_final_release", proof, kind: .Some(.Liveness)).assert_caught()
+}
+
 @budget(max_heap_allocs: 0)
 priv fn decode_pair(mut scheduler: BatchScheduler) fails { BatchError } {
     let batch = scheduler.step_batch()

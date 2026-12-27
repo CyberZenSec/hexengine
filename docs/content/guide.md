@@ -1,6 +1,6 @@
 # Quick start & API
 
-Build the Blood host and try the scheduler offline. Then wake Hexagon to serve a local GGUF. Start at the repository root on Linux arm64 with [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), a C23-capable Clang and Podman.
+Build the Blood host and try the scheduler offline. Then wake Hexagon to serve a local GGUF. Start at the repository root on Linux arm64 with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), a C23-capable Clang and Podman.
 
 ## Five steps to a local server
 

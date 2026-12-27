@@ -1,4 +1,4 @@
-namespace hexengine_docs
+namespace docs
 
 // Inspect the markup emitted by this generator. Resolve fragments against
 // the destination page, including a bare #id referring to the current one.

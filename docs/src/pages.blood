@@ -1,4 +1,4 @@
-namespace hexengine_docs
+namespace docs
 
 @derive(Copy, Eq)
 priv enum Chapter { Start, Internals, Reference }

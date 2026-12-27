@@ -1,4 +1,4 @@
-namespace hexengine_docs
+namespace docs
 
 priv const ARTWORK: [str; 2] = ["hexengine-banner.png", "hexengine-icon.png"]
 

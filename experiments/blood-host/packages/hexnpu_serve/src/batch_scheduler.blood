@@ -81,7 +81,9 @@ pub fn BatchScheduler.admit(mut s: BatchScheduler, request_id: u64) -> RequestSl
 
 pub fn BatchScheduler.admit_preferred(
     mut s: BatchScheduler, request_id: u64, preferred: Option<u64>,
-) -> RequestSlot fails { BatchError } {
+) -> RequestSlot fails { BatchError }
+    requires s.capacity() > 0
+    ensures { h => h.index < s.capacity() && h.request_id == request_id && s.phase(h) is .Some(.Prefill) } {
     let free = s.capacity()
     for i in 0..s.capacity() {
         if s.is_slot_free(i) {
@@ -102,13 +104,15 @@ pub fn BatchScheduler.prefilled(mut s: BatchScheduler, h: RequestSlot, position:
     s.slots[h.index] = BatchEntry { handle: h, phase: .Decode, position, token }
 }
 
-pub fn BatchScheduler.complete(mut s: BatchScheduler, h: RequestSlot) fails { BatchError } {
+pub fn BatchScheduler.complete(mut s: BatchScheduler, h: RequestSlot) fails { BatchError }
+    ensures { _ => s.phase(h) is .Some(.Completed) } {
     if (s.phase(h) ?? RequestPhase.Completed) == .Completed { fail .InvalidTransition }
     s.slots[h.index].phase = .Completed
 }
 
 /// An outstanding batch stays stable across admission, cancellation and retry.
-pub fn BatchScheduler.step_batch(mut s: BatchScheduler) -> StepBatch {
+pub fn BatchScheduler.step_batch(mut s: BatchScheduler) -> StepBatch
+    ensures { batch => batch.rows.len() <= s.capacity() } {
     if s.rows.is_empty() {
         for e in s.slots {
             if e.phase == .Decode {
@@ -120,7 +124,9 @@ pub fn BatchScheduler.step_batch(mut s: BatchScheduler) -> StepBatch {
 }
 
 /// None ends a sequence. Discard results for canceled or recycled requests.
-pub fn BatchScheduler.finish_step(mut s: BatchScheduler, next: [Option<u32>]) fails { BatchError } {
+pub fn BatchScheduler.finish_step(mut s: BatchScheduler, next: [Option<u32>]) fails { BatchError }
+    requires s.rows.len() <= s.capacity()
+    ensures { _ => s.rows.is_empty() } {
     if s.rows.len() != next.len() { fail .InvalidBatch }
     for i in 0..next.len() {
         let h = s.rows[i].slot

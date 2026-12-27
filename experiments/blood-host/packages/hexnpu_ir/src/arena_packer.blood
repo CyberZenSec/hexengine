@@ -32,7 +32,12 @@ pub fn ArenaPacker.reserve(mut p: ArenaPacker, bytes: u64, alignment: u64) -> (u
 /// Validate before changing any counter, including on a failed rollover.
 pub fn ArenaPacker.reserve_split(
     mut p: ArenaPacker, bytes: u64, alignment: u64, decode_bytes: u64,
-) -> (u32, u64) fails { ArenaError } {
+) -> (u32, u64) fails { ArenaError }
+    requires !p.fill.is_empty() && p.fill.len() <= HEX2_MAX_ARENAS
+    requires p.fill[p.fill.len() - 1] <= HEX2_ARENA_MAX_BYTES
+    ensures { span => span.0.to_u64() + 1 == p.fill.len() && p.fill.len() <= HEX2_MAX_ARENAS &&
+        alignment != 0 && span.1 % alignment == 0 &&
+        span.1 <= HEX2_ARENA_MAX_BYTES && bytes <= HEX2_ARENA_MAX_BYTES - span.1 } {
     if bytes > HEX2_ARENA_MAX_BYTES || decode_bytes > bytes { fail .InvalidSize }
     if alignment != 128 && alignment != 1024 { fail .InvalidAlignment }
     let mask = alignment - 1

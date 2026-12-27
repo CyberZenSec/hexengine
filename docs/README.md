@@ -1,16 +1,16 @@
 # HexEngine documentation
 
-This standalone Blood 0.0.23 package builds six static pages. The generator needs the two PNGs from the repository’s `assets/` directory. It never loads an inference backend or opens a DSP session.
+This standalone Blood 0.0.25 package builds six static pages. The generator needs the two PNGs from the repository’s `assets/` directory. It never loads an inference backend or opens a DSP session.
 
 ## Build and preview
 
-Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) with its matching `std-store` and Clang 16 or later. From the repository root, run the following commands in one shell.
+Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with its matching `std-store` and Clang 16 or later. From the repository root, run the following commands in one shell.
 
 ```sh
 cd docs
 export PATH="$HOME/.blood/bin:$PATH"
 blood pkg fetch
-blood run hexengine_docs.main
+blood run --release
 ```
 
 Open `dist/index.html` in a browser. All links and asset paths are relative, so the pages also work under a GitHub Pages project path. For an optional HTTP preview at [127.0.0.1:8000](http://127.0.0.1:8000/), run this command inside `docs/`.
@@ -42,14 +42,14 @@ The pages work without JavaScript, external fonts or a CDN. The browser’s nati
 ```sh
 blood check
 blood lint
-blood lint --dead --entry hexengine_docs.main src/
+blood lint --dead --entry docs.main src/*.blood
 blood test
-blood run hexengine_docs.main
+blood run --release
 ```
 
 Tests cover escaping, Markdown, navigation, SVG labels, asset copies and local links including fragments. The integration test builds a complete site in a temporary directory and releases it on exit.
 
-CI requires zero lint findings across the package and checks `src/` for dead and test-only definitions. Blood 0.0.23 delegates named Markdown entities to `pkg/html`, so the generator needs no lint exceptions.
+CI requires zero lint findings across the package and checks `src/` for dead and test-only definitions. Blood 0.0.25 delegates named Markdown entities to `pkg/html`, so the generator needs no lint exceptions.
 
 ## Publish
 

@@ -1,4 +1,4 @@
-namespace hexengine_docs
+namespace docs
 
 test "document mode renders heading IDs, GFM tables, lists, links and fenced code" {
     let html = markdown("## Bus\n\n| M | Speed |\n|---|---|\n| 1 | 31 |\n\n- [Read](guide.html) `--cc`\n\n```sh\nx < y && y > z\n```\n")

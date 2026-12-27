@@ -71,7 +71,7 @@ int32_t n = h > 0 ? hexengine_generate(h, prompt, prompt_len, 16, 0.0f, out, siz
 if (h > 0) hexengine_close(h);
 ```
 
-Build from source with [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and Clang 20 or newer.
+Build from source with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang 20 or newer.
 Blood keeps its workspace store in the user cache. The commands below use `.blood/` for build outputs, so a warning about ignoring that directory as a workspace store is expected.
 
 ```sh
@@ -82,6 +82,8 @@ blood build packages/hexnpu_cabi --release --opt 3 --lto thin \
   --emit cdylib --rt-prefix hexengine --emit-header .blood/hexengine.h -o .blood/libhexengine.so
 ./.blood/hexnpu doctor
 ```
+
+For Windows ARM64 cross-builds on Linux, install Zig and use `BLOOD_CC="$PWD/scripts/clang-windows-arm64"` with `--target windows-arm64` from the same directory. Blood requires the `clang` prefix for ThinLTO.
 
 <details>
 <summary><strong>Build Hexagon DSP skeleton (-mv81 X2 Elite or -mv79 OnePlus Pad 3)</strong></summary>

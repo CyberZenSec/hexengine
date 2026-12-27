@@ -8,6 +8,32 @@ priv fn sample_state(pid: u32) -> ServerStateRecord {
     }
 }
 
+test "atomic server state round-trips and rejects truncated publications" (seed: u64) {
+    verify.property(seed: seed, trials: 128, name: "server_state") { mut t =>
+        provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+            let path = "/run/state.json"
+            let record = sample_state(t.draw<u32>())
+            record.port = t.draw<u16>()
+            record.ctx = t.draw<u32>()
+            record.started_unix_s = t.draw<i64>()
+            record.model = t.utf8(64)
+            record.alias = t.utf8(32)
+            record.endpoints.push(t.utf8(32))
+            let .Some(file) = publish_state(path, record) else { return false }
+            let saved = read_state(path) ?? return false
+            if saved != record { return false }
+
+            let bytes = std.sys.Fs.read(path) ?? return false
+            std.sys.Fs.write_atomic(path, bytes[..t.pick(bytes.len())]) ?? return false
+            let _ = read_state(path) catch {
+                std.json.Bad { .. } => return (try owned_state(file)) is .Ok(.None)
+                std.sys.IoError { .. } => return false
+            }
+            false
+        }
+    }
+}
+
 test "state discovery respects override, XDG, HOME and LOCALAPPDATA in order" {
     provide { std.sys.Env.Test } {
         assert state_file_path().is_empty()

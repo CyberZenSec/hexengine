@@ -1,4 +1,4 @@
-namespace hexengine_docs
+namespace docs
 
 // Only repository-authored pages may use raw HTML (including diagram markup).
 priv fn markdown(source: str) -> str {

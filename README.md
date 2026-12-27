@@ -101,7 +101,7 @@ podman run --rm -v "$PWD:/work:Z" -w /work/dsp \
     cmake --build build -j && cmake --install build
   '
 ```
-Pass `-DHEXAGON_ARCH=v79` for Snapdragon 8 Elite (`SM8750`).
+Pass `-DHEXAGON_ARCH=v79` for Snapdragon 8 Elite (`SM8750`), or `-DHEXAGON_ARCH=v73` for Snapdragon X Elite / X Plus (`X1E`/`X1P`).
 </details>
 
 ---

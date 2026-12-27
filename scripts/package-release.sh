@@ -33,6 +33,9 @@ install -m 644 "$dsp/libhex2_skel.so" "$stage/share/hexengine/"
 if [[ -f "$dsp/libhex2_skel_v79.so" ]]; then
     install -m 644 "$dsp/libhex2_skel_v79.so" "$stage/share/hexengine/"
 fi
+if [[ -f "$dsp/libhex2_skel_v73.so" ]]; then
+    install -m 644 "$dsp/libhex2_skel_v73.so" "$stage/share/hexengine/"
+fi
 cp "$root"/{LICENSE,THIRD_PARTY_NOTICES.md,install.sh} "$stage/"
 cd "$root/dist"
 tar --owner=0 --group=0 --numeric-owner -czf "$archive" -C "$stage" bin lib include share LICENSE THIRD_PARTY_NOTICES.md install.sh

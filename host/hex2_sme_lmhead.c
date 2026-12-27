@@ -13,7 +13,13 @@
 #include "hex2_sampler.h"
 
 #include <arm_neon.h>
-#include <arm_sme.h>
+#if defined(__has_include)
+#  if __has_include(<arm_sme.h>)
+#    include <arm_sme.h>
+#    define HEX2_HAVE_SME_INTRINSICS 1
+#  endif
+#endif
+#include <asm/hwcap.h>
 #include <linux/futex.h>
 #include <math.h>
 #include <pthread.h>
@@ -21,12 +27,45 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
+#ifndef HWCAP2_SME
+#define HWCAP2_SME (1UL << 23)
+#endif
+#ifndef HWCAP2_SME_I8I32
+#define HWCAP2_SME_I8I32 (1UL << 26)
+#endif
+
 #define SME_MAX_THREADS 18
+
+static int host_ncpus(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+    if (n > SME_MAX_THREADS) n = SME_MAX_THREADS;
+    return (int)n;
+}
+
+static int host_has_sme_i8(void) {
+#ifdef HEX2_HAVE_SME_INTRINSICS
+    static int cached = -1;
+    if (cached < 0) {
+        const char *force = getenv("HEX2_FORCE_NEON");
+        if (force && atoi(force) != 0) {
+            cached = 0;
+        } else {
+            unsigned long hw2 = getauxval(AT_HWCAP2);
+            cached = ((hw2 & (HWCAP2_SME | HWCAP2_SME_I8I32)) == (HWCAP2_SME | HWCAP2_SME_I8I32)) ? 1 : 0;
+        }
+    }
+    return cached;
+#else
+    return 0;
+#endif
+}
 
 static inline uint64_t now_ns(void) {
     struct timespec ts;
@@ -56,12 +95,13 @@ void hex2_sme_pack_i8(const int8_t *src, int8_t *dst, int rows, int k) {
     }
 }
 
+#ifdef HEX2_HAVE_SME_INTRINSICS
 __attribute__((target("+sme"), noinline))
 __arm_locally_streaming __arm_new("za")
-static void sme_i8_range(const int8_t * __restrict A_p,
-                         const int8_t * __restrict B_p,
-                         int32_t * __restrict C,
-                         int M, int K, int N, int n0, int n1) {
+static void sme_i8_range_hw(const int8_t * __restrict A_p,
+                            const int8_t * __restrict B_p,
+                            int32_t * __restrict C,
+                            int M, int K, int N, int n0, int n1) {
     const int k4 = K >> 2;
     const svbool_t pg = svptrue_b8();
     const svbool_t pg32 = svptrue_b32();
@@ -111,6 +151,89 @@ static void sme_i8_range(const int8_t * __restrict A_p,
             }
         }
     }
+}
+#endif
+
+/* ARMv8.2+ NEON dotprod fallback operating directly on the SME [N/16][K/4][16][4] layout. */
+static void neon_i8_range(const int8_t * __restrict A_p,
+                          const int8_t * __restrict B_p,
+                          int32_t * __restrict C,
+                          int M, int K, int N, int n0, int n1) {
+    const int k4 = K >> 2;
+    const int m_blocks = (M + 15) >> 4;
+
+    for (int nb = n0; nb < n1; nb += 16) {
+        const int8_t *b = B_p + (size_t)(nb >> 4) * (size_t)k4 * 64U;
+        for (int mb = 0; mb < m_blocks; ++mb) {
+            const int8_t *a = A_p + (size_t)mb * (size_t)k4 * 64U;
+            const int mr = (M - mb * 16 < 16) ? (M - mb * 16) : 16;
+            int r = 0;
+            for (; r + 1 < mr; r += 2) {
+                int32x4_t c00 = vdupq_n_s32(0), c01 = vdupq_n_s32(0);
+                int32x4_t c02 = vdupq_n_s32(0), c03 = vdupq_n_s32(0);
+                int32x4_t c10 = vdupq_n_s32(0), c11 = vdupq_n_s32(0);
+                int32x4_t c12 = vdupq_n_s32(0), c13 = vdupq_n_s32(0);
+                const int8_t *bp = b;
+                const int8_t *ap = a + (size_t)r * 4U;
+                for (int k = 0; k < k4; ++k, bp += 64, ap += 64) {
+                    int32_t aw0, aw1;
+                    memcpy(&aw0, ap, 4);
+                    memcpy(&aw1, ap + 4, 4);
+                    const int8x16_t va0 = vreinterpretq_s8_s32(vdupq_n_s32(aw0));
+                    const int8x16_t va1 = vreinterpretq_s8_s32(vdupq_n_s32(aw1));
+                    const int8x16_t vb0 = vld1q_s8(bp + 0);
+                    const int8x16_t vb1 = vld1q_s8(bp + 16);
+                    const int8x16_t vb2 = vld1q_s8(bp + 32);
+                    const int8x16_t vb3 = vld1q_s8(bp + 48);
+                    c00 = vdotq_s32(c00, vb0, va0);
+                    c01 = vdotq_s32(c01, vb1, va0);
+                    c02 = vdotq_s32(c02, vb2, va0);
+                    c03 = vdotq_s32(c03, vb3, va0);
+                    c10 = vdotq_s32(c10, vb0, va1);
+                    c11 = vdotq_s32(c11, vb1, va1);
+                    c12 = vdotq_s32(c12, vb2, va1);
+                    c13 = vdotq_s32(c13, vb3, va1);
+                }
+                int32_t *cr0 = C + (size_t)(mb * 16 + r) * (size_t)N + nb;
+                int32_t *cr1 = cr0 + N;
+                vst1q_s32(cr0 + 0, c00); vst1q_s32(cr0 + 4, c01);
+                vst1q_s32(cr0 + 8, c02); vst1q_s32(cr0 + 12, c03);
+                vst1q_s32(cr1 + 0, c10); vst1q_s32(cr1 + 4, c11);
+                vst1q_s32(cr1 + 8, c12); vst1q_s32(cr1 + 12, c13);
+            }
+            for (; r < mr; ++r) {
+                int32x4_t c0 = vdupq_n_s32(0), c1 = vdupq_n_s32(0);
+                int32x4_t c2 = vdupq_n_s32(0), c3 = vdupq_n_s32(0);
+                const int8_t *bp = b;
+                const int8_t *ap = a + (size_t)r * 4U;
+                for (int k = 0; k < k4; ++k, bp += 64, ap += 64) {
+                    int32_t aw;
+                    memcpy(&aw, ap, 4);
+                    const int8x16_t va = vreinterpretq_s8_s32(vdupq_n_s32(aw));
+                    c0 = vdotq_s32(c0, vld1q_s8(bp + 0),  va);
+                    c1 = vdotq_s32(c1, vld1q_s8(bp + 16), va);
+                    c2 = vdotq_s32(c2, vld1q_s8(bp + 32), va);
+                    c3 = vdotq_s32(c3, vld1q_s8(bp + 48), va);
+                }
+                int32_t *crow = C + (size_t)(mb * 16 + r) * (size_t)N + nb;
+                vst1q_s32(crow + 0, c0); vst1q_s32(crow + 4, c1);
+                vst1q_s32(crow + 8, c2); vst1q_s32(crow + 12, c3);
+            }
+        }
+    }
+}
+
+static void sme_i8_range(const int8_t * __restrict A_p,
+                         const int8_t * __restrict B_p,
+                         int32_t * __restrict C,
+                         int M, int K, int N, int n0, int n1) {
+#ifdef HEX2_HAVE_SME_INTRINSICS
+    if (host_has_sme_i8()) {
+        sme_i8_range_hw(A_p, B_p, C, M, K, N, n0, n1);
+        return;
+    }
+#endif
+    neon_i8_range(A_p, B_p, C, M, K, N, n0, n1);
 }
 
 typedef struct {
@@ -412,7 +535,7 @@ static int g_cpu[SME_MAX_THREADS];              /* g_cpu[tid]: core of worker ti
 static void sme_pool_ensure_init(void);
 
 void hex2_sme_set_main_cpu(int cpu) {
-    if (!g_pool.inited && cpu >= 0 && cpu < SME_MAX_THREADS) {
+    if (!g_pool.inited && cpu >= 0 && cpu < host_ncpus()) {
         g_main_cpu = cpu;
         sme_pool_ensure_init();
     }
@@ -504,10 +627,13 @@ static void *sme_pool_worker(void *arg) {
 static void sme_pool_ensure_init(void) {
     if (g_pool.inited) return;
     memset(&g_pool, 0, sizeof(g_pool));
+    (void)host_has_sme_i8();
+    const int ncpus = host_ncpus();
+    if (g_main_cpu >= ncpus) g_main_cpu = 0;
     const char *c0 = getenv("HEX2_SME_CPU0");
-    const int use_cpu0 = g_main_cpu == 0 || (c0 && atoi(c0) != 0);
+    const int use_cpu0 = (ncpus <= 1) || g_main_cpu == 0 || (c0 && atoi(c0) != 0);
     g_nwork = 0;
-    for (int c = 0; c < SME_MAX_THREADS; ++c)
+    for (int c = 0; c < ncpus; ++c)
         if (c != g_main_cpu && (c != 0 || use_cpu0)) g_cpu[++g_nwork] = c;
     for (int t = 1; t <= g_nwork; ++t) {
         pthread_attr_t attr;
@@ -756,7 +882,8 @@ hex2_lmsk_t *hex2_lmsk_build(const int8_t *B8_packed, const float *s8, int K, in
     }
     pthread_t th[SME_MAX_THREADS];
     lmsk_job_t jobs[SME_MAX_THREADS];
-    const int nt = sk->nblk < SME_MAX_THREADS ? sk->nblk : SME_MAX_THREADS;
+    const int max_build = host_ncpus();
+    const int nt = sk->nblk < max_build ? sk->nblk : max_build;
     int started = 0;
     for (int t = 0; t < nt; ++t) {
         jobs[t] = (lmsk_job_t){ sk, B8_packed, s8, (sk->nblk * t) / nt, (sk->nblk * (t + 1)) / nt };

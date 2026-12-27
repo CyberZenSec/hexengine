@@ -1567,6 +1567,13 @@ static void engine_close(engine_t *e) {
     rpcmem_deinit();
 }
 
+static int host_ncpus(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+    if (n > 18) n = 18;
+    return (int)n;
+}
+
 static int parse_cores(const char *s, int *out, int max) {
     int n = 0;
     while (s && *s && n < max) {
@@ -2622,10 +2629,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    const int ncpus = host_ncpus();
     if (use_gpu) {
-        printf("=== HexEngine v2 (Adreno X2-90 Vulkan dp4acc + 18C SME LM head) ===\n");
+        printf("=== HexEngine v2 (Adreno Vulkan dp4acc + %dC host LM head) ===\n", ncpus);
     } else {
-        printf("=== HexEngine v2 (CDSP layer VM + CPU co-streaming + 18C SME LM head) ===\n");
+        printf("=== HexEngine v2 (CDSP layer VM + CPU co-streaming + %dC host LM head) ===\n", ncpus);
         rpcmem_init();
         struct remote_rpc_control_unsigned_module umod = { .domain = CDSP_DOMAIN_ID, .enable = 1 };
         (void)remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &umod, sizeof(umod));
@@ -2767,10 +2775,12 @@ int main(int argc, char **argv) {
                (hdr->vocab_bytes - hdr->vocab_emb_off) / 1048576.0,
                vocab_mmap_emb ? "zero-copy mmap" : "copied");
     } else {
-        /* CPU co-streaming split (dense models), MoE Regime 1/2, or ASR */
+        /* CPU co-streaming split (dense models), MoE Regime 1/2, or ASR.
+         * On 18C/v81 (8x HVX) 0.20 balances the pipelines; on <=12C/v73 (4x HVX) 0.35 fits best. */
         const int no_split = is_moe || is_asr;
         const char *frac_env = getenv("HEX2_CPU_FRAC");
-        const double frac = no_split ? 0.0 : (frac_env ? atof(frac_env) : HEX2_CPU_FRAC_DEFAULT);
+        const double default_frac = ncpus >= 18 ? HEX2_CPU_FRAC_DEFAULT : 0.35;
+        const double frac = no_split ? 0.0 : (frac_env ? atof(frac_env) : default_frac);
         long r_l = no_split ? 0L : (lround(frac * (double)ffn / 256.0) * 256L);
         if (r_l < 0) r_l = 0;
         if (!no_split && r_l > (long)ffn - 256L) r_l = (long)ffn - 256L;
@@ -2916,7 +2926,7 @@ int main(int argc, char **argv) {
     lm.dim = dim;
     lm.V = V;
     lm.V64 = V & ~63U;
-    lm.threads = th_env ? atoi(th_env) : 18;
+    lm.threads = th_env ? atoi(th_env) : ncpus;
     lm.b8 = (const int8_t *)seg_vocab;
     lm.s8 = (const float *)(seg_vocab + hdr->vocab_scales_off);
     lm.output_mult = (fext && fext->magic == HEX2_EXT_MAGIC && fext->output_multiplier > 0.0f)
@@ -2956,31 +2966,48 @@ int main(int argc, char **argv) {
     int cs_threads = 0;
     if (R || E.im.moe_offload) {
         const char *th = getenv("HEX2_CPU_THREADS");
-        cs_threads = th ? atoi(th) : HEX2_CPU_THREADS_DEFAULT;
+        const int default_cs = ncpus >= 18 ? HEX2_CPU_THREADS_DEFAULT : (ncpus > 1 ? ncpus - 1 : 1);
+        cs_threads = th ? atoi(th) : default_cs;
         int cores[18];
         int nc = parse_cores(getenv("HEX2_CPU_CORES"), cores, 18);
+        {
+            int w = 0;
+            for (int i = 0; i < nc; ++i) if (cores[i] >= 0 && cores[i] < ncpus) cores[w++] = cores[i];
+            nc = w;
+        }
         if (nc == 0) {
-            /* main thread on cpu6, then its Prime cluster, the Perf cluster without cpu0, the other Prime
-             * cluster. cpu0 takes most IRQs and per-CPU kernel work: a spinning worker pinned there is
-             * preempted now and then, and every layer waits for it. */
-            for (int c = 6; c < 12; ++c) cores[nc++] = c;
-            for (int c = 1; c < 6; ++c) cores[nc++] = c;
-            for (int c = 12; c < 18; ++c) cores[nc++] = c;
+            if (ncpus >= 18) {
+                /* main thread on cpu6, then its Prime cluster, the Perf cluster without cpu0, the other Prime
+                 * cluster. cpu0 takes most IRQs and per-CPU kernel work: a spinning worker pinned there is
+                 * preempted now and then, and every layer waits for it. */
+                for (int c = 6; c < 12; ++c) cores[nc++] = c;
+                for (int c = 1; c < 6; ++c) cores[nc++] = c;
+                for (int c = 12; c < 18; ++c) cores[nc++] = c;
+            } else if (ncpus > 1) {
+                const int mid = ncpus / 2;
+                for (int c = mid; c < ncpus; ++c) cores[nc++] = c;
+                for (int c = 1; c < mid; ++c) cores[nc++] = c;
+            } else {
+                cores[nc++] = 0;
+            }
         }
         if (cs_threads < 1) cs_threads = 1;
         if (cs_threads > nc) cs_threads = nc;
         int pin[18];
         for (int t = 0; t < cs_threads; ++t) pin[t] = cores[t];
-        /* the main thread runs LM-head slice 0 on its co-stream core: the SME pool's workers take the other cores */
+        /* the main thread runs LM-head slice 0 on its co-stream core: the LM pool's workers take the other cores */
         hex2_sme_set_main_cpu(pin[0]);
         /* Multi-token steps that co-stream (prefill without a full-FFN DSP program) run i8mm GEMM tiles on
          * HEX2_CPU_GEMM=<n> threads (n includes the main thread; 0 or 1 = per-row workers): the main thread
-         * on its core plus workers on HEX2_CPU_GEMM_CORES (default HEX2_CPU_GEMM_CORES_DEFAULT). */
+         * on its core plus workers on HEX2_CPU_GEMM_CORES (default HEX2_CPU_GEMM_CORES_DEFAULT on 18C). */
         int gcores[18];
         int ngc = parse_cores(getenv("HEX2_CPU_GEMM_CORES"), gcores, 18);
-        if (ngc == 0) ngc = parse_cores(HEX2_CPU_GEMM_CORES_DEFAULT, gcores, 18);
+        if (ngc == 0) {
+            if (ncpus >= 18) ngc = parse_cores(HEX2_CPU_GEMM_CORES_DEFAULT, gcores, 18);
+            else for (int c = 1; c < ncpus; ++c) gcores[ngc++] = c;
+        }
         int gw = 0;
-        for (int i = 0; i < ngc; ++i) if (gcores[i] != pin[0]) gcores[gw++] = gcores[i]; /* main is thread 0 */
+        for (int i = 0; i < ngc; ++i) if (gcores[i] >= 0 && gcores[i] < ncpus && gcores[i] != pin[0]) gcores[gw++] = gcores[i]; /* main is thread 0 */
         const char *g_env = getenv("HEX2_CPU_GEMM");
         int gemm_threads = (E.im.moe_offload || (dsp->pf_cap && dsp->pf_no_cpu)) ? 0 : g_env ? atoi(g_env) : gw + 1;
         if (gemm_threads > gw + 1) gemm_threads = gw + 1;

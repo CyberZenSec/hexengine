@@ -52,7 +52,13 @@ int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, co
 
 int32_t oryon_has_sme(void) {
 #if ORYON_USE_SME
-    return (getauxval(AT_HWCAP2) & HWCAP2_SME) != 0;
+    static int32_t cached = -1;
+    int32_t v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        v = (getauxval(AT_HWCAP2) & HWCAP2_SME) != 0 ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
 #else
     return 0;
 #endif
@@ -90,11 +96,24 @@ uint64_t oryon_qtimer_now(void) {
 #endif
 }
 
-/* 3. Android and Windows use bounded acquire polling. */
+/* 3. Use FEAT_WFxT (`wfet`) when the CPU advertises HWCAP2_WFXT (Oryon Gen-2/Gen-3);
+ *    fall back to bounded acquire polling on Oryon Gen-1 (X1), Android, and Windows. */
 #if defined(__ANDROID__) || defined(_WIN32)
-#define ORYON_WAIT_ISA
+#define ORYON_HAS_WFXT_ASM 0
 #else
-#define ORYON_WAIT_ISA __attribute__((target("+rcpc3,+wfxt")))
+#define ORYON_HAS_WFXT_ASM 1
+#ifndef HWCAP2_WFXT
+#define HWCAP2_WFXT (1UL << 31)
+#endif
+static int32_t oryon_has_wfxt(void) {
+    static int32_t cached = -1;
+    int32_t v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (v < 0) {
+        v = (getauxval(AT_HWCAP2) & HWCAP2_WFXT) != 0 ? 1 : 0;
+        __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
 #endif
 
 typedef enum { WAIT_GE_SEQ, WAIT_EQ, WAIT_NE } oryon_wait_kind;
@@ -104,17 +123,11 @@ static inline bool oryon_ready(uint32_t cur, uint32_t want, oryon_wait_kind kind
     return kind == WAIT_EQ ? cur == want : cur != want;
 }
 
-static inline __attribute__((always_inline)) uint32_t oryon_wait_u32(
+#if ORYON_HAS_WFXT_ASM
+__attribute__((target("+wfxt"), noinline))
+static uint32_t oryon_wfet_once(
     const volatile uint32_t *p, uint32_t want, uint32_t ticks, oryon_wait_kind kind
 ) {
-    for (uint32_t spin = 0; spin < 32U; ++spin) {
-        const uint32_t cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
-        if (oryon_ready(cur, want, kind)) return cur;
-        __asm__ volatile("yield" ::: "memory");
-    }
-#if defined(__ANDROID__) || defined(_WIN32)
-    (void)ticks; /* Blood checks the overall deadline and RPC liveness between polls. */
-#else
     uint32_t cur;
     __asm__ volatile("ldaxr %w0, [%1]" : "=&r"(cur) : "r"(p) : "memory");
     if (oryon_ready(cur, want, kind)) {
@@ -123,19 +136,36 @@ static inline __attribute__((always_inline)) uint32_t oryon_wait_u32(
     }
     const uint64_t deadline = oryon_qtimer_now() + ticks;
     __asm__ volatile("wfet %0" : : "r"(deadline) : "memory");
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
 #endif
+
+static inline __attribute__((always_inline)) uint32_t oryon_wait_u32(
+    const volatile uint32_t *p, uint32_t want, uint32_t ticks, oryon_wait_kind kind
+) {
+    for (uint32_t spin = 0; spin < 32U; ++spin) {
+        const uint32_t cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+        if (oryon_ready(cur, want, kind)) return cur;
+        __asm__ volatile("yield" ::: "memory");
+    }
+#if ORYON_HAS_WFXT_ASM
+    if (oryon_has_wfxt()) {
+        return oryon_wfet_once(p, want, ticks, kind);
+    }
+#endif
+    (void)ticks; /* Blood checks the overall deadline and RPC liveness between polls. */
     return __atomic_load_n(p, __ATOMIC_ACQUIRE);
 }
 
-ORYON_WAIT_ISA uint32_t oryon_wfet_wait_ge_seq(uint64_t addr, uint32_t want, uint32_t ticks) {
+uint32_t oryon_wfet_wait_ge_seq(uint64_t addr, uint32_t want, uint32_t ticks) {
     return oryon_wait_u32((const uint32_t *)(uintptr_t)addr, want, ticks, WAIT_GE_SEQ);
 }
 
-ORYON_WAIT_ISA uint32_t oryon_wfet_wait_eq(uint64_t addr, uint32_t want, uint32_t ticks) {
+uint32_t oryon_wfet_wait_eq(uint64_t addr, uint32_t want, uint32_t ticks) {
     return oryon_wait_u32((const uint32_t *)(uintptr_t)addr, want, ticks, WAIT_EQ);
 }
 
-ORYON_WAIT_ISA uint32_t oryon_wfet_wait_ne_u32(const uint32_t *p, uint32_t old, uint32_t ticks) {
+uint32_t oryon_wfet_wait_ne_u32(const uint32_t *p, uint32_t old, uint32_t ticks) {
     return oryon_wait_u32(p, old, ticks, WAIT_NE);
 }
 
@@ -143,7 +173,7 @@ ORYON_WAIT_ISA uint32_t oryon_wfet_wait_ne_u32(const uint32_t *p, uint32_t old, 
 /* 4. Isolated 512-bit SME outer-product INT8->INT32 16x16 tile (`SVL = 64 B`, `svmopa_za32_s8_m`). */
 __attribute__((target("+sme"), noinline))
 __arm_locally_streaming __arm_new("za")
-void oryon_sme_smopa_i8(
+static void oryon_sme_smopa_i8_hw(
     const int8_t *restrict a_pack,
     const int8_t *restrict b_pack,
     int32_t *restrict c_out,
@@ -165,7 +195,7 @@ void oryon_sme_smopa_i8(
 /* 5. Isolated 512-bit SME outer-product FP32 16x16 tile (`svmopa_za32_f32_m`). */
 __attribute__((target("+sme"), noinline))
 __arm_locally_streaming __arm_new("za")
-void oryon_sme_fmopa_f32(
+static void oryon_sme_fmopa_f32_hw(
     const float *restrict a_pack,
     const float *restrict b_pack,
     float *restrict c_out,
@@ -182,11 +212,11 @@ void oryon_sme_fmopa_f32(
         svst1_hor_za32(0, r, pt32, c_out + (uint64_t)r * 16ULL);
     }
 }
+#endif
 
-#else
 /* Same packed 16x16 tiles. Each SDOT lane reduces one column of four bytes. */
 __attribute__((target("+dotprod")))
-void oryon_sme_smopa_i8(const int8_t *a, const int8_t *b, int32_t *c, uint64_t k4) {
+static void oryon_neon_smopa_i8(const int8_t *a, const int8_t *b, int32_t *c, uint64_t k4) {
     for (int row = 0; row < 16; ++row) {
         for (int col = 0; col < 16; col += 4) {
             int32x4_t acc = vdupq_n_s32(0);
@@ -201,7 +231,7 @@ void oryon_sme_smopa_i8(const int8_t *a, const int8_t *b, int32_t *c, uint64_t k
     }
 }
 
-void oryon_sme_fmopa_f32(const float *a, const float *b, float *c, uint64_t k) {
+static void oryon_neon_fmopa_f32(const float *a, const float *b, float *c, uint64_t k) {
     for (int row = 0; row < 16; ++row) {
         for (int col = 0; col < 16; col += 4) {
             float32x4_t acc = vdupq_n_f32(0);
@@ -212,7 +242,36 @@ void oryon_sme_fmopa_f32(const float *a, const float *b, float *c, uint64_t k) {
         }
     }
 }
+
+void oryon_sme_smopa_i8(
+    const int8_t *restrict a_pack,
+    const int8_t *restrict b_pack,
+    int32_t *restrict c_out,
+    uint64_t k4
+) {
+#if ORYON_USE_SME
+    if (oryon_has_sme()) {
+        oryon_sme_smopa_i8_hw(a_pack, b_pack, c_out, k4);
+        return;
+    }
 #endif
+    oryon_neon_smopa_i8(a_pack, b_pack, c_out, k4);
+}
+
+void oryon_sme_fmopa_f32(
+    const float *restrict a_pack,
+    const float *restrict b_pack,
+    float *restrict c_out,
+    uint64_t k
+) {
+#if ORYON_USE_SME
+    if (oryon_has_sme()) {
+        oryon_sme_fmopa_f32_hw(a_pack, b_pack, c_out, k);
+        return;
+    }
+#endif
+    oryon_neon_fmopa_f32(a_pack, b_pack, c_out, k);
+}
 
 /* 6. Inline `i8mm` 2x2 matrix multiply (`SMMLA` / `USMMLA`, zero streaming overhead). */
 __attribute__((target("+i8mm")))
@@ -1826,9 +1885,8 @@ void blood_rmsnorm_f32_rpres(
 }
 
 /* Thin `oryon_*` aliases matching existing `package.blood` `"oryon_*"` FFI whitelist. */
-#if !ORYON_USE_SME
-/* NEON fallback for the FP32 projection used by the audio frontend. */
-void oryon_sme_sgemm_f32_ldc(
+/* NEON fallback for the FP32 projection used by the audio frontend and non-SME ARM64 Linux hosts. */
+static void oryon_neon_sgemm_f32_ldc(
     const float *a, const float *bt, const float *bias, float *c,
     int m, int n, int k, int ldc, int relu
 ) {
@@ -1846,27 +1904,27 @@ void oryon_sme_sgemm_f32_ldc(
     }
 }
 
-void oryon_sme_sgemm_f32(
-    const float *a, const float *bt, const float *bias, float *c,
-    int m, int n, int k, int relu
-) {
-    oryon_sme_sgemm_f32_ldc(a, bt, bias, c, m, n, k, n, relu);
-}
-#else
 void oryon_sme_sgemm_f32_ldc(
     const float *A, const float *B_t, const float *bias, float *C,
     int M, int N, int K, int ldc, int apply_relu
 ) {
-    blood_sme_sgemm_f32_ldc(A, B_t, bias, C, M, N, K, ldc, apply_relu);
+#if ORYON_USE_SME
+    if (oryon_has_sme()) {
+        blood_sme_sgemm_f32_ldc(A, B_t, bias, C, M, N, K, ldc, apply_relu);
+        return;
+    }
+#endif
+    oryon_neon_sgemm_f32_ldc(A, B_t, bias, C, M, N, K, ldc, apply_relu);
 }
 
 void oryon_sme_sgemm_f32(
     const float *A, const float *B_t, const float *bias, float *C,
     int M, int N, int K, int apply_relu
 ) {
-    blood_sme_sgemm_f32(A, B_t, bias, C, M, N, K, apply_relu);
+    oryon_sme_sgemm_f32_ldc(A, B_t, bias, C, M, N, K, N, apply_relu);
 }
 
+#if ORYON_USE_SME
 void oryon_sme_gemm_i8_s32_ldc(
     const int8_t *A, const int8_t *B_t, int32_t *C,
     int M, int N, int K, int ldc

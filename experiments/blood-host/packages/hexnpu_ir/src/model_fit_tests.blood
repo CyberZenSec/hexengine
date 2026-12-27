@@ -10,7 +10,10 @@ test "SoC identifiers select the installed DSP variant in priority order" {
         assert sku == .Snapdragon8EliteV79 && recommended_skel_name(sku) == "libhex2_skel_v79.so"
     }
     assert classify_soc_sku("605", "", "") == .X1EliteV73
+    assert classify_soc_sku("635", "", "") == .X1EliteV73
     assert classify_soc_sku("", "", "X1E") == .X1EliteV73
+    assert classify_soc_sku("", "", "X1P-42-100") == .X1EliteV73
+    assert recommended_skel_name(.X1EliteV73) == "libhex2_skel_v73.so"
     assert classify_soc_sku("", "", "") == .UnknownArm64
     assert recommended_skel_name(.X2EliteV81) == "libhex2_skel.so"
 }

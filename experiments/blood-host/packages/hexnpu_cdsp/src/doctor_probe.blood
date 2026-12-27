@@ -7,6 +7,7 @@ pub struct FastrpcEnvProbe {
     pub libcdsprpc_found: bool,
     pub skel_dir: str,
     pub skel_v79_found: bool,
+    pub skel_v73_found: bool = false,
     pub cdsp_open_ok: bool = false,
     pub cdsp_open_rc: i32 = -1,
 }
@@ -44,6 +45,7 @@ priv fn probe_fastrpc_env() -> FastrpcEnvProbe needs { CdspHw, std.sys.Fs } {
         cdsp_dev_rw: !windows && FastrpcDl.access_cstr(c"/dev/fastrpc-cdsp", 6) == 0,
         libcdsprpc_found: fastrpc_ensure_lib() != 0,
         skel_v79_found: skel_readable(skel_dir, "libhex2_skel_v79.so"),
+        skel_v73_found: skel_readable(skel_dir, "libhex2_skel_v73.so"),
         skel_dir,
     }
     if probe.can_probe(windows) {

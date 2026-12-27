@@ -23,6 +23,71 @@
 #include <stdint.h>
 #include <string.h>
 
+/* Hexagon v73 (and earlier) lacks v79+ IEEE FP HVX arithmetic/conversion instructions;
+ * emulate them through v68+/v73 qf32 and legacy vconv_hf_h intrinsics. */
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 79)
+static inline HVX_Vector hex2_vadd_sf(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(a, b));
+}
+static inline HVX_Vector hex2_vsub_sf(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(a, b));
+}
+static inline HVX_Vector hex2_vmpy_sf(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a, b));
+}
+static inline HVX_Vector hex2_vabs_sf(HVX_Vector x) {
+    return Q6_V_vand_VV(x, Q6_V_vsplat_R(0x7FFFFFFF));
+}
+static inline HVX_VectorPair hex2_wsf_vmpy_vhf(HVX_Vector a, HVX_Vector b) {
+    HVX_VectorPair m = Q6_Wqf32_vmpy_VhfVhf(a, b);
+    return Q6_W_vcombine_VV(Q6_Vsf_equals_Vqf32(Q6_V_hi_W(m)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(m)));
+}
+static inline HVX_VectorPair hex2_wsf_vcvt_vhf(HVX_Vector v) {
+    return hex2_wsf_vmpy_vhf(v, Q6_Vh_vsplat_R(0x3C00));
+}
+static inline HVX_Vector hex2_vhf_vcvt_vsfvsf(HVX_Vector lo, HVX_Vector hi) {
+    HVX_Vector z = Q6_V_vzero();
+    HVX_Vector q0 = Q6_Vqf32_vadd_VsfVsf(lo, z);
+    HVX_Vector q1 = Q6_Vqf32_vadd_VsfVsf(hi, z);
+    return Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0));
+}
+static inline HVX_Vector hex2_vhf_vmpy_vhf(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vhf_equals_Wqf32(Q6_Wqf32_vmpy_VhfVhf(a, b));
+}
+static inline HVX_Vector hex2_vqf32_vmpy_vsf_rsf(HVX_Vector v, int32_t s) {
+    return Q6_Vqf32_vmpy_VsfVsf(v, Q6_V_vsplat_R(s));
+}
+static inline HVX_Vector hex2_vsf_vdmpyacc_vhf(HVX_Vector acc, HVX_Vector u, HVX_Vector v) {
+    HVX_VectorPair m = Q6_Wqf32_vmpy_VhfVhf(u, v);
+    HVX_Vector sum = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(m), Q6_V_hi_W(m));
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(sum, acc));
+}
+#undef Q6_Vsf_vadd_VsfVsf
+#define Q6_Vsf_vadd_VsfVsf(a, b)      hex2_vadd_sf((a), (b))
+#undef Q6_Vsf_vsub_VsfVsf
+#define Q6_Vsf_vsub_VsfVsf(a, b)      hex2_vsub_sf((a), (b))
+#undef Q6_Vsf_vmpy_VsfVsf
+#define Q6_Vsf_vmpy_VsfVsf(a, b)      hex2_vmpy_sf((a), (b))
+#undef Q6_Vsf_vabs_Vsf
+#define Q6_Vsf_vabs_Vsf(x)            hex2_vabs_sf((x))
+#undef Q6_Wsf_vmpy_VhfVhf
+#define Q6_Wsf_vmpy_VhfVhf(a, b)      hex2_wsf_vmpy_vhf((a), (b))
+#undef Q6_Wsf_vcvt_Vhf
+#define Q6_Wsf_vcvt_Vhf(v)            hex2_wsf_vcvt_vhf((v))
+#undef Q6_Vhf_vcvt_VsfVsf
+#define Q6_Vhf_vcvt_VsfVsf(lo, hi)    hex2_vhf_vcvt_vsfvsf((lo), (hi))
+#undef Q6_Vhf_vmpy_VhfVhf
+#define Q6_Vhf_vmpy_VhfVhf(a, b)      hex2_vhf_vmpy_vhf((a), (b))
+#undef Q6_Vhf_vcvt_Vh
+#define Q6_Vhf_vcvt_Vh(v)             Q6_Vhf_equals_Vh((v))
+#undef Q6_Vh_vcvt_Vhf
+#define Q6_Vh_vcvt_Vhf(v)             Q6_Vh_equals_Vhf((v))
+#undef Q6_Vqf32_vmpy_VsfRsf
+#define Q6_Vqf32_vmpy_VsfRsf(v, s)    hex2_vqf32_vmpy_vsf_rsf((v), (s))
+#undef Q6_Vsf_vdmpyacc_VsfVhfVhf
+#define Q6_Vsf_vdmpyacc_VsfVhfVhf(acc, u, v) hex2_vsf_vdmpyacc_vhf((acc), (u), (v))
+#endif
+
 static inline HVX_Vector splat_f32(float f) {
     int32_t bits;
     memcpy(&bits, &f, 4);

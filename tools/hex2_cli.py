@@ -73,7 +73,7 @@ class Hex2EngineClient:
         warmup=None,
     ):
         env = os.environ.copy()
-        env.setdefault("ADSP_LIBRARY_PATH", str(V2 / "dsp/out"))
+        env.setdefault("ADSP_LIBRARY_PATH", f"{V2 / 'dsp/out'};/usr/lib/dsp/cdsp;/usr/lib/rfsa/adsp")
         binary = env.get("HEX2_BIN", V2 / "host/hex2_main")
         self.lock = threading.RLock()
         self.ids = itertools.count(1)
@@ -516,7 +516,7 @@ def run_asr(model, audio, *, lang="en", hex2=None, gguf=None, ctx=None, max_toke
     env.pop("HEX2_BACKEND", None)
     env.pop("HEX2_SPEC", None)
     env.pop("HEX2_DRAFT_MODEL", None)
-    env.setdefault("ADSP_LIBRARY_PATH", str(V2 / "dsp/out"))
+    env.setdefault("ADSP_LIBRARY_PATH", f"{V2 / 'dsp/out'};/usr/lib/dsp/cdsp;/usr/lib/rfsa/adsp")
     binary = env.get("HEX2_BIN", V2 / "host/hex2_main")
 
     if model_path.suffix.lower() == ".hex2":

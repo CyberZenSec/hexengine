@@ -7,7 +7,7 @@ pub fn classify_soc_sku(soc_id: str, chip_id: str, machine: str) -> SocSku {
     let id = soc_id.trim_view()
     if id == "662" || machine.contains("X2E") || machine.contains("Glymur") { return .X2EliteV81 }
     if chip_id.trim_view() is "SM8750P" | "SM8750" { return .Snapdragon8EliteV79 }
-    if id == "605" || machine.contains("X1E") { return .X1EliteV73 }
+    if id is "605" | "635" || machine.contains("X1E") || machine.contains("X1P") { return .X1EliteV73 }
     .UnknownArm64
 }
 
@@ -21,7 +21,11 @@ pub fn soc_sku_label(sku: SocSku) -> str {
 }
 
 pub fn recommended_skel_name(sku: SocSku) -> str {
-    if sku == .Snapdragon8EliteV79 { "libhex2_skel_v79.so" } else { "libhex2_skel.so" }
+    match sku {
+        .Snapdragon8EliteV79 => "libhex2_skel_v79.so"
+        .X1EliteV73 => "libhex2_skel_v73.so"
+        _ => "libhex2_skel.so"
+    }
 }
 
 pub fn parse_meminfo_kb(meminfo: str, key: str) -> u64 {

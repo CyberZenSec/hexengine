@@ -23,6 +23,14 @@ test "concurrent HMX cannot map an unsplit model when preflight needs CPU rows" 
     assert small is .PureNpu { .. } && compile_cpu_rows(opts, small, spec.ffn_dim)? == 0
 }
 
+test "GGUF EOT follows marker priority, skips EOS and accepts token zero" {
+    let all = hexnpu_tok.tokenizer_gguf_fixture(["<|eot|>", "<|im_end|>", "<|eot_id|>"], [])
+    assert gguf_resolve_eot_id(all, 0) == 2 && gguf_resolve_eot_id(all, 2) == 1
+    let one = hexnpu_tok.tokenizer_gguf_fixture(["<|eot|>"], [])
+    assert gguf_resolve_eot_id(one, 1) == 0 && gguf_resolve_eot_id(one, 0) == -1
+    assert gguf_resolve_eot_id([], 2) == -1
+}
+
 test "GGUF SRAM preserves optional bias and norm order and the zero sentinel" {
     let data = moe_test_gguf(false)
     let info = gguf.inspect(data, data.len())

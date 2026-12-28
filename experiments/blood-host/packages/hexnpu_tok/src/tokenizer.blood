@@ -37,6 +37,8 @@ pub struct BpeTokenizer {
     pub stop_ids: Vec<u32>,
     pub bos_id: u32,
     pub eos_id: u32,
+    pub has_bos: bool = false,
+    pub has_eos: bool = false,
     pub add_bos: bool,
     pub byte_to_cp: Vec<u32>,
     pub cp_to_byte: Vec<i16>, // indexed by cp in 0..384; -1 if unmapped
@@ -268,12 +270,13 @@ priv fn finish_tokenizer(
     move arch: str, template: ChatTemplate, move vocab: Vec<str>, move token_type: Vec<i32>,
     move token_to_id: Map<str, u32>, move merge_rank: Map<str, u32>,
     move special_tokens: Vec<str>, move special_ids: Vec<u32>, move stop_ids: Vec<u32>,
-    bos_id: u32, eos_id: u32, add_bos: bool, ignore_merges: bool,
+    bos: Option<u32>, eos: Option<u32>, add_bos: bool, ignore_merges: bool,
 ) -> BpeTokenizer {
     let (byte_to_cp, cp_to_byte) = build_gpt2_byte_tables()
     BpeTokenizer {
         arch, template, vocab, token_type, token_to_id, merge_rank, special_tokens, special_ids,
-        stop_ids, bos_id, eos_id, add_bos, byte_to_cp, cp_to_byte, ignore_merges,
+        stop_ids, bos_id: bos ?? 0, eos_id: eos ?? 0, has_bos: bos.is_some(), has_eos: eos.is_some(),
+        add_bos, byte_to_cp, cp_to_byte, ignore_merges,
     }
 }
 
@@ -282,8 +285,8 @@ pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { hexnpu_ir
     if !info.is_ok() { fail hexnpu_ir.GgufError.InvalidHeader }
 
     let arch = gguf.get_str(gbytes, "general.architecture") ?? "llama"
-    let bos_id = gguf.get_u32(gbytes, "tokenizer.ggml.bos_token_id") ?? 0u32
-    let eos_id = gguf.get_u32(gbytes, "tokenizer.ggml.eos_token_id") ?? 0u32
+    let bos = gguf.get_u32(gbytes, "tokenizer.ggml.bos_token_id")
+    let eos = gguf.get_u32(gbytes, "tokenizer.ggml.eos_token_id")
     let default_bos = arch == "llama"
     let add_bos = gguf.get_bool(gbytes, "tokenizer.ggml.add_bos_token") ?? default_bos
 
@@ -355,15 +358,15 @@ pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { hexnpu_ir
     }
 
     let stop_ids: Vec<u32> = Vec.new()
-    if eos_id > 0u32 { push_unique_stop(mut stop_ids, eos_id) }
-    let known_stops: [str; 5] = ["<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "</s>"]
+    if eos is .Some(eos_id) { push_unique_stop(mut stop_ids, eos_id) }
+    let known_stops: [str; 6] = ["<|eot_id|>", "<|eot|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "</s>"]
     for stop in known_stops {
         if token_to_id.lookup(stop) is .Some(id) { push_unique_stop(mut stop_ids, id) }
     }
     let template = chat_template_from_tokens(token_to_id)
     finish_tokenizer(
         move arch, template, move vocab, move token_type, move token_to_id, move merge_rank,
-        move special_tokens, move special_ids, move stop_ids, bos_id, eos_id, add_bos, false,
+        move special_tokens, move special_ids, move stop_ids, bos, eos, add_bos, false,
     )
 }
 
@@ -526,7 +529,7 @@ priv fn match_special_at(tok: BpeTokenizer, raw: [u8], pos: u64) -> Option<(u32,
 priv fn tokenizer_encode_opts(tok: BpeTokenizer, text: str, add_bos: bool, allow_special: bool) -> Vec<u32> {
     let out: Vec<u32> = Vec.new()
     let raw = std.bytes.of_str(text)
-    if add_bos && tok.bos_id > 0u32 {
+    if add_bos && (tok.has_bos || tok.bos_id > 0u32) {
         let already_bos = if allow_special {
             match match_special_at(tok, raw, 0u64) {
                 .Some((sid, _)) => sid == tok.bos_id
@@ -719,7 +722,7 @@ pub fn tokenizer_encode_chat_opts(
             }
         }
         ChatTemplate.Raw => {
-            if tok.add_bos && tok.bos_id > 0u32 { out.push(tok.bos_id) }
+            if tok.add_bos && (tok.has_bos || tok.bos_id > 0u32) { out.push(tok.bos_id) }
             let i: u64 = 0u64
             while i < msgs.len() {
                 bpe_encode_plain(tok, std.bytes.of_str(msgs[i].content), mut out)
@@ -1358,38 +1361,16 @@ pub fn grammar_session_is_terminated(gs: GrammarSession) -> bool {
     gs.terminated
 }
 
-// Mask candidate logits through JSON Schema validator.
-// When the JSON is ALREADY Complete, prioritize stop_ids BEFORE scanning tid=0..vocab_size
-// so constrained decoding terminates immediately instead of looping forever on trailing whitespace!
+// Only a completed grammar may inject EOS. An empty shortlist needs real
+// vocabulary scores so that the first legal ID does not win by default.
 pub fn grammar_mask_candidates(gs: GrammarSession, cands: [hexnpu_ir.LogitPair]) -> Vec<hexnpu_ir.LogitPair> {
-    let is_complete = validate_json_schema_prefix(gs.spec, gs.emitted) == PrefixVerdict.Complete
     let out: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(cands.len())
-    let i: u64 = 0u64
-    while i < cands.len() {
-        if grammar_session_probe_token(gs, cands[i].id) {
-            out.push(cands[i])
-        }
-        i += 1u64
+    for pair in cands {
+        if grammar_session_probe_token(gs, pair.id) { out.push(pair) }
     }
-    if out.len() == 0u64 {
-        if is_complete {
-            let si: u64 = 0u64
-            while si < gs.stop_ids.len() {
-                let sid = gs.stop_ids[si]
-                if sid < gs.vocab_size {
-                    out.push(hexnpu_ir.LogitPair { id: sid, logit: 0.0f32 })
-                    return out
-                }
-                si += 1u64
-            }
-        }
-        let tid: u32 = 0u32
-        while tid < gs.vocab_size {
-            if grammar_session_probe_token(gs, tid) {
-                out.push(hexnpu_ir.LogitPair { id: tid, logit: 0.0f32 })
-                return out
-            }
-            tid += 1u32
+    if out.is_empty() {
+        for id in gs.stop_ids {
+            if grammar_session_probe_token(gs, id) { return [hexnpu_ir.LogitPair { id, logit: 0.0 }] }
         }
     }
     out

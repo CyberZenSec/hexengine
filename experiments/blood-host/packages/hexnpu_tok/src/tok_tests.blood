@@ -72,6 +72,49 @@ pub fn tokenizer_from_vocab_and_merges(
     }
 }
 
+// Minimal GGUF v3 vocabulary, also used by the compiler's EOT tests.
+pub fn tokenizer_gguf_fixture(words: [str], zero_ids: [str]) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.new()
+    w.push_str("GGUF")
+    w.push_u32_le(3)
+    w.push_u64_le(0)
+    w.push_u64_le(1 + zero_ids.len())
+    for key in zero_ids {
+        w.push_u64_le(key.len())
+        w.push_str(key)
+        w.push_u32_le(4)
+        w.push_u32_le(0)
+    }
+    let key = "tokenizer.ggml.tokens"
+    w.push_u64_le(key.len())
+    w.push_str(key)
+    w.push_u32_le(9)
+    w.push_u32_le(8)
+    w.push_u64_le(words.len())
+    for word in words { w.push_u64_le(word.len()); w.push_str(word) }
+    while w.len() % 32 != 0 { w.push_byte(0) }
+    w
+}
+
+test "GGUF token zero is distinct from missing BOS and EOS" {
+    for present in [true, false] {
+        let keys: Vec<str> = if present { ["tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id"] } else { [] }
+        let tok = tokenizer_from_gguf_bytes(tokenizer_gguf_fixture(["<special>", "a"], keys))?
+        assert tok.has_bos == present && tok.has_eos == present && tok.bos_id == 0 && tok.eos_id == 0
+        let expected: Vec<u32> = if present { [0, 1] } else { [1] }
+        assert tokenizer_encode(tok, "a", true) == expected && tokenizer_encode(tok, "a", false) == [1]
+        assert tokenizer_encode_chat(tok, [ChatMessage { role: "user", content: "a" }], false) == expected
+        assert tokenizer_is_stop(tok, 0) == present && !tokenizer_is_stop(tok, 1)
+    }
+}
+
+test "HF token zero retains priority over later BOS and EOS aliases" {
+    let bos = tokenizer_from_hf_json_bytes(r#"{"model":{"vocab":{"<s>":0,"a":1}}}"#)?
+    assert bos.has_bos && !bos.has_eos && tokenizer_encode(bos, "a", true) == [0, 1]
+    let eos = tokenizer_from_hf_json_bytes(r#"{"model":{"vocab":{"<|end_of_text|>":0,"</s>":1}}}"#)?
+    assert !eos.has_bos && eos.has_eos && eos.eos_id == 0 && tokenizer_is_stop(eos, 0)
+}
+
 // Check complete JSON output from the HTTP serializers.
 pub fn validate_json_value_complete(b: [u8]) -> (bool, u64) {
     let p = skip_json_ws(b, 0u64)

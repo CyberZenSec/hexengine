@@ -283,7 +283,7 @@ priv fn format_diag_op_profile(prof: hexnpu_ir.OpProfile) -> str {
     let total_ticks: u64 = 0u64
     let i: u64 = 0u64
     while i < 16u64 {
-        total_ticks += prof.op_ticks[i]
+        total_ticks = hexnpu_ir.sat_add_u64(total_ticks, prof.op_ticks[i])
         i += 1u64
     }
     if total_ticks == 0u64 {
@@ -406,12 +406,30 @@ priv struct OpProfPair {
     decode: Option<hexnpu_ir.OpProfile>,
 }
 
+// A one-row co-stream tail runs the decode kernel (kind 0). Count it as
+// prefill and drop incomplete profiles if a snapshot is missing.
+priv fn merge_prefill(mut p: OpProfPair, pos: u32, snapshot: Option<hexnpu_ir.OpProfile>) {
+    let .Some(next) = snapshot else { p.prefill = .None; return }
+    next.step_kind = 1
+    if pos == 0 { p.prefill = .Some(next); return }
+    let .Some(acc) = p.prefill else { return }
+    hexnpu_ir.op_profile_merge(mut acc, next)
+    p.prefill = .Some(acc)
+}
+
+priv fn capture_prefill(profiles: Mutex<OpProfPair>, addr: u64, pos: u32) needs { FastrpcShim } {
+    let snapshot: Option<hexnpu_ir.OpProfile> = if addr == 0 { .None } else { cdsp_read_op_profile(addr) }
+    profiles.with { mut p => merge_prefill(mut p, pos, snapshot) }
+}
+
 // Prefill and decode have no flag argument on ComputeBackend. Only these
 // operations need backend-specific forwarding to the same execution helpers.
-priv layer ComputeBackend.ProfilePure(session: view Mutex<CdspSession>): ComputeBackend
+priv layer ComputeBackend.ProfilePure(session: view Mutex<CdspSession>, profiles: view Mutex<OpProfPair>): ComputeBackend
     needs { ComputeBackend, FastrpcShim, ArmOryonIsa } {
     fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        pure_prefill(session, in_h, n_prompt, mut out_h, hexnpu_ir.HEX2_STEP_PROFILE)?
+        pure_prefill(session, in_h, n_prompt, mut out_h, hexnpu_ir.HEX2_STEP_PROFILE) { addr, pos =>
+            capture_prefill(profiles, addr, pos)
+        }?
     }
     fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
         pure_decode(session, in_h, pos, mut out_h, hexnpu_ir.HEX2_STEP_PROFILE)?
@@ -421,9 +439,12 @@ priv layer ComputeBackend.ProfilePure(session: view Mutex<CdspSession>): Compute
 
 priv layer ComputeBackend.ProfileCoStream(
     session: view Mutex<CoStreamSession>, sh: view CostreamShared, ctrl: view SoCWaveControl, pf_full: bool,
+    profiles: view Mutex<OpProfPair>,
 ): ComputeBackend needs { ComputeBackend, FastrpcShim, ArmOryonIsa } {
     fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        costream_prefill(session, sh, ctrl, pf_full, in_h, n_prompt, mut out_h, hexnpu_ir.HEX2_STEP_PROFILE)?
+        costream_prefill(session, sh, ctrl, pf_full, in_h, n_prompt, mut out_h, hexnpu_ir.HEX2_STEP_PROFILE) { addr, pos =>
+            capture_prefill(profiles, addr, pos)
+        }?
     }
     fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
         costream_session_decode(session, sh, ctrl, in_h, pos, mut out_h, hexnpu_ir.HEX2_STEP_PROFILE)?
@@ -433,15 +454,8 @@ priv layer ComputeBackend.ProfileCoStream(
 
 // The work arena is stable for the lifetime of this session. Read each
 // snapshot after the last successful step, before the next can overwrite it.
-priv layer ComputeBackend.Capture(work: u64, profiles: view Mutex<OpProfPair>): ComputeBackend
+priv layer ComputeBackend.Capture(work: u64, prompt_len: u32, profiles: view Mutex<OpProfPair>): ComputeBackend
     needs { ComputeBackend, FastrpcShim } {
-    fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        let step = ComputeBackend.prefill(in_h, n_prompt, mut out_h)?
-        if n_prompt > 0 && work != 0 {
-            profiles.with { mut p => p.prefill = cdsp_read_op_profile(work) }
-        }
-        step
-    }
     fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
         let step = ComputeBackend.decode_step(in_h, pos, mut out_h)?
         profiles.with { mut p => p.decode = cdsp_read_op_profile(work) }
@@ -454,7 +468,9 @@ priv layer ComputeBackend.Capture(work: u64, profiles: view Mutex<OpProfPair>): 
         let step = ComputeBackend.forward_batch(
             in_h, m, pos0, flags | hexnpu_ir.HEX2_STEP_PROFILE, tap_layers, n_taps, mut out_h, mut out_taps,
         )?
-        profiles.with { mut p => p.decode = cdsp_read_op_profile(work) }
+        // EAGLE-3 submits prompt chunks through forward_batch to collect hidden taps.
+        if pos0 < prompt_len { capture_prefill(profiles, work, pos0) }
+        else { profiles.with { mut p => p.decode = cdsp_read_op_profile(work) } }
         step
     }
     ..
@@ -674,8 +690,8 @@ priv fn run_diagnose_gguf_hw(
                     provide { LiveCoStreamBackend(cs_sess_m, cs_sh, ctrl, pf_full) } {
                         if profile_ops {
                             provide {
-                                ComputeBackend.ProfileCoStream(cs_sess_m, cs_sh, ctrl, pf_full),
-                                ComputeBackend.Capture(work, profiles),
+                                ComputeBackend.ProfileCoStream(cs_sess_m, cs_sh, ctrl, pf_full, profiles),
+                                ComputeBackend.Capture(work, prompt_ids.len().to_u32(), profiles),
                             } {
                                 diagnose_stream(prompt_ids, dim, n_steps, max_seq, spec_cfg, mut opt_e3, ctok, mut spec_st, mut last_prof)?
                             }
@@ -697,8 +713,8 @@ priv fn run_diagnose_gguf_hw(
                 provide { LivePureNpuBackend(sess_m) } {
                     if profile_ops {
                         provide {
-                            ComputeBackend.ProfilePure(sess_m),
-                            ComputeBackend.Capture(work, profiles),
+                            ComputeBackend.ProfilePure(sess_m, profiles),
+                            ComputeBackend.Capture(work, prompt_ids.len().to_u32(), profiles),
                         } {
                             diagnose_stream(prompt_ids, dim, n_steps, max_seq, spec_cfg, mut opt_e3, ctok, mut spec_st, mut last_prof)?
                         }

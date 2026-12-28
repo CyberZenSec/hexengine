@@ -610,44 +610,17 @@ pub fn tokenizer_from_hf_json_bytes(raw: [u8]) -> BpeTokenizer fails { hexnpu_ir
         chat_template_from_tokens(token_to_id)
     }
 
-    // Resolve BOS token ID & add_bos
-    let bos_id: u32 = 0u32
-    if pp_bos_tok.len() > 0u64 {
-        if token_to_id.lookup(pp_bos_tok) is .Some(bid) { bos_id = bid }
+    let bos: Option<u32> = .None
+    for name in [pp_bos_tok, "<|begin_of_text|>", "<s>", "<bos>"] {
+        if !name.is_empty() && token_to_id.lookup(name) is .Some(id) { bos = .Some(id); break }
     }
-    if bos_id == 0u32 {
-        if token_to_id.lookup("<|begin_of_text|>") is .Some(bid) { bos_id = bid }
-        else if token_to_id.lookup("<s>") is .Some(bid) { bos_id = bid }
-        else if token_to_id.lookup("<bos>") is .Some(bid) { bos_id = bid }
+    let add_bos = pp_add_bos || template == .MuseGlimmer || template == .Llama3
+    let stop_ids: Vec<u32> = []
+    for name in ["<|end_of_text|>", "<|eot_id|>", "<|im_end|>", "<|eot|>", "<|endoftext|>", "</s>"] {
+        if template == .MuseGlimmer && name != "<|end_of_text|>" && name != "<|eot|>" { continue }
+        if token_to_id.lookup(name) is .Some(id) { push_unique_stop(mut stop_ids, id) }
     }
-    let add_bos = pp_add_bos || template == ChatTemplate.MuseGlimmer || template == ChatTemplate.Llama3
-
-    // Resolve EOS & stop IDs (Muse-Glimmer: [200001 (<|end_of_text|>), 200008 (<|eot|>)], NEVER <|eom|>!)
-    let eos_id: u32 = 0u32
-    let stop_ids: Vec<u32> = Vec.new()
-    if template == ChatTemplate.MuseGlimmer {
-        if token_to_id.lookup("<|end_of_text|>") is .Some(id) {
-            eos_id = id
-            push_unique_stop(mut stop_ids, id)
-        }
-        if token_to_id.lookup("<|eot|>") is .Some(id) {
-            if eos_id == 0u32 { eos_id = id }
-            push_unique_stop(mut stop_ids, id)
-        }
-    } else {
-        let stops: [str; 6] = [
-            "<|end_of_text|>", "<|eot_id|>", "<|im_end|>", "<|eot|>", "<|endoftext|>", "</s>",
-        ]
-        let si: u64 = 0u64
-        while si < 6u64 {
-            if token_to_id.lookup(stops[si]) is .Some(id) {
-                if eos_id == 0u32 { eos_id = id }
-                push_unique_stop(mut stop_ids, id)
-            }
-            si += 1u64
-        }
-    }
-
+    let eos = stop_ids.get_cloned(0)
     let arch = match template {
         ChatTemplate.MuseGlimmer => "muse_glimmer"
         ChatTemplate.Llama3 => "llama"
@@ -657,7 +630,7 @@ pub fn tokenizer_from_hf_json_bytes(raw: [u8]) -> BpeTokenizer fails { hexnpu_ir
 
     finish_tokenizer(
         move arch, template, move vocab, move token_type, move token_to_id, move merge_rank,
-        move special_tokens, move special_ids, move stop_ids, bos_id, eos_id, add_bos, ignore_merges,
+        move special_tokens, move special_ids, move stop_ids, bos, eos, add_bos, ignore_merges,
     )
 }
 

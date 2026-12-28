@@ -79,14 +79,9 @@ test "verify: M3/M4.0 server request validation, flight ownership, trie prefix K
         ApiProtocol.OpenAi,
     ) is .Err(hexnpu_ir.SchemaError.InvalidSchema)
 
-    // 3. Valid request clamps max_tokens cleanly (9999 -> 2048), supports OpenCode max_completion_tokens
-    //    + array content parts + deep JSON tool schemas, and extracts tool_call fields
-    match parse_chat_request(
-        std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":9999}"),
-        ApiProtocol.OpenAi,
-    ) {
-        .Ok(p) => assert p.max_tokens == 2048u32
-        .Err(_) => assert false
+    for (requested, expected) in [(9999u32, 9999u32), (99999, 32768)] {
+        let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":$requested}"
+        assert parse_chat_request(body, .OpenAi) is .Ok(p) && p.max_tokens == expected
     }
     match parse_chat_request(
         std.bytes.of_str("{\"model\":\"Qwen3-8B-Q4_K_M\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"},{\"type\":\"text\",\"text\":\"world\"}]}],\"max_completion_tokens\":300,\"tool_choice\":\"auto\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"noop\",\"parameters\":{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":{\"j\":{\"k\":{\"l\":{\"m\":{\"n\":1}}}}}}}}}}}}}}}}]}"),
@@ -132,25 +127,6 @@ test "verify: M3/M4.0 server request validation, flight ownership, trie prefix K
     let (av, ap) = hexnpu_tok.validate_json_value_complete(std.bytes.of_str(anth_json))
     assert av && ap == anth_json.len()
 
-    // 7. Final Audit P0-1: `sse_queue_next_action` drains trailing forced-grammar / StopToken queued tokens
-    //    and stops immediately without re-stepping the NPU once the queue empties!
-    // Case A: `gram_term == true` while 2 queued closing tokens remain -> MUST DrainQueued first, then StopNow!
-    let f_gram = SseStopFlags { gram_term: true, stop_after_queue: false }
-    assert sse_queue_next_action(3u32, 16u32, 0u64, 2u64, f_gram) == SseQueueAction.DrainQueued
-    assert sse_queue_next_action(4u32, 16u32, 1u64, 2u64, f_gram) == SseQueueAction.DrainQueued
-    assert sse_queue_next_action(5u32, 16u32, 2u64, 2u64, f_gram) == SseQueueAction.StopNow
-
-    // Case B: `vr.stop == StopToken/MaxSeq` (`stop_after_queue == true`) drains remaining queued tokens then StopNow (never StepNpu)!
-    let f_stop = SseStopFlags { gram_term: false, stop_after_queue: true }
-    assert sse_queue_next_action(2u32, 16u32, 0u64, 1u64, f_stop) == SseQueueAction.DrainQueued
-    assert sse_queue_next_action(3u32, 16u32, 1u64, 1u64, f_stop) == SseQueueAction.StopNow
-
-    // Case C: `step_idx >= max_tokens` stops immediately even if extra queued tokens exist!
-    let f_none = SseStopFlags { gram_term: false, stop_after_queue: false }
-    assert sse_queue_next_action(16u32, 16u32, 0u64, 2u64, f_none) == SseQueueAction.StopNow
-
-    // Case D: Normal empty queue with no stop continues to StepNpu!
-    assert sse_queue_next_action(3u32, 16u32, 0u64, 0u64, f_none) == SseQueueAction.StepNpu
 }
 
 test "verify: POST /v1/audio/transcriptions multipart WAV extraction, raw audio, and 400/429 error paths" {
@@ -322,9 +298,9 @@ test "agent protocol: non-stream messages preserve reasoning, prose, ordered cal
     let .Ok(req) = parse_chat_request(body, .OpenAi) else { assert false; return }
     let state = ChatOutput.new(req)
     let usage = chat_usage(17, 34)
-    let openai = response_text(chat_reply(mut state, .OpenAi, "model", AGENT_TURN, usage, []))
+    let openai = response_text(chat_reply(mut state, .OpenAi, "model", AGENT_TURN, usage, [], false))
     let other_state = ChatOutput.new(req)
-    let anth = response_text(chat_reply(mut other_state, .Anthropic, "model", AGENT_TURN, usage, []))
+    let anth = response_text(chat_reply(mut other_state, .Anthropic, "model", AGENT_TURN, usage, [], false))
     let valid = try {
         let raw = std.bytes.of_str(openai)
         let root = std.json.Cursor.new(raw)
@@ -371,10 +347,10 @@ test "agent protocol: incremental OpenAI SSE indexes, usage opt-in and finish" {
     let pieces: Vec<str> = ["<th", "ink>plan</", "think>ok<tool_", "call>{\"name\":\"a\",\"arguments\":{}}</tool_call>", "<tool_call>{\"name\":\"b\",\"arguments\":{}}</tool_call>"]
     for piece in pieces {
         let d = state.decode(piece, false)
-        events.push(state.openai_sse("m\"1", d, usage, false, []))
+        events.push(state.openai_sse("m\"1", d, usage, .Delta, [], false))
     }
     let tail = state.decode("", true)
-    events.push(state.openai_sse("m\"1", tail, usage, true, []))
+    events.push(state.openai_sse("m\"1", tail, usage, .Final, [], false))
     check_sse_json(events)
     assert !events.contains("<th") && !events.contains("tool_call>")
     assert events.contains("\"reasoning_content\":\"plan\"") && events.contains("\"content\":\"ok\"")
@@ -385,7 +361,7 @@ test "agent protocol: incremental OpenAI SSE indexes, usage opt-in and finish" {
     assert events.ends_with("data: [DONE]\n\n")
     req.include_usage = false
     let plain = ChatOutput.new(req)
-    let stop = plain.openai_sse("m", [], usage, true, [])
+    let stop = plain.openai_sse("m", [], usage, .Final, [], false)
     assert stop.contains("\"finish_reason\":\"stop\"") && !stop.contains("\"usage\"")
 }
 
@@ -399,7 +375,7 @@ test "agent protocol: Anthropic SSE opens and closes each block once in order" {
         let end = offset + 1
         while !AGENT_TURN.is_char_boundary(end) { end += 1 }
         let d = state.decode(AGENT_TURN[offset..end].clone(), end == AGENT_TURN.len())
-        events.push(state.anthropic_sse("m", d, chat_usage(2, 9), end == AGENT_TURN.len()))
+        events.push(state.anthropic_sse("m", d, chat_usage(2, 9), if end == AGENT_TURN.len() { .Final } else { .Delta }, false))
         offset = end
     }
     check_sse_json(events)
@@ -426,7 +402,7 @@ test "agent protocol: exact token logprobs align with content across tags and qu
     let records: Vec<TokenLogprob> = []
     for i in 0..vocab.len() { records.push(token_logprob(tok, logits, i.to_u32(), req.top_logprobs)) }
     let state = ChatOutput.new(req)
-    let reply = response_text(chat_reply(mut state, .OpenAi, "m", "<think>private</think>yes!", chat_usage(5, 6), records))
+    let reply = response_text(chat_reply(mut state, .OpenAi, "m", "<think>private</think>yes!", chat_usage(5, 6), records, false))
     let valid = try {
         let raw = std.bytes.of_str(reply)
         let choice = std.json.Cursor.new(raw).field("choices")?.index(0)?
@@ -448,7 +424,7 @@ test "agent protocol: exact token logprobs align with content across tags and qu
     let events = ""
     for i in 0..6 {
         let deltas = stream.decode(vocab[i], i == 5)
-        events.push(stream.openai_sse("m", deltas, chat_usage(5, i.to_u32() + 1), i == 5, records))
+        events.push(stream.openai_sse("m", deltas, chat_usage(5, i.to_u32() + 1), if i == 5 { .Final } else { .Delta }, records, false))
     }
     check_sse_json(events)
     assert events.split("\"logprobs\":").len() == 3
@@ -478,7 +454,7 @@ test "agent protocol: a tool input string cannot inject Anthropic message fields
     let body = std.bytes.of_str("{\"messages\":[{\"content\":\"hi\"}]}")
     let .Ok(req) = parse_chat_request(body, .Anthropic) else { assert false; return }
     let state = ChatOutput.new(req)
-    let reply = response_text(chat_reply(mut state, .Anthropic, "m", "<tool_call>{\"name\":\"x\",\"arguments\":\"{},\\\"extra\\\":1\"}</tool_call>", chat_usage(3, 4), []))
+    let reply = response_text(chat_reply(mut state, .Anthropic, "m", "<tool_call>{\"name\":\"x\",\"arguments\":\"{},\\\"extra\\\":1\"}</tool_call>", chat_usage(3, 4), [], false))
     assert try { std.json.Value.parse(reply)? } is .Ok(_)
     assert reply.contains("\"input\":{\"arguments\":\"{},\\\"extra\\\":1\"}")
 }
@@ -813,7 +789,7 @@ test "verify: ChatOutput.log_fields keeps exact byte offsets across invalid UTF-
 
     let state = ChatOutput.new(req)
     let text = "<think>\u{FFFD}</think>hi🐦ok"
-    let reply = response_text(chat_reply(mut state, .OpenAi, "m", text, chat_usage(3, 7), records))
+    let reply = response_text(chat_reply(mut state, .OpenAi, "m", text, chat_usage(3, 7), records, false))
     let valid = try {
         let raw = std.bytes.of_str(reply)
         let entries = std.json.Cursor.new(raw).field("choices")?.index(0)?.field("logprobs")?.field("content")?
@@ -923,7 +899,7 @@ test "typed replies preserve nulls, omitted fields and empty content" {
     let text = r#"{"messages":[{"content":"hello"}]}"#
     let .Ok(req) = parse_chat_request(text, .OpenAi) else { assert false; return }
     let state = ChatOutput.new(req)
-    let reply = chat_reply(mut state, .OpenAi, "m", "", chat_usage(2, 0), [])
+    let reply = chat_reply(mut state, .OpenAi, "m", "", chat_usage(2, 0), [], false)
     assert reply.content_type == "application/json"
     let body = response_text(reply)
     assert body == r#"{"id":"hex-1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":0,"total_tokens":2}}"#
@@ -1064,11 +1040,177 @@ priv fn ready_flight(req: ParsedChatReq, slot: RequestSlot, conn: http.ConnId, p
         flight_id: slot.request_id, request_id: slot.request_id, conn_id: conn, protocol, model_name: "m",
         kv_slot: slot.index.to_u32(), kv_base: 0, kv_cap: 512, kv_pos: 1, batch_slot: slot,
         prompt_len: 1, max_tokens: 1, step_idx: 0, next_tok: 1, last_emitted_tok: 1, has_next_tok: true,
-        queued_toks: [], queued_pos: 0, stop_after_queue: false, done: false, output: ChatOutput.new(req),
+        queued_toks: [], queued_pos: 0, terminal: .Running, output: ChatOutput.new(req),
         pending_utf8: [], emitted_ids: [], grammar_list: Vec.new_linear(),
         sampler: FlightSampler { state: hexnpu_cdsp.RequestSampler.new(req.sampling, false, []), top_n: 0, records: [] },
         step_in: [], step_out: [],
     }
+}
+
+priv fn flight_events() -> [FlightTerminal; 5] {
+    [.StopToken, .GrammarDone, .MaxTokens, .KvCapReached, .BackendFailed]
+}
+
+priv fn flight_tokenizer() -> hexnpu_tok.BpeTokenizer {
+    hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "{}"], [], [0], .Raw)
+}
+
+priv fn finish_field(event: FlightTerminal) -> str {
+    if event.is_truncated() { r#""finish_reason":"length""# } else { r#""finish_reason":"stop""# }
+}
+
+// Token 1 is a complete JSON object. Accepting EOS terminates its grammar.
+priv fn waiting_flight(tok: hexnpu_tok.BpeTokenizer, mut fl: SseGenFlight, event: FlightTerminal, emitted: u32) -> bool {
+    fl.step_idx = emitted
+    fl.has_next_tok = false
+    if event == .MaxTokens { fl.max_tokens = emitted }
+    if event == .KvCapReached { fl.kv_pos = fl.kv_cap }
+    if event != .GrammarDone { return true }
+    let vocab = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
+    defer hexnpu_tok.grammar_vocab_close(move vocab)
+    let gs = hexnpu_tok.grammar_session_json_schema(vocab, r#"{"type":"object"}"#) ?? return false
+    let ok = hexnpu_tok.grammar_session_accept(mut gs, 1) && hexnpu_tok.grammar_session_accept(mut gs, 0)
+    fl.grammar_list.push_linear(move gs)
+    ok
+}
+
+priv fn probe_flight(cc: u16, event: FlightTerminal, stream: bool, empty_pick: bool = false)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, hexnpu_cdsp.Runtime, ChatDevices }
+    fails { hexnpu_cdsp.NpuError, BatchError } {
+    let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hi"}]}"#, .OpenAi) else { assert false; return }
+    let rt = test_runtime(cc)?
+    defer server_runtime_close(move rt)
+    rt.tok = flight_tokenizer()
+    let slot = rt.scheduler.admit(1)?
+    let fl = ready_flight(req, slot, http.ConnId { slot: 1, gen: 1 }, .OpenAi)
+    fl.max_tokens = 2
+    assert waiting_flight(rt.tok, mut fl, event, 1)
+    if empty_pick {
+        let next = fl.sampler.state.choose([], [])
+        assert next.is_none()
+        flight_pick(mut fl, next)
+        assert fl.terminal == event
+    } else if event == .StopToken { flight_pick(mut fl, .Some(0)) }
+    if stream {
+        rt.active_flight.push_linear(move fl)
+        if cc > 1 && !empty_pick {
+            let buffered = event == .StopToken
+            if !buffered { assert pull_chat(mut rt, 1, 0).1 is .Wait }
+            assert server_step_multi_seq_wave(mut rt, 0) == !buffered
+            let after = rt.active_flight.view_linear()
+            if buffered { assert after[0].has_next_tok && after[0].next_tok == 0 }
+            else { assert after[0].terminal == event }
+        }
+        let (out, step) = pull_chat(mut rt, 1, 0)
+        if event.is_failed() { assert step is .Abort && out.is_empty() }
+        else { assert step is .Done && out.contains("[DONE]") && out.contains(finish_field(event)) }
+        assert rt.active_flight.is_empty()
+    } else {
+        let reply = sync_chat_reply(mut rt, move fl, 0)
+        if event.is_failed() {
+            assert reply.status == 503 && (std.bytes.to_str(reply.body.as_bytes()) ?? "").contains("npu_error")
+        } else { assert response_text(reply).contains(finish_field(event)) }
+    }
+    assert rt.scheduler.is_slot_free(slot.index)
+}
+
+test "sync and SSE release the slot with the right finish reason or backend error" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, TestServerRuntime } {
+        for cc in [1u16, 4] {
+            for stream in [false, true] {
+                for event in flight_events() { probe_flight(cc, event, stream)? }
+                probe_flight(cc, .BackendFailed, stream, true)?
+                probe_flight(cc, .GrammarDone, stream, true)?
+            }
+        }
+    }
+}
+
+// Keep the copyable part of the flight between steps. Each transition owns
+// and closes its linear flight, including any live grammar session.
+@derive(Copy, std.Eq, std.Hash)
+priv enum FlightPhase {
+    Initial,
+    Waiting { stream: bool, emitted: u32 },
+    Woken { stream: bool, emitted: u32, next: Option<u32>, terminal: FlightTerminal },
+    Aborted, Closed, Replied { status: u16 },
+}
+
+@derive(Copy)
+priv struct FlightModel {
+    cc: u16,
+    event: FlightTerminal,
+    bug_silent_200_on_fail: bool = false,
+    bug_skip_kv_cap_wake: bool = false,
+}
+
+impl verify.Model<FlightPhase, bool> for FlightModel {
+    fn init(_m: Self, mut out: Vec<FlightPhase>) { out.push(.Initial) }
+    fn actions(_m: Self, s: FlightPhase, mut out: Vec<bool>) {
+        if s is .Waiting { stream, .. } | .Woken { stream, .. } { out.push(stream) }
+        else { out.push(false); out.push(true) }
+    }
+    fn step(m: Self, s: FlightPhase, stream: bool) -> Option<FlightPhase> {
+        let req = parse_chat_request(r#"{"messages":[{"content":"hi"}]}"#, .OpenAi).ok() ?? return .None
+        let tok = flight_tokenizer()
+        let slot = RequestSlot { index: 0, request_id: 1, generation: 1 }
+        let fl = ready_flight(req, slot, http.ConnId { slot: 1, gen: 1 }, .OpenAi)
+        defer sse_flight_close(move fl)
+        fl.max_tokens = 2
+        if s is .Waiting { emitted, .. } {
+            if !waiting_flight(tok, mut fl, m.event, emitted) { return .None }
+            let batched = stream && m.cc > 1
+            if batched && server_emit_ready_token(tok, mut fl).2 { return .None }
+            fl.terminal = flight_boundary(fl)
+            if fl.terminal == .Running {
+                flight_pick(mut fl, if m.event == .StopToken { .Some(0) } else { .None })
+            }
+            if batched && m.bug_skip_kv_cap_wake && fl.terminal == .KvCapReached { return .None }
+            let next: Option<u32> = if fl.has_next_tok { .Some(fl.next_tok) } else { .None }
+            return .Some(.Woken { stream, emitted: fl.step_idx, next, terminal: fl.terminal })
+        }
+        if s is .Woken { emitted, next, terminal, .. } {
+            fl.step_idx = emitted
+            fl.terminal = terminal
+            fl.has_next_tok = next.is_some()
+            fl.next_tok = next ?? 0
+            let (piece, done, ready) = server_emit_ready_token(tok, mut fl)
+            if !done || !ready || !flight_is_done(fl) || fl.terminal != m.event { return .None }
+            if fl.terminal.is_failed() && (stream || !m.bug_silent_200_on_fail) {
+                return .Some(if stream { .Aborted } else { .Replied(503) })
+            }
+            if stream {
+                let out = flight_chunk(mut fl, piece, done)
+                if !out.contains("[DONE]") || !out.contains(finish_field(m.event)) { return .None }
+                return .Some(.Closed)
+            }
+            let reply = chat_reply(mut fl.output, fl.protocol, "m", piece, chat_usage(1, fl.step_idx), [], fl.terminal.is_truncated())
+            return .Some(.Replied(reply.status))
+        }
+        let (_, done, ready) = server_emit_ready_token(tok, mut fl)
+        if done || !ready || fl.has_next_tok || flight_is_done(fl) || fl.step_idx != 1 { return .None }
+        .Some(.Waiting { stream, emitted: fl.step_idx })
+    }
+    fn check(m: Self, s: FlightPhase, mut broken: Vec<verify.FailureId>) {
+        if s is .Initial | .Waiting { .. } | .Woken { .. } { return }
+        let valid = if m.event.is_failed() { s is .Aborted | .Replied(503) } else { s is .Closed | .Replied(200) }
+        if !valid { broken.push(verify.FailureId.invariant("decode", .Custom("wrong terminal response"))) }
+    }
+}
+
+test "verify flight progress and failure reporting for single and batched decode" {
+    for cc in [1u16, 4] {
+        for event in flight_events() {
+            let spec = verify.spec<FlightModel, FlightPhase, bool>(FlightModel { cc, event })
+            assert spec.explore(.{ deadlock: true }).states_len() == 7
+        }
+    }
+    let silent = FlightModel { cc: 1, event: .BackendFailed, bug_silent_200_on_fail: true }
+    let reply = verify.spec<FlightModel, FlightPhase, bool>(silent).try_explore(.{ deadlock: true }).verdict
+    verify.breaks("silent_200_on_fail", reply, op: .Some("decode")).assert_caught()
+    let stuck = FlightModel { cc: 4, event: .KvCapReached, bug_skip_kv_cap_wake: true }
+    let wake = verify.spec<FlightModel, FlightPhase, bool>(stuck).try_explore(.{ deadlock: true }).verdict
+    verify.breaks("skip_kv_cap_wake", wake, kind: .Some(.Deadlock)).assert_caught()
 }
 
 test "chat replies and SSE distinguish EOS from token and context limits" {
@@ -1091,13 +1233,27 @@ test "chat replies and SSE distinguish EOS from token and context limits" {
                 let wire = if stream {
                     flight_chunk(mut fl, piece, done)
                 } else {
-                    response_text(chat_reply(mut fl.output, protocol, "m", piece, chat_usage(1, fl.step_idx), []))
+                    response_text(chat_reply(mut fl.output, protocol, "m", piece, chat_usage(1, fl.step_idx), [], fl.terminal.is_truncated()))
                 }
                 sse_flight_close(move fl)
                 assert wire.contains(if token == 0 { stop } else { limit })
             }
         }
     }
+}
+
+test "a terminal draft drains its verified tokens before closing the flight" {
+    let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hi"}]}"#, .OpenAi) else { assert false; return }
+    let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "hi"], [], [0], .Raw)
+    let scheduler = BatchScheduler.new(1)?
+    let fl = ready_flight(req, scheduler.admit(1)?, http.ConnId { slot: 1, gen: 1 }, .OpenAi)
+    defer sse_flight_close(move fl)
+    fl.terminal = .StopToken
+    fl.max_tokens = 3
+    fl.queued_toks = [1]
+    assert !flight_is_done(fl) && !server_emit_ready_token(tok, mut fl).1
+    assert !flight_is_done(fl) && server_emit_ready_token(tok, mut fl).1
+    assert flight_is_done(fl) && fl.emitted_ids == [1, 1] && fl.terminal == .StopToken
 }
 
 test "completed JSON drains the verified queue and stops normally at the cap" {
@@ -1117,7 +1273,7 @@ test "completed JSON drains the verified queue and stops normally at the cap" {
     assert flight_next_action(mut fl) == .DrainQueued
     fl.queued_pos = 1
     fl.step_idx = fl.max_tokens
-    assert flight_next_action(mut fl) == .StopNow && !fl.output.truncated
+    assert flight_next_action(mut fl) == .StopNow && fl.terminal == .GrammarDone
     sse_flight_close(move fl)
 }
 
@@ -1291,9 +1447,8 @@ test "batched streams keep split UTF-8 bytes per flight and match isolated outpu
     assert other_done && other == "hi" && sibling.ends_with("data: [DONE]\n\n")
     assert last && end == "é"
     let isolated = ChatOutput.new(req)
-    isolated.truncated = true
     let deltas = isolated.decode("é", true)
-    assert wire == isolated.openai_sse("m", deltas, chat_usage(1, 2), true, [])
+    assert wire == isolated.openai_sse("m", deltas, chat_usage(1, 2), .Final, [], true)
 }
 
 priv fn release_ack(move ack: Shared<std.sync.Semaphore>) { ack.release() }

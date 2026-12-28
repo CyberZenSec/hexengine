@@ -41,7 +41,6 @@ pub struct ChatOutput {
     priv byte_offset: u64 = 0,
     priv log_utf8_pending: Vec<u8>,
     priv started: bool = false,
-    priv truncated: bool = false,
     priv calls: u64 = 0,
     priv block: str = "",
     priv index: u64 = 0,
@@ -226,15 +225,15 @@ priv fn anthropic_reply(model: str, deltas: [hexnpu_tok.AgentDelta], usage: Open
 }
 
 priv fn chat_reply(
-    mut state: ChatOutput, protocol: ApiProtocol, model: str, text: str, usage: OpenAiUsage, records: [TokenLogprob],
+    mut state: ChatOutput, protocol: ApiProtocol, model: str, text: str, usage: OpenAiUsage, records: [TokenLogprob], truncated: bool,
 ) -> http.Response {
     let deltas = state.decode(text, true)
     if protocol == .Anthropic {
-        return http.Response.json(200u16, anthropic_reply(model, deltas, usage, state.truncated))
+        return http.Response.json(200u16, anthropic_reply(model, deltas, usage, truncated))
     }
     let spans = state.parser.take_content_spans()
     let logs = content_logs(mut state, records, usage.completion_tokens, spans, true)
-    http.Response.json(200u16, openai_reply(model, deltas, usage, move logs, state.truncated))
+    http.Response.json(200u16, openai_reply(model, deltas, usage, move logs, truncated))
 }
 
 priv fn sampling_number(root: std.json.Cursor, key: str, fallback: f64) -> f64 {
@@ -292,7 +291,7 @@ pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedCha
     let mt2 = try { root.field("max_completion_tokens")?.as_u64()? } catch { std.json.Bad { .. } => 0u64 }
     let mt = if mt1 > 0u64 { mt1 } else { mt2 }
     if mt > 0u64 {
-        max_tokens = if mt > 2048u64 { 2048u32 } else { mt.to_u32() }
+        max_tokens = std.num.min(mt, 32768u64).to_u32()
     }
 
     let stream = root.bool_or("stream", false) ?? false

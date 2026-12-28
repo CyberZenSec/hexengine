@@ -79,6 +79,7 @@ priv struct DeviceTrace {
     closes: u64 = 0,
     steps: u64 = 0,
     fail_at: Option<u32> = .None,
+    nan_at: Option<u32> = .None,
     tokens: Vec<u64> = [2, 2, 2, 0],
 }
 
@@ -117,14 +118,14 @@ priv layer TestChatDevices(move trace: Shared<Mutex<DeviceTrace>>): ChatDevices
         fails { hexnpu_cdsp.NpuError } {
         assert rows > 0 && rows <= 32 && rows <= sess.max_seq - pos
         assert input.len() == rows.to_u64() * 128 && output.len() == input.len()
-        let id = Shared.with_mutex(trace) { mut t =>
+        let (id, value) = Shared.with_mutex(trace) { mut t =>
             t.steps += 1
-            if t.fail_at == .Some(pos) { return 128u64 }
-            t.tokens.get_cloned(pos.to_u64() + rows.to_u64() - 1) ?? 0
+            let id = t.tokens.get_cloned(pos.to_u64() + rows.to_u64() - 1) ?? 0
+            (if t.fail_at == .Some(pos) { 128u64 } else { id }, if t.nan_at == .Some(pos) { std.f32.NAN } else { 100.0f32 })
         }
         if id == 128 { fail .StepFailed(-5) }
         for f in mut output { f = 0.0 }
-        output[output.len() - 128 + id] = 100.0
+        output[output.len() - 128 + id] = value
         sess.step_count += 1
     }
 
@@ -283,15 +284,16 @@ priv layer DisconnectAfterToken: http.Exchange needs { http.Exchange } {
     ..
 }
 
-test "resident GPU releases slots after disconnect, prefill and decode errors" {
+test "resident GPU releases slots after disconnect, step errors and failed picks" {
     provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
         let dir = std.r#test.TempDir.with_prefix("gpu_cancel_")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let trace = Shared.new_mutex(DeviceTrace {})
         defer release_trace(move trace)
         provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
-            let rt = gpu_test_runtime(dir.path(), .Gpu)?
-            provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "", .None) } {
+            let shared = Shared.new_mutex(gpu_test_runtime(dir.path(), .Gpu)?)
+            provide { HexEngineHttpExchange(shared.share(), "", .None) } {
+                defer drop_server_runtime_shared(move shared)
                 let api = http.TestServer.new()?
                 let path = "/v1/chat/completions"
                 provide { DisconnectAfterToken } {
@@ -299,6 +301,21 @@ test "resident GPU releases slots after disconnect, prefill and decode errors" {
                 }
                 assert std.json.decode_bytes<HealthReply>(api.get("/health").body)?.active_flights == 0
                 assert Shared.with_mutex(trace) { t => t.steps == 1 }
+                assert Shared.with_mutex(shared) { rt => !rt.active_kv_tokens.is_empty() }
+                // A bad first pick precedes the SSE headers. A later one aborts the open stream.
+                for at in [0u32, 1] {
+                    Shared.with_mutex(trace) { mut t => t.nan_at = .Some(at) }
+                    for stream in [false, true] {
+                        let failed = gpu_chat(api, path, if stream { r#","stream":true"# } else { "" })
+                        if stream && at == 1 { assert failed.error is .Some(.IncompleteResponse) }
+                        else { assert failed.status == 503 && failed.body_text()?.contains("gpu_error") }
+                        assert Shared.with_mutex(shared) { rt =>
+                            rt.scheduler.is_slot_free(0) && rt.active_flight.is_empty() &&
+                            rt.active_kv_tokens.is_empty() && rt.prefix_trie.len() == 0
+                        }
+                    }
+                }
+                Shared.with_mutex(trace) { mut t => t.nan_at = .None }
                 for at in [0u32, 1] {
                     Shared.with_mutex(trace) { mut t => t.fail_at = .Some(at) }
                     let failed = gpu_chat(api, path, "")

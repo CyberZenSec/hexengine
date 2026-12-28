@@ -71,25 +71,24 @@ Blood targets ARM64 (`aarch64-linux-gnu`) with NEON (`sdot`, `udot`, `swizzle`/`
 
 | Domain | Language / Toolchain | Boundary |
 |---|---|---|
-| **Hexagon v81 CDSP kernels** (`dsp/`) | Hexagon C in Podman (`ghcr.io/snapdragon-toolchain/arm64-linux:v0.8`) | `#include`s `generated/hex2_blood_abi.h` |
-| **Adreno X2-90 GPU shaders** (`gpu/`) | GLSL / WGSL → SPIR-V | Imports `generated/hex2_blood_abi.wgsl` |
-| **ARM SME2 `smopa` microkernels** (optional) | Clang 23 C (`__arm_locally_streaming`) | Single flat tile matmul leaf if M>1 SME is needed |
-| **Linux FastRPC + Cache-Maintenance Shim** (`c_src/fastrpc_shim.c`) | ~160 lines of C | `#include "hex2_blood_abi.h"`. **ONLY** FastRPC RPC calls, `rpcmem`, ARM64 `dc cvac`/`dc civac`/`dmb osh`/`dsb sy`, and the blocking `hex2_serve` thread handle. **ZERO globals, ZERO parsing, ZERO VM patching, ZERO compute.** |
+| **Hexagon v81/v79/v73 CDSP kernels** (`dsp/`) | Hexagon C in Podman (`ghcr.io/snapdragon-toolchain/arm64-linux:v0.8`) | `#include`s generated ABI headers |
+| **Adreno X2-90 GPU shaders** (`packages/hexnpu_gpu/`) | Vulkan `dp4acc` / SPIR-V (`adreno_vk_shim.c`) | Narrow `dlopen` Vulkan leaf |
+| **ARM64 ISA micro-leaves** (`packages/hexnpu_cdsp/c_src/oryon_isa.c`) | Clang C (`__arm_locally_streaming` + `AT_HWCAP2` runtime dispatch) | Narrow SME/NEON/cache-maintenance leaves; FastRPC itself is 100% pure Blood (`fastrpc_dyn.blood`) |
 
 ---
 
-## 4. Workflow, Verification & Hardware Safety
+## 4. Workflow, Verification & Hardware Safety (Blood `0.0.25`)
 
-1. **Stage `libcdsprpc.so` locally (gitignored):** `cp -L $HOME/hexagon/fastrpc/lib/libcdsprpc.so c_src/lib/libcdsprpc.so`
+1. **No FastRPC staging needed:** `fastrpc_dyn.blood` loads `libcdsprpc.so` dynamically at runtime (no `LD_LIBRARY_PATH` or staged SDK headers required).
 2. **Inner loop & proofs:**
-   - Pure/VM proofs: `blood test --engine vm`
-   - Native ARM64 SIMD + `pkg/verify` (`explore`, `conform`/`Sut`, `property`, `breaks`) + `@budget(max_heap_allocs: 0)`:
-     `LD_LIBRARY_PATH=$HOME/hexagon/fastrpc/lib blood test --engine native --release`
-3. **Finish gate:** `blood check` + `blood lint` (**0 warnings on `hexnpu.*` / `src/*.blood`**) + `blood profile --prove` + `blood build hexnpu.main -o hexnpu_blood --opt 3 --lto thin`.
+   - Pure/VM proofs: `blood test --engine vm packages/hexnpu_ir packages/hexnpu_tok`
+   - Full native suite + contracts + `pkg/verify`: `blood test`
+   - Sanitizers on Linux ARM64: `blood test --ubsan packages/hexnpu_ir packages/hexnpu_cdsp packages/hexnpu_cabi packages/hexnpu_serve` and `blood test --asan packages/hexnpu_ir packages/hexnpu_cdsp packages/hexnpu_cabi packages/hexnpu_serve`
+3. **Finish gate:** `blood check` + `blood lint packages/` (`0` findings) + `blood build packages/hexnpu_serve/src/hexnpu.blood --release --opt 3 --lto thin -o .blood/hexnpu` + `packages/hexnpu_cabi` cdylib check.
 4. **Hardware safety (Snapdragon X2 Elite):**
    - NEVER `kill -9` a live CDSP process; NEVER `rmmod fastrpc`; strictly ONE CDSP session at a time (`ActiveCdspSlot`).
    - Always restore `powerprofilesctl set power-saver` via shell `trap` after `performance` benchmarks.
-   - Leave the repository root’s `host/` completely untouched.
+   - See [MILESTONES.md](MILESTONES.md) for the single living Core roadmap and verified baselines.
 
 ---
 

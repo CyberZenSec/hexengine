@@ -464,7 +464,7 @@ priv fn vocabulary_logits(
     let gv = vocab.gguf_src.view_linear()
     if gv.len() > 0 {
         return gguf_vocab_logits(
-            gv[0].map.view_of(), gv[0].out_off, gv[0].out_wtype, gv[0].out_row_bytes, hidden, n,
+            gv[0].output_bytes(), gv[0].out_off, gv[0].out_wtype, gv[0].out_row_bytes, hidden, n,
         )
     }
     let hv = vocab.hex2_src.view_linear()

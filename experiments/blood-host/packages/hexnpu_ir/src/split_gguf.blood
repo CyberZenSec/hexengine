@@ -1,0 +1,38 @@
+namespace hexnpu_ir
+
+pub const MAX_SPLIT_GGUF_SHARDS: u16 = 32u16
+
+@derive(Eq, std.Show)
+pub struct SplitGgufSpec {
+    pub split_no: u16,
+    pub split_count: u16,
+    pub paths: Vec<str>,
+}
+
+priv fn shard_digits(n: u16) -> str {
+    if n < 10 { "0000$n" } else { "000$n" }
+}
+
+priv fn invalid_split_path(path: str) -> bool {
+    path.is_empty() || path.contains("\x00") || path == ".." || path.starts_with("../") ||
+        path.ends_with("/..") || path.contains("/../")
+}
+
+pub fn parse_split_gguf_paths(entry_path: str, split_no: u16, split_count: u16) -> Option<SplitGgufSpec> {
+    if split_no >= split_count || split_count > MAX_SPLIT_GGUF_SHARDS { return .None }
+    if invalid_split_path(entry_path.replace("\\", "/")) { return .None }
+    if split_count == 1 {
+        return .Some(SplitGgufSpec { split_no, split_count, paths: [entry_path.clone()] })
+    }
+    // Comparing the canonical suffix checks both numbers, padding and ASCII digits.
+    let tail = "-of-${shard_digits(split_count)}.gguf"
+    let suffix = "-${shard_digits(split_no + 1)}$tail"
+    if entry_path.len() <= suffix.len() || !entry_path.ends_with(suffix) { return .None }
+    let prefix = entry_path[..entry_path.len() - suffix.len()]
+    if prefix.ends_with("/") || prefix.ends_with("\\") { return .None }
+    let paths: Vec<str> = []
+    for i in 1..=split_count {
+        paths.push("$prefix-${shard_digits(i)}$tail")
+    }
+    .Some(SplitGgufSpec { split_no, split_count, paths })
+}

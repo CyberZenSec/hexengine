@@ -880,12 +880,7 @@ pub fn silu_mul(g: f32, u: f32) -> f32 {
 }
 
 priv fn ggml_block_info(wtype: u32) -> (u64, u64) {
-    if wtype == hexnpu_ir.GGML_T_Q4_0 { return (32u64, 18u64) }
-    if wtype == hexnpu_ir.GGML_T_Q4_1 { return (32u64, 20u64) }
-    if wtype == hexnpu_ir.GGML_T_Q8_0 { return (32u64, 34u64) }
-    if wtype == hexnpu_ir.GGML_T_Q4_K { return (256u64, 144u64) }
-    if wtype == hexnpu_ir.GGML_T_Q6_K { return (256u64, 210u64) }
-    (0u64, 0u64)
+    hexnpu_ir.ggml_block_spec(wtype) ?? (0, 0)
 }
 
 @overflow(wrap)
@@ -969,12 +964,48 @@ priv fn copy_raw_strided_i8(raw: [u8], base_off: u64, rows: u64, src_stride: u64
     out
 }
 
+// Convert once at load time. CPU kernels and cached matrices only see native formats.
+@overflow(wrap)
+priv fn bridge_costream_slice(
+    raw: [u8], base: u64, stride: u64, rows: u64, cols: u64, src: u32, target: hexnpu_ir.TileFmt,
+) -> CostreamMatrix {
+    let q8 = target == .Q8_0
+    let nb = cols / 32
+    let q: Vec<i8> = Vec.with_capacity(rows * nb * (if q8 { 34u64 } else { 16u64 }))
+    let s: Vec<f16> = Vec.with_capacity(if q8 { 0 } else { rows * nb })
+    let tmp = Vec.filled<f32>(cols, 0.0)
+    for r in 0..rows {
+        dequant_ggml_row_f32(raw, base + r * stride, src, cols, mut tmp)
+        for g in 0..nb {
+            let codes: [u8; 32] = [0; 32]
+            let d = requantize_group(tmp[g * 32..], q8, mut codes)
+            if q8 {
+                let bits = std.f16.to_bits(d)
+                q.push(bits.to_i8())
+                q.push((bits >> 8).to_i8())
+                for b in codes { q.push(b.to_i8()) }
+            } else {
+                s.push(d)
+                for j in 0..16u64 { q.push((codes[j] | (codes[j + 16] << 4)).to_i8()) }
+            }
+        }
+    }
+    CostreamMatrix {
+        wtype: if q8 { hexnpu_ir.GGML_T_Q8_0 } else { hexnpu_ir.GGML_T_Q4_0 },
+        row_stride: if q8 { nb * 34 } else { 0 }, q, s, m: [],
+    }
+}
+
 priv fn load_costream_rows(raw: [u8], base_off: u64, wtype: u32, row0: u64, nrows: u64, k_full: u64) -> CostreamMatrix fails { NpuError } {
-    let (bk, bb) = ggml_block_info(wtype)
-    if bk == 0u64 || k_full % bk != 0u64 { fail NpuError.GgufFailed { code: -25i32 } }
+    let (bk, _) = ggml_block_info(wtype)
+    let row_b = ggml_tensor_row_bytes(wtype, k_full)
+    if !is_supported_costream_wtype(wtype) || row_b == 0 { fail NpuError.GgufFailed(-25) }
     let nb = k_full / bk
-    let row_b = nb * bb
-    if base_off + (row0 + nrows) * row_b > raw.len() { fail NpuError.GgufFailed { code: -26i32 } }
+    if base_off > raw.len() || row0 > (raw.len() - base_off) / row_b ||
+       nrows > (raw.len() - base_off) / row_b - row0 { fail NpuError.GgufFailed(-26) }
+    if hexnpu_ir.ggml_bridge_target(wtype) is .Some(target) {
+        return bridge_costream_slice(raw, base_off + row0 * row_b, row_b, nrows, k_full, wtype, target)
+    }
     if wtype == hexnpu_ir.GGML_T_Q4_0 {
         let (q, s) = unpack_q4_0_slice(raw, base_off + row0 * row_b, nrows * nb)
         return CostreamMatrix { wtype: wtype, row_stride: 0u64, q: q, s: s, m: Vec.new() }
@@ -989,12 +1020,14 @@ priv fn load_costream_rows(raw: [u8], base_off: u64, wtype: u32, row0: u64, nrow
 
 priv fn load_costream_cols(raw: [u8], base_off: u64, wtype: u32, rows: u64, k_full: u64, col0: u64, cols: u64) -> CostreamMatrix fails { NpuError } {
     let (bk, bb) = ggml_block_info(wtype)
-    if bk == 0u64 || k_full % bk != 0u64 || col0 % bk != 0u64 || cols % bk != 0u64 || col0 + cols > k_full {
-        fail NpuError.GgufFailed { code: -27i32 }
-    }
-    let src_stride = (k_full / bk) * bb
-    if base_off + rows * src_stride > raw.len() { fail NpuError.GgufFailed { code: -28i32 } }
+    let src_stride = ggml_tensor_row_bytes(wtype, k_full)
+    if !is_supported_costream_wtype(wtype) || src_stride == 0 || col0 % bk != 0 || cols % bk != 0 ||
+       col0 > k_full || cols > k_full - col0 { fail NpuError.GgufFailed(-27) }
+    if base_off > raw.len() || rows > (raw.len() - base_off) / src_stride { fail NpuError.GgufFailed(-28) }
     let col_off = (col0 / bk) * bb
+    if hexnpu_ir.ggml_bridge_target(wtype) is .Some(target) {
+        return bridge_costream_slice(raw, base_off + col_off, src_stride, rows, cols, wtype, target)
+    }
     let nb_c = cols / bk
     let dst_stride = nb_c * bb
     if wtype == hexnpu_ir.GGML_T_Q4_0 {
@@ -1067,11 +1100,9 @@ pub fn costream_empty() -> BloodCostream {
 }
 
 priv fn is_supported_costream_wtype(t: u32) -> bool {
-    t == hexnpu_ir.GGML_T_Q4_0 || t == hexnpu_ir.GGML_T_Q4_1 || t == hexnpu_ir.GGML_T_Q8_0 || t == hexnpu_ir.GGML_T_Q4_K || t == hexnpu_ir.GGML_T_Q6_K
+    tile_fmt_from_ggml(t).is_some()
 }
 
-// Load CPU FFN slices directly from zero-copy mmap'd GGUF via `std.os.mmap_ro` + `pkg/gguf`!
-// Supports Q4_0, Q4_1, Q8_0, Q4_K, and Q6_K independently per layer & tensor!
 pub fn costream_load_gguf_mmap(
     gguf_path: str,
     n_visits: u64,
@@ -1079,77 +1110,26 @@ pub fn costream_load_gguf_mmap(
     ffn_dim: u64,
     cpu_r: u64,
 ) -> BloodCostream needs { std.os.Libc, std.tasks.Tasks, ArmOryonIsa } fails { NpuError } {
-    let gmap = try { std.os.mmap_ro(gguf_path)? } catch { std.os.Errno { code } => fail NpuError.GgufFailed { code: code } }
-    defer close_readmap_quiet(move gmap)
-    let gbytes = gmap.view_of()
-    let info = gguf.inspect(gbytes, gbytes.len())
-    if !info.is_ok() { fail NpuError.GgufFailed(-22) }
-    let (_, physical, visits) = dense_gguf_layout(gbytes)?
-    if visits.len() != n_visits { fail NpuError.GgufFailed(-32) }
-    let n_layers = physical.to_u64()
-    let data_off = info.data_offset
-
-    let gate_off: Vec<u64> = Vec.with_capacity(n_layers)
-    let up_off: Vec<u64> = Vec.with_capacity(n_layers)
-    let down_off: Vec<u64> = Vec.with_capacity(n_layers)
-    let gate_ty: Vec<u32> = Vec.with_capacity(n_layers)
-    let up_ty: Vec<u32> = Vec.with_capacity(n_layers)
-    let down_ty: Vec<u32> = Vec.with_capacity(n_layers)
-    let i: u64 = 0u64
-    while i < n_layers {
-        gate_off.push(0u64); up_off.push(0u64); down_off.push(0u64)
-        gate_ty.push(0u32); up_ty.push(0u32); down_ty.push(0u32)
-        i += 1u64
+    let ar = gguf_archive_open(gguf_path)?
+    defer gguf_archive_close(move ar)
+    let maps = ar.maps.view_linear()
+    let meta = parse_dense_gguf_meta(maps[0].view_of(), ar.tensors, true)?
+    if meta.visits.len() != n_visits || dim != meta.dim || ffn_dim != meta.ffn_dim || cpu_r > ffn_dim {
+        fail NpuError.GgufFailed(-32)
     }
-
-    let it = gguf.TensorIter.new(info)
-    let found: u64 = 0u64
-    let bad_ty = false
-    while true {
-        let opt_t = it.next(gbytes)
-        let .Some(ti) = opt_t else { break }
-        let opt_name = ti.name.to_str(gbytes)
-        let .Some(name) = opt_name else { continue }
-        if !name.starts_with("blk.") { continue }
-        let l: u64 = 0u64
-        while l < n_layers {
-            if name == "blk.${l}.ffn_gate.weight" {
-                if !is_supported_costream_wtype(ti.elem_type) { bad_ty = true; break }
-                gate_off[l] = data_off + ti.offset
-                gate_ty[l] = ti.elem_type
-                found += 1u64
-                break
-            }
-            if name == "blk.${l}.ffn_up.weight" {
-                if !is_supported_costream_wtype(ti.elem_type) { bad_ty = true; break }
-                up_off[l] = data_off + ti.offset
-                up_ty[l] = ti.elem_type
-                found += 1u64
-                break
-            }
-            if name == "blk.${l}.ffn_down.weight" {
-                if !is_supported_costream_wtype(ti.elem_type) { bad_ty = true; break }
-                down_off[l] = data_off + ti.offset
-                down_ty[l] = ti.elem_type
-                found += 1u64
-                break
-            }
-            l += 1u64
-        }
-        if bad_ty { break }
-    }
-    if bad_ty || found != n_layers * 3 { fail NpuError.GgufFailed(-24) }
-
     let f_dsp = ffn_dim - cpu_r
-    let layers: Vec<Q4LayerWeights> = Vec.with_capacity(n_layers)
-    for l in 0..n_layers {
-        let gate = load_costream_rows(gbytes, gate_off[l], gate_ty[l], f_dsp, cpu_r, dim)?
-        let up = load_costream_rows(gbytes, up_off[l], up_ty[l], f_dsp, cpu_r, dim)?
-        let down = load_costream_cols(gbytes, down_off[l], down_ty[l], dim, ffn_dim, f_dsp, cpu_r)?
+    let layers: Vec<Q4LayerWeights> = Vec.with_capacity(meta.n_layers.to_u64())
+    for l in 0..meta.n_layers.to_u64() {
+        let g = meta.weight(ar.tensors, l, "ffn_gate")?
+        let u = meta.weight(ar.tensors, l, "ffn_up")?
+        let d = meta.weight(ar.tensors, l, "ffn_down")?
+        let gate = load_costream_rows(maps[g.shard.to_u64()].view_of(), g.file_off, g.elem_type, f_dsp, cpu_r, dim)?
+        let up = load_costream_rows(maps[u.shard.to_u64()].view_of(), u.file_off, u.elem_type, f_dsp, cpu_r, dim)?
+        let down = load_costream_cols(maps[d.shard.to_u64()].view_of(), d.file_off, d.elem_type, dim, ffn_dim, f_dsp, cpu_r)?
         layers.push(Q4LayerWeights { gate, up, down })
+        for t in [g, u, d] { safe_madv_dontneed(maps[t.shard.to_u64()].view_of(), t.file_off, t.file_bytes) }
     }
-    let _ = ArmOryonIsa.madv_dontneed(gbytes, 0, gbytes.len())
-    costream_build_from_layers(move layers, visits, dim, ffn_dim, cpu_r)
+    costream_build_from_layers(move layers, meta.visits, dim, ffn_dim, cpu_r)
 }
 
 priv fn costream_build_from_layers(
@@ -1261,7 +1241,8 @@ pub const COSTREAM_BIN_VERSION: u32 = 1u32
 // Exact expected (row_stride, q_len, s_len, m_len) for a Co-Stream matrix of shape [nrows x k_cols]!
 pub fn cs_expected_matrix_lens(wtype: u32, nrows: u64, k_cols: u64) -> Option<(u64, u64, u64, u64)> {
     let (bk, bb) = ggml_block_info(wtype)
-    if bk == 0u64 || nrows == 0u64 || k_cols == 0u64 || k_cols % bk != 0u64 { return .None }
+    if !is_supported_costream_wtype(wtype) || hexnpu_ir.ggml_bridge_target(wtype).is_some() ||
+       nrows == 0 || k_cols == 0 || k_cols % bk != 0 { return .None }
     let nb = k_cols / bk
     if wtype == hexnpu_ir.GGML_T_Q4_0 {
         return .Some((0u64, nrows * nb * 16u64, nrows * nb, 0u64))

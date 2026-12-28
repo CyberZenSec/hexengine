@@ -64,10 +64,34 @@ pub fn quant_policy_for_asr(use_hmx: bool) -> QuantPolicy {
     QuantPolicy { protect_edge_q6k: false, apply_to_asr_dec: use_hmx, ..base }
 }
 
+// Source block geometry (elements, bytes) is independent of the packed tile.
+pub fn ggml_block_spec(wtype: u32) -> Option<(u64, u64)> {
+    match wtype {
+        GGML_T_F32 => .Some((1, 4))
+        GGML_T_F16 | GGML_T_BF16 => .Some((1, 2))
+        GGML_T_Q4_0 | GGML_T_IQ4_NL => .Some((32, 18))
+        GGML_T_Q4_1 => .Some((32, 20))
+        GGML_T_Q5_0 => .Some((32, 22))
+        GGML_T_Q8_0 => .Some((32, 34))
+        GGML_T_Q3_K => .Some((256, 110))
+        GGML_T_Q4_K => .Some((256, 144))
+        GGML_T_Q5_K => .Some((256, 176))
+        GGML_T_Q6_K => .Some((256, 210))
+        GGML_T_IQ4_XS => .Some((256, 136))
+        _ => .None
+    }
+}
+
+pub fn ggml_bridge_target(wtype: u32) -> Option<TileFmt> {
+    match wtype {
+        GGML_T_Q5_0 | GGML_T_Q5_K => .Some(.Q8_0)
+        GGML_T_Q3_K | GGML_T_IQ4_NL | GGML_T_IQ4_XS => .Some(.Q4_0)
+        _ => .None
+    }
+}
+
 priv fn is_supported_dequant_wtype_ir(elem_type: u32) -> bool {
-    elem_type == GGML_T_F32 || elem_type == GGML_T_F16 || elem_type == GGML_T_BF16 ||
-    elem_type == GGML_T_Q4_0 || elem_type == GGML_T_Q4_1 || elem_type == GGML_T_Q8_0 ||
-    elem_type == GGML_T_Q4_K || elem_type == GGML_T_Q6_K
+    ggml_block_spec(elem_type).is_some()
 }
 
 // Unified matmul tile-format selector returning `(tile_fmt, downpack_q6k_to_q4_0, extra_mm_flags)`
@@ -129,11 +153,13 @@ pub fn quant_policy_select(
     //   - When `protect_edge_q6k == true` (LLM mode): Q4_0/Q4_K are always HMX-eligible;
     //     Q6_K is HMX-eligible ONLY on middle layers for `ffn_down`/`attn_v` when `downpack_mid_q6k == true`.
     //   - When `protect_edge_q6k == false` (ASR mode): any supported dequant type (Q8_0/Q4_0/F16/...) is HMX-eligible.
-    let is_q4 = elem_type == GGML_T_Q4_0 || elem_type == GGML_T_Q4_K
+    let bridge = ggml_bridge_target(elem_type)
+    let is_q4 = elem_type == GGML_T_Q4_0 || elem_type == GGML_T_Q4_K || bridge is .Some(.Q4_0)
+    let protect_q5 = p.protect_edge_q6k && bridge is .Some(.Q8_0)
     let is_q6k = elem_type == GGML_T_Q6_K
     let eligible = if !p.protect_edge_q6k {
         true
-    } else if is_q4 {
+    } else if is_q4 || protect_q5 {
         true
     } else if is_q6k {
         p.downpack_mid_q6k && is_mid && (role == QROLE_FFN_DOWN || role == QROLE_ATTN_V)
@@ -144,10 +170,10 @@ pub fn quant_policy_select(
         return (tf_orig, false, 0u16)
     }
 
-    if is_deep_mid && (p.sc_deep_mask & role) != 0u16 {
+    if !protect_q5 && is_deep_mid && (p.sc_deep_mask & role) != 0u16 {
         return (w2_fmt, false, HEX2_MM_FWHT128)
     }
-    if is_mid && (p.sc_mid_mask & role) != 0u16 {
+    if !protect_q5 && is_mid && (p.sc_mid_mask & role) != 0u16 {
         return (w2_fmt, false, HEX2_MM_FWHT128)
     }
     let n2x_mask = if is_mid { p.n2x_mid_mask } else { p.n2x_edge_mask }

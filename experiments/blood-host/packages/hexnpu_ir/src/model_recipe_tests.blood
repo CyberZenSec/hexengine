@@ -62,3 +62,118 @@ test "Cohere uses the ASR HMX policy in auto and tuned" {
         assert !r.disable_costream_on_cc && r.quant_policy == quant_policy_for_asr(true)
     }
 }
+
+test "dense recipes and model fit report missing backend operations" {
+    for name in ["smollm", "smollm2", "deepseek", "yi", "internlm2"] {
+        assert block_contract_for_arch(name) == ArchFamily.DenseLlama.block_contract()
+    }
+    for (name, preset) in [("mistral", "mistral-tuned"), ("phi3", "phi-tuned"), ("phi4", "phi-tuned")] {
+        let r = resolve_model_recipe(name, 4096, 1, .Tuned)
+        assert r.runnable_chat && r.name == preset && r.quant_policy == quant_policy_from_preset(.HmxA1)
+    }
+    for name in ["gemma2", "gemma3", "command-r"] {
+        let report = evaluate_model_fit(fit_input(name))
+        assert report.verdict == .UnsupportedArch && !is_supported_dense_arch(name)
+        assert report.reason.contains(if name == "command-r" { "parallel residual" } else { "GeGLU" })
+    }
+}
+
+test "GGML bridge preserves source geometry and limits two-bit policies to low-bit inputs" {
+    let cases: Vec<(u32, u64, u64, TileFmt)> = [
+        (6, 32, 22, .Q8_0), (11, 256, 110, .Q4_0), (13, 256, 176, .Q8_0),
+        (20, 32, 18, .Q4_0), (23, 256, 136, .Q4_0),
+    ]
+    for (t, bk, bb, target) in cases {
+        assert ggml_block_spec(t) == .Some((bk, bb)) && ggml_bridge_target(t) == .Some(target)
+        let p = quant_policy_from_preset(.HmxScFull)
+        let (fmt, _, _) = quant_policy_select(p, 3, 8, QROLE_FFN_GATE, t, target, 64, 256, false)
+        assert fmt == (if target == .Q4_0 { TileFmt.HmxSc } else { .HmxN2x })
+    }
+    for t in [7u32, 10u32, 16u32] {
+        assert ggml_block_spec(t).is_none() && ggml_bridge_target(t).is_none()
+    }
+}
+
+@derive(Copy)
+priv struct LoaderModel {
+    split: bool,
+    mutant: bool,
+}
+
+impl verify.Named<u16> for LoaderModel {
+    fn action_name(_m: LoaderModel, a: u16) -> str { "case $a" }
+}
+
+priv fn check_backend_case(i: u16, mutant: bool) -> bool {
+    let families: Vec<ArchFamily> = [
+        .DenseLlama, .DenseQwen2, .DenseQwen3, .DenseMistral, .DensePhi,
+        .DenseGemma2, .DenseGemma3, .DenseCommandR, .CohereAsr, .Unsupported,
+    ]
+    let c = families[(i / 2).to_u64()].block_contract()
+    let npu = i % 2 == 0
+    let accepted = c.supports_backend(npu) || (mutant && !npu && c.act == .GeGlu)
+    if c.family is .CohereAsr | .Unsupported { return !accepted }
+    if c.act == .GeGlu && ((c.required_caps & BCAP_GEGLU) == 0 || accepted) { return false }
+    if accepted {
+        if c.norm != .Rms || (c.required_caps & BCAP_PARALLEL_RES) != 0 { return false }
+        if npu && (c.required_caps & (BCAP_SWA_RING | BCAP_SANDWICH_NORM | BCAP_SOFTCAP)) != 0 { return false }
+    }
+    if c.family is .DenseLlama | .DenseQwen2 | .DenseQwen3 | .DenseMistral | .DensePhi { return accepted }
+    true
+}
+
+priv fn check_shard_case(count: u16, mutant: bool) -> bool {
+    if count == 0 || count > 32 {
+        return parse_split_gguf_paths("m-00001-of-000${count}.gguf", 0, count).is_none()
+    }
+    let total = if count < 10 { "0000$count" } else { "000$count" }
+    let entry = "dir/m-00001-of-$total.gguf"
+    let .Some(spec) = parse_split_gguf_paths(entry, 0, count) else { return false }
+    if spec.paths.len() != count || spec.paths[0] != entry || spec.split_count != count { return false }
+    for i in 0..count {
+        let .Some(other) = parse_split_gguf_paths(spec.paths[i.to_u64()], i, count) else { return false }
+        if other.paths != spec.paths || other.split_no != i { return false }
+    }
+    if parse_split_gguf_paths(entry, count, count).is_some() { return false }
+    if count > 1 && (parse_split_gguf_paths(entry, 1, count).is_some() ||
+        parse_split_gguf_paths("m-00001-of-00001.gguf", 0, count).is_some()) { return false }
+    for prefix in ["../", "dir/../", "..\\", "dir\\..\\", "dir\\../", "bad\x00"] {
+        let path = "$prefix$entry"
+        // The mutant runs the same check without normalizing backslashes.
+        let rejected = if mutant { invalid_split_path(path) } else { parse_split_gguf_paths(path, 0, count).is_none() }
+        if !rejected { return false }
+    }
+    true
+}
+
+impl verify.Model<u16, u16> for LoaderModel {
+    fn init(_m: LoaderModel, mut out: Vec<u16>) { out.push(0) }
+    fn actions(m: LoaderModel, s: u16, mut out: Vec<u16>) {
+        if s != 0 { return }
+        let limit: u16 = if m.split { 34 } else { 20 }
+        for i in 0..limit { out.push(i) }
+    }
+    fn step(_m: LoaderModel, _s: u16, a: u16) -> Option<u16> { .Some(a + 1) }
+    fn check(m: LoaderModel, s: u16, mut broken: Vec<verify.FailureId>) {
+        if s == 0 { return }
+        let ok = if m.split { check_shard_case(s - 1, m.mutant) } else { check_backend_case(s - 1, m.mutant) }
+        if !ok { broken.push(verify.FailureId.invariant("Loader", .Custom("unsafe admission"))) }
+    }
+}
+
+test "verify every backend pair and split round trip, catch GeGLU and traversal mutants" {
+    for split in [false, true] {
+        let name = if split { "split_paths" } else { "block_caps" }
+        let clean = LoaderModel { split, mutant: false }
+        verify.spec<LoaderModel, u16, u16>(clean).try_explore(verify.ExploreOptions { name: name.clone() }).verdict.assert_proved()
+        let bug = LoaderModel { split, mutant: true }
+        let verdict = verify.spec<LoaderModel, u16, u16>(bug).try_explore(verify.ExploreOptions { name: "bad_$name" }).verdict
+        verify.breaks(name, verdict, verify.BreakOptions { op: .Some("Loader") }).assert_caught()
+    }
+    for bad in ["", "..", "a/..", "a\\..", "a\x00b"] {
+        assert parse_split_gguf_paths(bad, 0, 1).is_none()
+    }
+    for bad in ["-00001-of-00002.gguf", "a/-00001-of-00002.gguf", "a\\-00001-of-00002.gguf", "a-0000x-of-00002.gguf"] {
+        assert parse_split_gguf_paths(bad, 0, 2).is_none()
+    }
+}

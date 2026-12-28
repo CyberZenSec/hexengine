@@ -91,6 +91,8 @@ priv fn server_routes() -> Vec<(http.Method, str, u32)> {
         (.Post, "/v1/models/load", 5),
         (.Post, "/v1/audio/transcriptions", 6),
         (.Post, "/v1/embeddings", 7),
+        (.Post, "/v1/decisions", 8),
+        (.Post, "/v1/systemone", 9),
     ]
 }
 
@@ -330,6 +332,8 @@ pub layer HexEngineHttpExchange(
                 }
             }
         }
+
+        if rid == 8u32 || rid == 9u32 { return decision_reply(rt_s, req, meta.request_id) }
 
         if rid == 7u32 {
             let parsed = match parse_embeddings_request(req.body_bytes()) {

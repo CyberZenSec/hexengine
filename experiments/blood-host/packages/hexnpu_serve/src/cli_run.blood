@@ -437,3 +437,39 @@ priv fn parse_cli(args: Vec<str>) -> Result<Command, u8> needs { std.sys.Env, st
         .Ok(command) => .Ok(command)
     }
 }
+
+priv fn decision_table(batch: DecisionBatch, questions: [DecisionQuestion]) -> str {
+    let out = "ID\tWINNER\tCONFIDENCE\tMARGIN\tZ_MASS\tEXPECTED_SCORE\tQUESTION\n"
+    for i in 0..batch.decisions.len() {
+        let d = batch.decisions[i]
+        let confidence = std.text.fmt_f64_fixed(d.confidence, 4)
+        let margin = std.text.fmt_f64_fixed(d.margin, 4)
+        let mass = if d.z_mass is .Some(z) { std.text.fmt_f64_fixed(z, 4) } else { "-" }
+        if d.low_z_mass { mass.push(" LOW Z_MASS") }
+        let score = if d.expected_score is .Some(x) { std.text.fmt_f64_fixed(x, 4) } else { "-" }
+        out.push("${d.id}\t${d.winner_label}\t$confidence\t$margin\t$mass\t$score\t${questions[i].text}\n")
+    }
+    out.push("${batch.model} (${batch.backend})  ${std.text.fmt_f64_fixed(batch.wall_ms, 2)} ms\n")
+    out
+}
+
+priv fn run_decide_cli(opts: DecideArgs) -> u8
+    needs { std.sys.Host, std.tasks.Tasks, hexnpu_cdsp.Runtime, ChatDevices } {
+    let compile = match compile_options(opts.run) {
+        .Ok(c) => c
+        .Err(msg) => return cli_error(msg, opts.json)
+    }
+    let rt = prepare_runtime(opts.run.model, "", asr_policy(opts.run, compile), compile,
+        opts.run.idle_ms, .None, 0, 1, true, "", true, opts.run.backend) catch {
+        e => return cli_error("Cannot load model ($e)", opts.json, "model_load_error", "Check the GGUF file and tokenizer")
+    }
+    defer server_runtime_close(move rt)
+    let batch = execute_decisions(mut rt, opts.request, "", 1) catch {
+        DecisionFailure.Invalid(msg) => return cli_error(msg, opts.json, "invalid_request_error")
+        DecisionFailure.Backend(code, msg) => return cli_error(msg, opts.json, code, "Check the backend with hexnpu doctor")
+        DecisionFailure.Busy => return cli_error("A generation is active", opts.json, "npu_busy")
+    }
+    if opts.json { write_line("${std.json.encode(batch)}\n") }
+    else { write_line(decision_table(batch, opts.request.questions)) }
+    0
+}

@@ -1,0 +1,287 @@
+namespace hexnpu_ir
+
+pub enum DecisionKind {
+    Noul,
+    Choice { options: Vec<str> },
+    Score { levels: Vec<str>, values: Vec<f64> },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ScoringMode { Auto, SingleToken, CanonicalKey, SequenceLogProb }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ZMassMode { Fast, SketchTop256, ExactVocab }
+
+@derive(Copy, std.Show)
+pub struct CalibrationPolicy {
+    pub temperature: f64 = 1.0,
+    pub length_norm_alpha: f64 = 1.0,
+    pub z_mass_mode: ZMassMode = .SketchTop256,
+    pub min_z_mass_warn: f64 = 0.25,
+    pub debiased_order: bool = false,
+}
+
+pub struct DecisionResult {
+    pub probs: Vec<f64>,
+    pub winner_index: u64,
+    pub winner_label: str,
+    pub confidence: f64,
+    pub margin: f64,
+    pub entropy_nats: f64,
+    pub z_mass: Option<f64>,
+    pub low_z_mass: bool,
+    pub expected_score: Option<f64>,
+    pub top_outside_token: Option<str>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DecisionError {
+    EmptyOptions, DuplicateOption, TooManyOptions, InvalidScale, InvalidTemperature,
+    InvalidAlpha, NonFiniteLogit, MultiTokenNotAllowed, VariantCollision,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PromptDialect { ChatStructured, RawCompletion, NativeSystemOne }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DecisionContract {
+    pub dialect: PromptDialect,
+    pub force_disable_thinking: bool,
+    pub max_canonical_options: u64,
+    pub max_seq_options: u64,
+    pub max_seq_tokens_per_option: u64,
+}
+
+pub fn resolve_decision_contract(arch: str, is_native_decision: bool) -> DecisionContract {
+    let dialect = if is_native_decision || arch == "lfm3" { PromptDialect.NativeSystemOne }
+        else if arch.is_empty() || arch == "raw" { PromptDialect.RawCompletion }
+        else { PromptDialect.ChatStructured }
+    DecisionContract {
+        dialect, force_disable_thinking: dialect != .RawCompletion,
+        max_canonical_options: 26, max_seq_options: 16, max_seq_tokens_per_option: 16,
+    }
+}
+
+pub fn decision_kind_labels(kind: DecisionKind) -> Vec<str> fails { DecisionError } {
+    let labels = match kind {
+        .Noul => return ["Yes", "No"]
+        .Choice { options } => options.clone()
+        .Score { levels, values } => {
+            if levels.len() != values.len() { fail .InvalidScale }
+            for v in values { if !std.f64.is_finite(v) { fail .InvalidScale } }
+            levels.clone()
+        }
+    }
+    if labels.len() < 2 { fail .EmptyOptions }
+    if labels.len() > 26 { fail .TooManyOptions }
+    for i in 0..labels.len() {
+        let label = labels[i].trim()
+        if label.is_empty() { fail .EmptyOptions }
+        for j in 0..i {
+            if std.text.eq_fold(label, labels[j]) { fail .DuplicateOption }
+        }
+        labels[i] = label
+    }
+    labels
+}
+
+pub fn validate_calibration_policy(policy: CalibrationPolicy) fails { DecisionError } {
+    if !std.f64.is_finite(policy.temperature) || policy.temperature <= 0.0 { fail .InvalidTemperature }
+    if !std.f64.is_finite(policy.length_norm_alpha) || policy.length_norm_alpha < 0.0 { fail .InvalidAlpha }
+    if !std.f64.is_finite(policy.min_z_mass_warn) || policy.min_z_mass_warn < 0.0 ||
+        policy.min_z_mass_warn > 1.0 { fail .InvalidScale }
+}
+
+pub fn option_surface_forms(label: str) -> Vec<str> {
+    let forms: Vec<str> = [label.clone(), " $label"]
+    let alternate = std.text.lower(label)
+    // A reply can begin a sentence even if the option was listed in lowercase.
+    if alternate == label && !label.is_empty() {
+        let n = std.text.decode_char(label, 0).len
+        alternate = std.text.upper(label[..n])
+        alternate.push(label[n..])
+    }
+    if alternate != label {
+        forms.push(alternate.clone())
+        forms.push(" $alternate")
+    }
+    forms
+}
+
+// Keep the shift separate even for sequence scoring, where a tiny probability
+// may underflow to zero but its log probability must remain usable.
+@derive(Copy)
+priv struct LogSum {
+    peak: f64 = std.f64.NEG_INFINITY,
+    sum: f64 = 0.0,
+}
+
+priv fn LogSum.add(mut s: LogSum, x: f64, temperature: f64) {
+    if x > s.peak {
+        s.sum = 1.0 + s.sum * std.f64.exp((s.peak - x) / temperature)
+        s.peak = x
+    } else {
+        s.sum += std.f64.exp((x - s.peak) / temperature)
+    }
+}
+
+pub fn fold_variant_groups(groups: [Vec<(u32, f32)>]) -> (Vec<f64>, Vec<u32>, Vec<f32>) fails { DecisionError } {
+    if groups.is_empty() { fail .EmptyOptions }
+    let logits: Vec<f64> = Vec.with_capacity(groups.len())
+    let ids: Vec<u32> = []
+    let rows: Vec<f32> = []
+    let owner: Map<u32, u64> = Map.new()
+    for i in 0..groups.len() {
+        let s = LogSum {}
+        for (id, x) in groups[i] {
+            if !std.f32.is_finite(x) { fail .NonFiniteLogit }
+            if owner.lookup(id) is .Some(j) {
+                if i != j { fail .VariantCollision }
+                continue
+            }
+            owner.insert(id, i)
+            ids.push(id)
+            rows.push(x)
+            s.add(x.to_f64(), 1.0)
+        }
+        if s.sum == 0.0 { fail .MultiTokenNotAllowed }
+        logits.push(s.peak + std.f64.ln(s.sum))
+    }
+    (logits, ids, rows)
+}
+
+/// Returns candidate mass, the strongest outsider, and the shift and log sum
+/// needed to compute conditional token log probabilities without rounding p.
+pub fn decision_partition(
+    cand_ids: [u32], cand_logits: [f32], bg_pairs: [LogitPair], temperature: f64,
+) -> (f64, Option<u32>, f64, f64) fails { DecisionError } {
+    if !std.f64.is_finite(temperature) || temperature <= 0.0 { fail .InvalidTemperature }
+    if cand_ids.len() != cand_logits.len() || cand_ids.is_empty() { fail .InvalidScale }
+    let seen: Set<u32> = Set.new()
+    let candidates = LogSum {}
+    for i in 0..cand_ids.len() {
+        if !std.f32.is_finite(cand_logits[i]) { fail .NonFiniteLogit }
+        if seen.insert(cand_ids[i]) { candidates.add(cand_logits[i].to_f64(), temperature) }
+    }
+    // A full vocabulary is already unique by row index. Keep its auxiliary
+    // storage bounded by the candidate count, including at every sequence step.
+    let dense = for i in 0..bg_pairs.len() {
+        if bg_pairs[i].id.to_u64() != i { break false }
+    } else { true }
+    let total = candidates
+    let outside: Option<u32> = .None
+    let best = std.f32.NEG_INFINITY
+    for p in bg_pairs {
+        if !std.f32.is_finite(p.logit) { fail .NonFiniteLogit }
+        let duplicate = if dense { seen.contains(p.id) } else { !seen.insert(p.id) }
+        if duplicate { continue }
+        total.add(p.logit.to_f64(), temperature)
+        if p.logit > best { best = p.logit; outside = .Some(p.id) }
+    }
+    let ln_sum = std.f64.ln(total.sum)
+    let log_mass = (candidates.peak - total.peak) / temperature + std.f64.ln(candidates.sum) - ln_sum
+    (std.num.clamp(std.f64.exp(log_mass), 0.0, 1.0), outside, total.peak, ln_sum)
+}
+
+pub fn compute_z_mass(
+    cand_ids: [u32], cand_logits: [f32], bg_pairs: [LogitPair], temperature: f64,
+) -> (f64, Option<u32>) fails { DecisionError } {
+    let (mass, outside, _, _) = decision_partition(cand_ids, cand_logits, bg_pairs, temperature)?
+    (mass, outside)
+}
+
+priv fn summarize_probs(move probs: Vec<f64>, sum: f64) -> (Vec<f64>, u64, f64, f64, f64) {
+    let best: u64 = 0
+    let second = 0.0
+    let entropy = 0.0
+    for i in 0..probs.len() {
+        probs[i] /= sum
+        let p = probs[i]
+        if p > probs[best] { second = probs[best]; best = i }
+        else if i > 0 && p > second { second = p }
+        if p > 0.0 { entropy -= p * std.f64.ln(p) }
+    }
+    let confidence = probs[best]
+    let margin = if probs.len() < 2 { 0.0 } else { confidence - second }
+    (move probs, best, confidence, margin, std.num.max(0.0, entropy))
+}
+
+pub fn calibrate_candidate_logits(logits: [f64], temperature: f64) -> (Vec<f64>, u64, f64, f64, f64)
+    fails { DecisionError }
+    requires !logits.is_empty() && temperature > 0.0 && temperature < std.f64.INFINITY
+    ensures { r => r.0.len() == logits.len() && r.1 < logits.len() && r.2 >= 0.0 && r.2 <= 1.0 && r.3 >= 0.0 && r.4 >= 0.0 }
+{
+    let peak = logits[0]
+    for x in logits {
+        if !std.f64.is_finite(x) { fail .NonFiniteLogit }
+        if x > peak { peak = x }
+    }
+    let probs: Vec<f64> = Vec.with_capacity(logits.len())
+    let sum = 0.0
+    for x in logits {
+        let p = std.f64.exp((x - peak) / temperature)
+        probs.push(p)
+        sum += p
+    }
+    summarize_probs(move probs, sum)
+}
+
+priv fn decision_summary(
+    kind: DecisionKind, labels: [str], move stats: (Vec<f64>, u64, f64, f64, f64),
+    policy: CalibrationPolicy, z_mass: Option<f64>, top_outside_token: Option<str>,
+) -> DecisionResult {
+    let (probs, winner_index, confidence, margin, entropy_nats) = stats
+    let expected_score: Option<f64> = if kind is .Score { values, .. } {
+        let score = 0.0
+        for i in 0..values.len() { score += probs[i] * values[i] }
+        .Some(score)
+    } else { .None }
+    DecisionResult {
+        probs, winner_index, winner_label: labels[winner_index].clone(), confidence, margin, entropy_nats,
+        expected_score, z_mass, low_z_mass: z_mass is .Some(z) && z < policy.min_z_mass_warn,
+        top_outside_token: top_outside_token.clone(),
+    }
+}
+
+pub fn build_decision_result(
+    kind: DecisionKind, logits: [f64], policy: CalibrationPolicy, z_mass: Option<f64>, top_outside_token: Option<str>,
+) -> DecisionResult fails { DecisionError } {
+    let labels = decision_kind_labels(kind)?
+    validate_calibration_policy(policy)?
+    if logits.len() != labels.len() { fail .InvalidScale }
+    let stats = calibrate_candidate_logits(logits, policy.temperature)?
+    decision_summary(kind, labels, move stats, policy, z_mass, top_outside_token)
+}
+
+pub fn combine_debiased_probs(
+    kind: DecisionKind, probs_a: [f64], probs_b: [f64], policy: CalibrationPolicy,
+    z_mass: Option<f64>, top_outside_token: Option<str>,
+) -> DecisionResult fails { DecisionError } {
+    let labels = decision_kind_labels(kind)?
+    validate_calibration_policy(policy)?
+    if probs_a.len() != labels.len() || probs_b.len() != labels.len() { fail .InvalidScale }
+    let probs: Vec<f64> = Vec.with_capacity(labels.len())
+    let sum = 0.0
+    for i in 0..labels.len() {
+        let a = probs_a[i]
+        let b = probs_b[i]
+        if !std.f64.is_finite(a) || !std.f64.is_finite(b) { fail .NonFiniteLogit }
+        if a < 0.0 || b < 0.0 || a > 1.0 || b > 1.0 { fail .InvalidScale }
+        let p = (a + b) * 0.5
+        probs.push(p)
+        sum += p
+    }
+    if sum == 0.0 { fail .InvalidScale }
+    decision_summary(kind, labels, summarize_probs(move probs, sum), policy, z_mass, top_outside_token)
+}
+
+pub fn common_token_prefix_len(active_kv: [u32], next_prompt: [u32]) -> u64 {
+    let n: u64 = 0
+    while n < active_kv.len() && n + 1 < next_prompt.len() && active_kv[n] == next_prompt[n] { n += 1 }
+    n
+}
+
+pub fn decision_kv_transition(active_kv: [u32], next_prompt: [u32], ring_kv: bool) -> (u64, Vec<u32>) {
+    let reuse = if ring_kv { 0u64 } else { common_token_prefix_len(active_kv, next_prompt) }
+    (reuse, std.slice.to_vec(next_prompt))
+}

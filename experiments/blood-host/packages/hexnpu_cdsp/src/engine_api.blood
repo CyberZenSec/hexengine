@@ -552,6 +552,55 @@ priv fn vocabulary_logits(
     int8_vocab_logits(vocab.b8, sk.s8p, hidden, n)
 }
 
+pub fn compiled_vocab_all_logits(v: CompiledVocab, sk: SketchLm, hidden: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    vocabulary_logits(v, sk, hidden)
+}
+
+priv fn quantize_vocab_input(hidden: [f32]) -> (Vec<i8>, Vec<i8>, f32, f32) {
+    let dim = hidden.len()
+    let q0 = Vec.filled(dim, 0i8)
+    let q1 = Vec.filled(dim, 0i8)
+    let residual = Vec.filled(dim, 0.0f32)
+    let a0 = blood_quant_i8(hidden, mut q0, dim)
+    for i in 0..dim { residual[i] = hidden[i] - a0 * q0[i].to_f32() }
+    let a1 = blood_quant_i8(residual, mut q1, dim)
+    (q0, q1, a0, a1)
+}
+
+pub fn compiled_vocab_score_tokens(
+    v: CompiledVocab, sk: SketchLm, hidden: [f32], token_ids: [u32],
+) -> Vec<f32> fails { NpuError } {
+    let dim = sk.dim
+    let n = if v.hdr.vocab_size == 0 { sk.vocab_size } else { v.hdr.vocab_size.to_u64() }
+    if dim == 0 || dim != hidden.len() || dim % 16 != 0 { fail .StepFailed(-42) }
+    if token_ids.is_empty() { return [] }
+    for tid in token_ids { if tid.to_u64() >= n { fail .StepFailed(-42) } }
+    let rows: Vec<f32> = Vec.with_capacity(token_ids.len())
+    let gv = v.gguf_src.view_linear()
+    if !gv.is_empty() {
+        let bytes = gv[0].output_bytes()
+        let row_size = ggml_tensor_row_bytes(gv[0].out_wtype, dim)
+        if row_size == 0 || gv[0].out_row_bytes < row_size || gv[0].out_off > bytes.len() ||
+            n > (bytes.len() - gv[0].out_off) / gv[0].out_row_bytes { fail .StepFailed(-42) }
+        let tmp = Vec.filled(dim, 0.0f32)
+        for tid in token_ids {
+            rows.push(exact_row_logit_gguf_f32(bytes, gv[0].out_off, gv[0].out_wtype,
+                gv[0].out_row_bytes, hidden, dim, tid.to_u64(), mut tmp))
+        }
+        return rows
+    }
+    let hv = v.hex2_src.view_linear()
+    let weights = if hv.is_empty() { v.b8.view_of() } else {
+        hv[0].map.view_of()[hv[0].b8_off..hv[0].b8_off + hv[0].b8_len]
+    }
+    if sk.s8p.len() < n || (n - 1) / 16 >= weights.len() / dim / 16 { fail .StepFailed(-42) }
+    let (q0, q1, a0, a1) = quantize_vocab_input(hidden)
+    for tid in token_ids {
+        rows.push(exact_row_logit_i8_bytes(weights, sk.s8p, q0, q1, a0, a1, dim, tid.to_u64()))
+    }
+    rows
+}
+
 pub fn gguf_vocab_logits(
     bytes: [u8], offset: u64, wtype: u32, stride: u64, hidden: [f32], n: u64,
 ) -> Vec<f32> needs { std.tasks.Tasks } {
@@ -580,12 +629,7 @@ pub fn int8_vocab_logits(
     if dim == 0 || dim % 16 != 0 || n == 0 || scales.len() < n || (n - 1) / 16 >= weights.len() / dim / 16 {
         return []
     }
-    let q0 = Vec.filled(dim, 0i8)
-    let q1 = Vec.filled(dim, 0i8)
-    let residual = Vec.filled(dim, 0.0f32)
-    let a0 = blood_quant_i8(hidden, mut q0, dim)
-    for i in 0..dim { residual[i] = hidden[i] - a0 * q0[i].to_f32() }
-    let a1 = blood_quant_i8(residual, mut q1, dim)
+    let (q0, q1, a0, a1) = quantize_vocab_input(hidden)
     let logits = Vec.filled(n, 0.0f32)
     let chunk: u64 = 1024
     std.tasks.par_for_chunks_mut(mut logits, chunk) { part, mut rows =>

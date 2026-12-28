@@ -6,9 +6,14 @@ test "verify: ThermalWrap policy thresholds, backoff monotonicity, and Guard hys
     let th = default_thermal_thresholds()
     assert thermal_classify_zone_type("nsphvx-1-thermal\n") == ThermalZoneKind.Npu
     assert thermal_classify_zone_type("nsphmx-0-thermal") == ThermalZoneKind.Npu
+    assert thermal_classify_zone_type("nsp0-thermal") == ThermalZoneKind.Npu
     assert thermal_classify_zone_type("cpu-1-2-0-thermal") == ThermalZoneKind.Cpu
+    assert thermal_classify_zone_type("cpu0-0-top-thermal") == ThermalZoneKind.Cpu
+    assert thermal_classify_zone_type("cpu1-3-btm-thermal") == ThermalZoneKind.Cpu
+    assert thermal_classify_zone_type("cpuss0-btm-thermal") == ThermalZoneKind.Cpu
     assert thermal_classify_zone_type("gpuss-0-thermal") == ThermalZoneKind.Gpu
     assert thermal_classify_zone_type("battery") == ThermalZoneKind.Other
+    assert thermal_classify_zone_type("aoss0-thermal") == ThermalZoneKind.Other
 
     assert thermal_parse_millicelsius("68500\n") == .Some(68i32)
     assert thermal_parse_millicelsius("-273000") == .None

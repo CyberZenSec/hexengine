@@ -83,7 +83,11 @@ pub fn thermal_thresholds_for_domain(domain: ThermalDomain) -> ThermalThresholds
 
 pub fn thermal_classify_zone_type(zone_type: str) -> ThermalZoneKind {
     let t = zone_type.trim()
-    if t.starts_with("cpu-") { return ThermalZoneKind.Cpu }
+    if t.starts_with("cpu-") || t.starts_with("cpuss") { return ThermalZoneKind.Cpu }
+    if t.starts_with("cpu") && t.len() > 3u64 {
+        let b = t.byte(3u64)
+        if b >= 48u8 && b <= 57u8 { return ThermalZoneKind.Cpu }
+    }
     if t.starts_with("nsp") || t.starts_with("npu") { return ThermalZoneKind.Npu }
     if t.starts_with("gpuss") || t.starts_with("gpu") { return ThermalZoneKind.Gpu }
     ThermalZoneKind.Other

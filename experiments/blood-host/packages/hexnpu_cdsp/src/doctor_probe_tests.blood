@@ -43,3 +43,34 @@ test "doctor cannot open a second CDSP handle or release another caller's guard"
         assert probe_open() == -16
     }
 }
+
+test "multi-arch skeleton selection prefers SoC-specific v73/v79 skeleton and falls back to default" {
+    let dirs = ["/usr/local/share/hexengine", "./dsp/out"]
+    // Multi-arch dir with both default (v81) and v73 skeletons: X1 picks v73, X2 picks default.
+    let (d_x1, k_x1) = select_skel_in_dirs(.X1EliteV73, dirs) { d, name =>
+        d == "/usr/local/share/hexengine" && (name == "libhex2_skel.so" || name == "libhex2_skel_v73.so")
+    }
+    assert d_x1 == "/usr/local/share/hexengine" && k_x1 == 73u32 && skel_name_for_kind(k_x1) == "libhex2_skel_v73.so"
+
+    let (d_x2, k_x2) = select_skel_in_dirs(.X2EliteV81, dirs) { d, name =>
+        d == "/usr/local/share/hexengine" && (name == "libhex2_skel.so" || name == "libhex2_skel_v73.so")
+    }
+    assert d_x2 == "/usr/local/share/hexengine" && k_x2 == 0u32 && skel_name_for_kind(k_x2) == "libhex2_skel.so"
+
+    // Snapdragon 8 Elite (v79) picks v79 when present.
+    let (d_v79, k_v79) = select_skel_in_dirs(.Snapdragon8EliteV79, dirs) { d, name =>
+        d == "./dsp/out" && name == "libhex2_skel_v79.so"
+    }
+    assert d_v79 == "./dsp/out" && k_v79 == 79u32 && skel_name_for_kind(k_v79) == "libhex2_skel_v79.so"
+
+    // Single-skeleton install on X1 falls back cleanly to libhex2_skel.so.
+    let (d_fb, k_fb) = select_skel_in_dirs(.X1EliteV73, dirs) { d, name =>
+        d == "./dsp/out" && name == "libhex2_skel.so"
+    }
+    assert d_fb == "./dsp/out" && k_fb == 0u32
+
+    // Device-tree compatible fallback when sysfs soc0 is unavailable.
+    assert classify_soc_with_dt(SocSysfsInfo { soc_id: "", chip_id: "", machine: "", dt_compat: "hp,omnibook-5,qcom,x1p42100," }) == .X1EliteV73
+    assert classify_soc_with_dt(SocSysfsInfo { soc_id: "", chip_id: "", machine: "", dt_compat: "lenovo,thinkpad-t14s,qcom,x1e80100," }) == .X1EliteV73
+    assert classify_soc_with_dt(SocSysfsInfo { soc_id: "", chip_id: "", machine: "", dt_compat: "asus,zenbook-a16,qcom,glymur," }) == .X2EliteV81
+}

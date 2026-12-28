@@ -30,6 +30,7 @@ priv shareable extern service FastrpcDl {
     fn strnlen_raw(s: u64, max_len: u64) -> u64 = "strnlen"
     fn access_cstr(path: std.ffi.CStr, mode: i32) -> i32 = "oryon_file_access"
     fn access_bytes(@ptr path: [u8], mode: i32) -> i32 = "oryon_file_access"
+    fn read_small_file(path: std.ffi.CStr, @ptr mut out: [u8], cap: u64) -> i32 = "oryon_read_small_file"
     fn malloc(bytes: u64) -> u64 = "malloc"
     fn free(ptr: u64) = "free"
     fn memset_raw(dst: u64, val: i32, len: u64) -> u64 = "memset"
@@ -126,30 +127,125 @@ priv fn skel_readable(dir: str, name: str) -> bool needs { FastrpcDl } {
     !dir.is_empty() && FastrpcDl.access_bytes("$dir/$name\0", 4) == 0
 }
 
-priv fn fastrpc_skel_dir() -> str needs { FastrpcDl, std.os.Libc } {
-    let name = "libhex2_skel.so"
+priv fn skel_kind_for_name(name: str) -> u32 {
+    if name == "libhex2_skel_v73.so" { return 73u32 }
+    if name == "libhex2_skel_v79.so" { return 79u32 }
+    0u32
+}
+
+priv fn skel_name_for_kind(kind: u32) -> str {
+    match kind {
+        73u32 => "libhex2_skel_v73.so"
+        79u32 => "libhex2_skel_v79.so"
+        _ => "libhex2_skel.so"
+    }
+}
+
+priv fn skel_uri_for_kind(kind: u32) -> std.ffi.CStr {
+    match kind {
+        73u32 => c"file:///libhex2_skel_v73.so?hex2_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+        79u32 => c"file:///libhex2_skel_v79.so?hex2_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+        _ => c"file:///libhex2_skel.so?hex2_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+    }
+}
+
+priv fn fastrpc_read_sysfs_text(path: std.ffi.CStr) -> str needs { FastrpcDl } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n = FastrpcDl.read_small_file(path, mut buf, 256u64)
+    if n <= 0i32 { return "" }
+    let len = n.to_u64()
+    let bytes = Vec.filled<u8>(len, 0u8)
+    let i: u64 = 0u64
+    while i < len {
+        // Device-tree compatible strings are NUL-separated; normalize NUL to ',' for substring checks.
+        bytes[i] = if buf[i] == 0u8 { 44u8 } else { buf[i] }
+        i += 1u64
+    }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv struct SocSysfsInfo {
+    soc_id: str,
+    chip_id: str,
+    machine: str,
+    dt_compat: str,
+}
+
+priv fn classify_soc_with_dt(info: SocSysfsInfo) -> hexnpu_ir.SocSku {
+    let sku = hexnpu_ir.classify_soc_sku(info.soc_id, info.chip_id, info.machine)
+    if sku != .UnknownArm64 { return sku }
+    if info.dt_compat.contains("qcom,glymur") { return .X2EliteV81 }
+    if info.dt_compat.contains("qcom,x1e80100") || info.dt_compat.contains("qcom,x1p64100") || info.dt_compat.contains("qcom,x1p42100") {
+        return .X1EliteV73
+    }
+    .UnknownArm64
+}
+
+priv fn fastrpc_detect_sku() -> hexnpu_ir.SocSku needs { FastrpcDl } {
+    classify_soc_with_dt(SocSysfsInfo {
+        soc_id: fastrpc_read_sysfs_text(c"/sys/devices/soc0/soc_id"),
+        chip_id: fastrpc_read_sysfs_text(c"/sys/devices/soc0/chip_id"),
+        machine: fastrpc_read_sysfs_text(c"/sys/devices/soc0/machine"),
+        dt_compat: fastrpc_read_sysfs_text(c"/proc/device-tree/compatible"),
+    })
+}
+
+// Prefer the SoC-matched multi-arch skeleton (e.g. libhex2_skel_v73.so on X1, libhex2_skel_v79.so
+// on 8 Elite) when present, falling back to libhex2_skel.so for single-skeleton installs and X2 Elite.
+priv fn select_skel_in_dirs(sku: hexnpu_ir.SocSku, dirs: [str], readable: (str, str) -> bool) -> (str, u32) {
+    let preferred = hexnpu_ir.recommended_skel_name(sku)
+    if preferred != "libhex2_skel.so" {
+        for dir in dirs {
+            if !dir.is_empty() && readable(dir, preferred) {
+                return (dir.clone(), skel_kind_for_name(preferred))
+            }
+        }
+    }
+    for dir in dirs {
+        if !dir.is_empty() && readable(dir, "libhex2_skel.so") {
+            return (dir.clone(), 0u32)
+        }
+    }
+    ("", 0u32)
+}
+
+priv fn fastrpc_skel_candidates() -> Vec<str> needs { FastrpcDl, std.os.Libc } {
+    let dirs: Vec<str> = Vec.new()
     let preferred = fastrpc_env(c"HEXENGINE_SKEL_DIR")
-    if skel_readable(preferred, name) { return preferred }
+    if !preferred.is_empty() { dirs.push(preferred) }
     for key in [c"DSP_LIBRARY_PATH", c"ADSP_LIBRARY_PATH"] {
         for dir in fastrpc_env(key).split(";") {
-            if skel_readable(dir, name) { return dir.clone() }
+            if !dir.is_empty() { dirs.push(dir.clone()) }
         }
     }
     // Keep a relocated release paired with its own skeletons.
     let exe = std.os.self_path() ?? ""
     let prefix = exe.strip_suffix("/bin/hexnpu") ?? ""
-    let bundled = "$prefix/share/hexengine"
-    if !prefix.is_empty() && skel_readable(bundled, name) { return bundled }
+    if !prefix.is_empty() { dirs.push("$prefix/share/hexengine") }
     for dir in ["./dsp/out", "../dsp/out", "../../dsp/out", ".", "/usr/lib/hexengine"] {
-        if skel_readable(dir, name) { return dir.clone() }
+        dirs.push(dir.clone())
     }
     let home = fastrpc_env(c"HOME")
-    let local = "$home/.local/share/hexengine"
-    if !home.is_empty() && skel_readable(local, name) { local } else { "" }
+    if !home.is_empty() { dirs.push("$home/.local/share/hexengine") }
+    dirs
+}
+
+priv fn fastrpc_resolve_skel() -> (str, u32) needs { CdspHw } {
+    let sku = fastrpc_detect_sku()
+    let dirs = fastrpc_skel_candidates()
+    let (dir, kind) = select_skel_in_dirs(sku, dirs) { d, name => skel_readable(d, name) }
+    if !dir.is_empty() {
+        ArmOryonIsa.skel_kind_set(kind)
+    }
+    (dir, kind)
+}
+
+priv fn fastrpc_active_skel_name() -> str needs { FastrpcShim } {
+    skel_name_for_kind(ArmOryonIsa.skel_kind_get())
 }
 
 priv fn fastrpc_ensure_dsp_library_path() -> str needs { CdspHw } {
-    let dir = fastrpc_skel_dir()
+    let (dir, _) = fastrpc_resolve_skel()
     if dir.is_empty() || ArmOryonIsa.dsp_path_once() == 0 { return dir }
     for key in [c"DSP_LIBRARY_PATH", c"ADSP_LIBRARY_PATH"] {
         let old = fastrpc_env(key)
@@ -272,7 +368,7 @@ pub fn fastrpc_cdsp_open(mut out_handle: [u64]) -> i32 needs { FastrpcShim } {
     let fp = fastrpc_sym(c"remote_handle64_open")
     if fp == 0u64 { return -2i32 }
     let h_buf: Vec<u64> = [0u64]
-    let uri = c"file:///libhex2_skel.so?hex2_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+    let uri = skel_uri_for_kind(ArmOryonIsa.skel_kind_get())
     let rc = ArmOryonIsa.call_i_sp(fp, uri, mut h_buf)
     if rc == 0i32 {
         out_handle[0u64] = h_buf[0u64]

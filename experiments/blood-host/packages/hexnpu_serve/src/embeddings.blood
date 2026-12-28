@@ -212,13 +212,13 @@ pub fn embed_texts_from_gguf_file(
     embed_texts_with_tok_from_gguf(gguf_path, tok, inputs, use_last)
 }
 
-priv fn embed_texts_from_active_engine(
-    eng: hexnpu_cdsp.ActiveServerEngine,
+priv fn embed_texts_from_vocab(
+    vocab: hexnpu_cdsp.CompiledVocab,
     tok: hexnpu_tok.BpeTokenizer,
     inputs: [str],
     use_last: bool,
 ) -> Result<(Vec<Vec<f32>>, u64), str> {
-    let dim = hexnpu_cdsp.active_engine_dim(eng)
+    let dim = vocab.hdr.dim.to_u64()
     if dim == 0u64 { return .Err("Active engine has zero embedding dimension") }
     let vectors: Vec<Vec<f32>> = Vec.with_capacity(inputs.len())
     let total_tokens: u64 = 0u64
@@ -233,19 +233,19 @@ priv fn embed_texts_from_active_engine(
         }
         let n_toks = if ids.len() > 4096u64 { 4096u64 } else { ids.len() }
         if n_toks == 1u64 {
-            if try { hexnpu_cdsp.active_engine_read_emb(eng, ids[0], mut row)? } is .Err(_) {
+            if try { hexnpu_cdsp.compiled_vocab_read_emb(vocab, ids[0], mut row)? } is .Err(_) {
                 return .Err("Token ID ${ids[0]} out of vocabulary bounds")
             }
             vectors.push(pool_mean_l2_norm(row, 1u64, dim))
         } else if use_last {
-            if try { hexnpu_cdsp.active_engine_read_emb(eng, ids[n_toks - 1u64], mut row)? } is .Err(_) {
+            if try { hexnpu_cdsp.compiled_vocab_read_emb(vocab, ids[n_toks - 1u64], mut row)? } is .Err(_) {
                 return .Err("Token ID ${ids[n_toks - 1u64]} out of vocabulary bounds")
             }
             vectors.push(pool_last_token_l2_norm(row, 1u64, dim))
         } else {
             for d in 0..dim { sums[d] = 0.0f64 }
             for i in 0..n_toks {
-                if try { hexnpu_cdsp.active_engine_read_emb(eng, ids[i], mut row)? } is .Err(_) {
+                if try { hexnpu_cdsp.compiled_vocab_read_emb(vocab, ids[i], mut row)? } is .Err(_) {
                     return .Err("Token ID ${ids[i]} out of vocabulary bounds")
                 }
                 for d in 0..dim { sums[d] += row[d].to_f64() }

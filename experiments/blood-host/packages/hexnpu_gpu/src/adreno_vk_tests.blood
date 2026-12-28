@@ -122,3 +122,12 @@ test "adreno_vk: ABI encoders, WGSL uniforms, and GGUF format mapping are exact"
     assert ib.len() == 40u64
     assert ib[2u64] == 7u8
 }
+
+// A test device owns real frame and lease state, with no Vulkan handle.
+pub fn test_adreno_session(dim: u32, max_seq: u32) -> AdrenoSession fails { AdrenoError } {
+    let .Some(ring) = gpu.FrameRing.new(4, 4096) else { fail .CreateFailed }
+    AdrenoSession {
+        handle: 0, dim, max_seq, kv_type: 0, n_weight_chunks: 1, n_kv_chunks: 1,
+        total_weight_bytes: 0, total_kv_bytes: 0, lease: gpu.LeaseTracker.new(1, 16, 8, 64), ring, step_count: 0,
+    }
+}

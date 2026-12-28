@@ -52,7 +52,7 @@ test "state discovery respects override, XDG, HOME and LOCALAPPDATA in order" {
 }
 
 test "bound state advertises the real port, local URL, alias and registered API routes" {
-    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, TestServerRuntime } {
         let rt = test_runtime(1, true, "local-chat", true)?
         defer server_runtime_close(move rt)
         rt.has_llm = true
@@ -69,14 +69,14 @@ test "bound state advertises the real port, local URL, alias and registered API 
 }
 
 test "state creates parents, updates ASR and chat with the chosen context and cleans up on shutdown" {
-    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, TestServerRuntime } {
         let path = "/user/nested/state.json"
         let rt = test_runtime(1, true, "managed")?
         defer server_runtime_close(move rt)
         rt.asr_gguf_path = "/models/speech.gguf"
         let record = server_record(rt, "127.0.0.1", 8089, 12, 789)
         let .Some(file) = publish_state(path, record) else { assert false; return }
-        assert read_state(path)?.model == "speech" && read_state(path)?.backend == "asr-npu"
+        assert read_state(path)?.model == "speech" && read_state(path)?.backend == "npu"
         rt.state_file = .Some(file.clone())
         rt.has_llm = true
         rt.gguf_path = "/models/chat.gguf"

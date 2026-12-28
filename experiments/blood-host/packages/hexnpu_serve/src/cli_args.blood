@@ -545,7 +545,8 @@ priv const HELP: str = """
       doctor [model.gguf] [--json] [--ctx N]
       status [--json] [--state-file PATH]
       run <model> [prompt] [--n N] [--backend auto|npu|gpu]
-      serve [model | --model path] [--host 127.0.0.1] [--port 8089] [--cc N]
+      serve [model | --model path] [--host 127.0.0.1] [--port 8089] [--backend auto|npu|gpu]
+            [--cc N] (NPU batching, GPU serves one request at a time)
             [--api-key-file path] [--alias id] [--no-model-switch] [--prefix-cache|--no-prefix-cache]
       transcribe <wav> [--asr-model model] [--lang code]
       transcribe <model> <wav> [--lang code]

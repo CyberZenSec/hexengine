@@ -4,6 +4,7 @@ namespace hexnpu_serve
 priv struct HealthReply {
     status: str,
     model: str,
+    backend: str,
     cdsp_active: bool,
     idle_releases: u64,
     idle_resumes: u64,
@@ -63,19 +64,19 @@ priv fn authorized(req: http.Request, key: str) -> bool {
 }
 
 priv fn advertised_model(rt: ServerRuntime) -> Option<DiscoveredModel> {
-    if !rt.no_model_switch && !rt.aliased { return .None }
+    if !rt.has_llm && !rt.no_model_switch && !rt.aliased { return .None }
     .Some(DiscoveredModel {
         id: rt.model_name.clone(),
         path: if rt.has_llm { rt.gguf_path.clone() } else { rt.asr_gguf_path.clone() },
         size_bytes: 0,
         kind: if rt.has_llm { "llm" } else { "asr" },
-        backend_hint: if rt.has_llm { "npu" } else { "asr-npu" },
+        backend_hint: if rt.has_llm { active_backend(rt) } else { "asr-npu" },
     })
 }
 
 priv fn drop_exchange_state(
     move rt_s: Shared<Mutex<ServerRuntime>>, move wake_h: Option<http.ServerHandle>,
-) needs { hexnpu_cdsp.Runtime } {
+) needs { hexnpu_cdsp.Runtime, ChatDevices } {
     if move wake_h is .Some(h) { h.release() }
     drop_server_runtime_shared(move rt_s)
 }
@@ -97,7 +98,7 @@ pub layer HexEngineHttpExchange(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
     move api_key: str,
     move wake_h: Option<http.ServerHandle>,
-): http.Exchange needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, hexnpu_cdsp.Runtime } {
+): http.Exchange needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, hexnpu_cdsp.Runtime, ChatDevices } {
     defer drop_exchange_state(move rt_s, move wake_h)
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         for (method, path, id) in server_routes() { b.add(method, path, id)? }
@@ -119,7 +120,8 @@ pub layer HexEngineHttpExchange(
                 HealthReply {
                     status: "ok",
                     model: rt.model_name.clone(),
-                    cdsp_active: rt.active_eng.len() > 0u64 || rt.active_asr.len() > 0u64,
+                    backend: active_backend(rt),
+                    cdsp_active: cdsp_active(rt),
                     idle_releases: rt.idle_releases,
                     idle_resumes: rt.idle_resumes,
                     prefix_entries: rt.prefix_trie.len(),
@@ -199,9 +201,9 @@ pub layer HexEngineHttpExchange(
                 let limit = if parsed.stream { rt.max_cc.to_u64() } else { 1 }
                 if rt.active_flight.len() >= limit {
                     let message = if parsed.stream {
-                        "All Hexagon CDSP concurrency slots are currently busy"
+                        "All generation slots are currently busy"
                     } else {
-                        "Another streaming generation is currently active on Hexagon CDSP"
+                        "Another streaming generation is currently active"
                     }
                     return busy_reply(message)
                 }
@@ -220,6 +222,11 @@ pub layer HexEngineHttpExchange(
                         text.push(piece)
                     }
                     swap_slot_history(mut rt, index)
+                    if fl.failed {
+                        scheduler_release_slot(mut rt.scheduler, fl.batch_slot)
+                        sse_flight_close(move fl)
+                        return .Reply(http.Response.error_json(503, "gpu_error", "Adreno GPU decode failed"))
+                    }
                     let usage = chat_usage(fl.prompt_len, fl.step_idx)
                     let reply = chat_reply(mut fl.output, proto, fl.model_name, text, usage, fl.sampler.records)
                     let slot = fl.batch_slot
@@ -228,15 +235,23 @@ pub layer HexEngineHttpExchange(
                     rt.last_activity_ms = std.sys.Clock.now() / 1000000
                     http.Outcome.Reply(reply)
                 } catch {
+                    ChatOpenError { backend, cause } => {
+                        let err = ChatOpenError { backend, cause }
+                        let code = if backend == .Gpu { "gpu_error" } else { "npu_error" }
+                        http.Outcome.Reply(http.Response.error_json(503, code, chat_open_message(err)))
+                    }
+                    ModelSwitchError { message } => http.Outcome.Reply(http.Response.error_json(400, "model_load_error", message))
                     hexnpu_ir.SchemaError.EmptyBody | hexnpu_ir.SchemaError.MalformedJson { .. } | hexnpu_ir.SchemaError.EmptyMessages | hexnpu_ir.SchemaError.InvalidSchema | hexnpu_ir.SchemaError.UnsupportedResponseFormat => http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", "Invalid JSON schema in response_format"))
                     hexnpu_ir.PrefillError.EmptyPrompt | hexnpu_ir.PrefillError.EmbedOutOfRange { .. } => http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", "Empty or out-of-range prompt"))
-                    hexnpu_ir.PrefillError.ChunkCapZero | hexnpu_ir.PrefillError.PartialFailure { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "prefill_error", "Hexagon CDSP prefill failed"))
+                    hexnpu_ir.PrefillError.ChunkCapZero | hexnpu_ir.PrefillError.PartialFailure { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "prefill_error", "Model prefill failed"))
                     hexnpu_cdsp.NpuError.OpenFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Failed to open Hexagon CDSP session"))
                     hexnpu_cdsp.NpuError.AllocFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon rpcmem allocation failed"))
                     hexnpu_cdsp.NpuError.MapFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon FastRPC mmap failed"))
                     hexnpu_cdsp.NpuError.InitFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon CDSP init failed"))
                     hexnpu_cdsp.NpuError.ServeFailed => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon CDSP serve loop failed"))
-                    hexnpu_cdsp.NpuError.StepFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Hexagon CDSP step failed"))
+                    hexnpu_cdsp.NpuError.StepFailed { .. } => if rt.backend == .Gpu {
+                        http.Outcome.Reply(http.Response.error_json(503, "gpu_error", "Adreno GPU step failed"))
+                    } else { http.Outcome.Reply(http.Response.error_json(503, "npu_error", "Hexagon CDSP step failed")) }
                     hexnpu_cdsp.NpuError.InvalidHex2 { .. } => http.Outcome.Reply(http.Response.error_json(400u16, "invalid_request_error", "Invalid model or schema request"))
                     hexnpu_cdsp.NpuError.GgufFailed { .. } => http.Outcome.Reply(http.Response.error_json(503u16, "npu_error", "Failed to load GGUF model"))
                 }
@@ -251,7 +266,7 @@ pub layer HexEngineHttpExchange(
             }
             return std.sync.Shared.with_mutex(rt_s) { mut rt =>
                 if rt.active_flight.len() > 0 {
-                    return busy_reply("Hexagon CDSP is busy with an active generation flight")
+                    return busy_reply("A generation is active")
                 }
                 try {
                     server_ensure_asr_active(mut rt, parsed.model, now_ms)?
@@ -318,7 +333,11 @@ pub layer HexEngineHttpExchange(
             let (use_fallback_mmap, active_res) = std.sync.Shared.with_mutex(rt_s) { rt =>
                 if rt.active_eng.len() > 0u64 {
                     let ev = rt.active_eng.view_linear()
-                    (false, embed_texts_from_active_engine(ev[0], rt.tok, parsed.inputs, parsed.use_last_pooling))
+                    let result = match ev[0] {
+                        .Npu(e) => embed_texts_from_vocab(e.vocab, rt.tok, parsed.inputs, parsed.use_last_pooling)
+                        .Gpu(e) => embed_texts_from_vocab(e.vocab, rt.tok, parsed.inputs, parsed.use_last_pooling)
+                    }
+                    (false, result)
                 } else {
                     let no_eng: Result<(Vec<Vec<f32>>, u64), str> = .Err("")
                     (true, no_eng)
@@ -346,7 +365,7 @@ pub layer HexEngineHttpExchange(
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let now_ms = std.sys.Clock.now() / 1000000u64
         let fid = flight.raw()
-        let (chunk_str, is_done, resume) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+        let (chunk_str, step) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
             if rt.max_cc > 1u16 {
                 // Extract target flight from `active_flight`; emit 1 ready token and yield via
                 // `PullStep.Wait` so all concurrent connections multiplex into ONE HMX batch wave!
@@ -379,17 +398,22 @@ pub layer HexEngineHttpExchange(
                         }
                     }
                 }
-                return (out_s, out_fin, false)
+                return (out_s, if out_fin { http.PullStep.Done } else { http.PullStep.Wait })
             }
             let fl = match try { rt.active_flight.pop_linear()? } {
                 .Ok(f) => f
-                .Err(_) => return ("", true, false)
+                .Err(_) => return ("", http.PullStep.Done)
             }
             if fl.flight_id != fid {
                 rt.active_flight.push_linear(move fl)
-                return ("", true, false)
+                return ("", http.PullStep.Done)
             }
             let (piece, fin) = server_advance_flight(mut rt, mut fl, now_ms)
+            if fl.failed {
+                scheduler_release_slot(mut rt.scheduler, fl.batch_slot)
+                sse_flight_close(move fl)
+                return ("", http.PullStep.Abort)
+            }
             let s = flight_chunk(mut fl, piece, fin)
             if fin {
                 let bslot = fl.batch_slot
@@ -398,14 +422,16 @@ pub layer HexEngineHttpExchange(
             } else {
                 rt.active_flight.push_linear(move fl)
             }
-            (s, fin, !fin)
+            (s, if fin { http.PullStep.Done } else { http.PullStep.More })
         }
         out.push_str(chunk_str)
-        if is_done { return .Done }
-        // Wait flushes the current frame, including the initial HTTP head.
-        // Only the single-flight path can continue without a batch tick.
-        if resume && wake_h is .Some(h) { h.wake() }
-        .Wait
+        // Flush the frame before the next decode. The in-memory exchange
+        // has no reactor to wake and can pull the next token synchronously.
+        if step is .More && wake_h is .Some(h) {
+            h.wake()
+            return .Wait
+        }
+        step
     }
 
     // P0-1: Only tear down the flight owned by the closing connection/request (preserving sibling `--cc N` streams!).

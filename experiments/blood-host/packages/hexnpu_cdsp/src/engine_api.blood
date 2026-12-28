@@ -398,6 +398,13 @@ pub fn active_engine_pick_token(
     mut samp: Sampler,
     mut gs_list: Vec<hexnpu_tok.GrammarSession>,
 ) -> Option<u32> needs { std.tasks.Tasks } {
+    pick_greedy(eng.vocab, mut eng.sk, hidden, mut samp, mut gs_list)
+}
+
+priv fn pick_greedy(
+    vocab: CompiledVocab, mut sk: SketchLm, hidden: [f32],
+    mut samp: Sampler, mut gs_list: Vec<hexnpu_tok.GrammarSession>,
+) -> Option<u32> needs { std.tasks.Tasks } {
     // P1-1: If a JSON Schema token is uniquely forced right now, skip `sketch_lm_topk_zerocopy` completely!
     if gs_list.len() > 0u64 {
         if try { gs_list.pop_linear()? } is .Ok(gs) {
@@ -412,12 +419,12 @@ pub fn active_engine_pick_token(
             gs_list.push_linear(move gs)
         }
     }
-    let nc = compiled_vocab_sketch_topk(eng.vocab, mut eng.sk, hidden)
-    let raw_cands = eng.sk.top_pairs.view_of()[0u64..nc]
+    let nc = compiled_vocab_sketch_topk(vocab, mut sk, hidden)
+    let raw_cands = sk.top_pairs.view_of()[0u64..nc]
     let chosen_opt: Option<u32> = if gs_list.len() > 0u64 {
         match try { gs_list.pop_linear()? } {
             .Ok(gs) => {
-                let (filtered, _) = grammar_candidates(gs, raw_cands) { vocabulary_logits(eng, hidden) }
+                let (filtered, _) = grammar_candidates(gs, raw_cands) { vocabulary_logits(vocab, sk, hidden) }
                 let res_id: Option<u32> = if filtered.len() == 0u64 {
                     .None
                 } else {
@@ -450,23 +457,23 @@ pub fn active_engine_pick_token(
 // Logprobs need the full denominator. Penalties can also promote a token
 // from outside the shortlist, so use the same row scorers as the LM head.
 priv fn vocabulary_logits(
-    eng: ActiveServerEngine, hidden: [f32],
+    vocab: CompiledVocab, sk: SketchLm, hidden: [f32],
 ) -> Vec<f32> needs { std.tasks.Tasks } {
-    let n = eng.sk.vocab_size
-    if hidden.len() != eng.sk.dim { return [] }
-    let gv = eng.vocab.gguf_src.view_linear()
+    let n = sk.vocab_size
+    if hidden.len() != sk.dim { return [] }
+    let gv = vocab.gguf_src.view_linear()
     if gv.len() > 0 {
         return gguf_vocab_logits(
             gv[0].map.view_of(), gv[0].out_off, gv[0].out_wtype, gv[0].out_row_bytes, hidden, n,
         )
     }
-    let hv = eng.vocab.hex2_src.view_linear()
+    let hv = vocab.hex2_src.view_linear()
     if hv.len() > 0 {
         let bytes = hv[0].map.view_of()
         let weights = bytes[hv[0].b8_off..hv[0].b8_off + hv[0].b8_len]
-        return int8_vocab_logits(weights, eng.sk.s8p, hidden, n)
+        return int8_vocab_logits(weights, sk.s8p, hidden, n)
     }
-    int8_vocab_logits(eng.vocab.b8, eng.sk.s8p, hidden, n)
+    int8_vocab_logits(vocab.b8, sk.s8p, hidden, n)
 }
 
 pub fn gguf_vocab_logits(
@@ -574,8 +581,16 @@ pub fn RequestSampler.pick(
     mut sampler: RequestSampler, mut eng: ActiveServerEngine, hidden: [f32],
     mut grammars: Vec<hexnpu_tok.GrammarSession>,
 ) -> Option<(u32, Vec<f32>)> needs { std.tasks.Tasks } {
+    sampler.pick_vocab(eng.vocab, mut eng.sk, hidden, mut grammars)
+}
+
+// Both compute devices produce the same hidden rows and use the same LM head.
+pub fn RequestSampler.pick_vocab(
+    mut sampler: RequestSampler, vocab: CompiledVocab, mut sk: SketchLm, hidden: [f32],
+    mut grammars: Vec<hexnpu_tok.GrammarSession>,
+) -> Option<(u32, Vec<f32>)> needs { std.tasks.Tasks } {
     if !sampler.exact {
-        let .Some(id) = active_engine_pick_token(mut eng, hidden, mut sampler.fast, mut grammars) else { return .None }
+        let .Some(id) = pick_greedy(vocab, mut sk, hidden, mut sampler.fast, mut grammars) else { return .None }
         return .Some((id, []))
     }
 
@@ -588,14 +603,14 @@ pub fn RequestSampler.pick(
         if forced.len() == 1 {
             allowed.push(hexnpu_ir.LogitPair { id: forced[0], logit: 0.0 })
         } else {
-            let n = compiled_vocab_sketch_topk(eng.vocab, mut eng.sk, hidden)
-            let (candidates, scores) = grammar_candidates(gs[0], eng.sk.top_pairs[..n]) { vocabulary_logits(eng, hidden) }
+            let n = compiled_vocab_sketch_topk(vocab, mut sk, hidden)
+            let (candidates, scores) = grammar_candidates(gs[0], sk.top_pairs[..n]) { vocabulary_logits(vocab, sk, hidden) }
             allowed = candidates
             logits = scores
         }
         if allowed.is_empty() { return .None }
     }
-    if logits.is_empty() && (allowed.len() != 1 || sampler.logprobs) { logits = vocabulary_logits(eng, hidden) }
+    if logits.is_empty() && (allowed.len() != 1 || sampler.logprobs) { logits = vocabulary_logits(vocab, sk, hidden) }
     let .Some(id) = sampler.choose(logits, allowed) else { return .None }
     if grammars.len() > 0 {
         let .Ok(gs) = try { grammars.pop_linear()? } else { return .None }

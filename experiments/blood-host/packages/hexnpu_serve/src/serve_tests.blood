@@ -949,6 +949,10 @@ test "chat session header is optional and only its name is case insensitive" {
     }
 }
 
+priv bundle TestServerRuntime = {
+    std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim, LiveChatDevices,
+}
+
 priv fn test_runtime(cc: u16, prefix_cache: bool = true, alias: str = "", locked: bool = false) -> ServerRuntime
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     let .Ok(opts) = parse_run(["serve", "--cc", "$cc"]) else { fail hexnpu_cdsp.NpuError.InitFailed(-22) }
@@ -957,7 +961,7 @@ priv fn test_runtime(cc: u16, prefix_cache: bool = true, alias: str = "", locked
 }
 
 test "prefix affinity picks the longest free match within the request namespace" {
-    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, TestServerRuntime } {
         let rt = test_runtime(2)?
         defer server_runtime_close(move rt)
         let ns = request_namespace(rt, 0, "a")
@@ -977,7 +981,7 @@ test "prefix affinity picks the longest free match within the request namespace"
 }
 
 test "single slot reuse requires the resident namespace and resets the trie on change" {
-    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, TestServerRuntime } {
         let rt = test_runtime(1)?
         defer server_runtime_close(move rt)
         let ns = request_namespace(rt, 0, "")
@@ -994,7 +998,7 @@ test "single slot reuse requires the resident namespace and resets the trie on c
 }
 
 test "disabled prefix caching skips lookups and always admits the first free slot" {
-    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, TestServerRuntime } {
         for cc in [1u16, 2] {
             let rt = test_runtime(cc, false)?
             defer server_runtime_close(move rt)
@@ -1008,7 +1012,7 @@ test "disabled prefix caching skips lookups and always admits the first free slo
 }
 
 test "failed waves invalidate only affected slots including synchronous decode" {
-    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, TestServerRuntime } {
         let rt = test_runtime(3)?
         defer server_runtime_close(move rt)
         let ns = request_namespace(rt, 0, "a")
@@ -1026,7 +1030,7 @@ test "failed waves invalidate only affected slots including synchronous decode" 
 }
 
 test "engine reset drops the resident prefix and all slot histories" {
-    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, hexnpu_cdsp.Runtime } {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, TestServerRuntime } {
         let rt = test_runtime(3)?
         rt.active_namespace = 7
         for ns in mut rt.slot_namespaces { ns = 7 }
@@ -1122,6 +1126,7 @@ priv fn check_exchange_routes() needs { http.Exchange } fails { http.RouteConfli
     let health = api.get("/health")
     assert health.status == 200 && health.content_type() is .Some("application/json")
     let h = std.json.decode_bytes<HealthReply>(health.body)?
+    assert h.backend == "npu"
     assert !h.cdsp_active && h.active_flights == 2 && h.max_cc == 2
     assert h.prefix_cache_enabled && h.prefix_lookups == 2 && h.prefix_hits == 1 && h.reused_tokens == 2
     assert h.spec_drafted == 4 && h.spec_accepted == 2 && h.spec_verify_calls == 2
@@ -1161,7 +1166,7 @@ test "chat template thinking defaults on and nested options take precedence" {
 }
 
 test "managed HTTP authenticates every API route before parsing or switching" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, TestServerRuntime } {
         std.sys.Env.Test.set("HEXENGINE_MODELS_DIR", "/models")
         std.sys.Fs.make_dir_all("/models")?
         std.sys.Fs.write("/models/other.gguf", hub_gguf("llama", 16, 1))?
@@ -1198,7 +1203,7 @@ test "managed HTTP authenticates every API route before parsing or switching" {
 }
 
 test "an alias without a lock preserves discovery and replaces the file ID" {
-    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime } {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, TestServerRuntime } {
         std.sys.Env.Test.set("HEXENGINE_MODELS_DIR", "/models")
         std.sys.Fs.make_dir_all("/models")?
         std.sys.Fs.write("/models/model.gguf", hub_gguf("llama", 16, 1))?
@@ -1217,7 +1222,7 @@ test "an alias without a lock preserves discovery and replaces the file ID" {
 }
 
 test "pkg/http routes, busy responses and closing one of two real exchange flights" {
-    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime } {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, TestServerRuntime } {
         let conn = http.ConnId { slot: 8, gen: 5 }
         let other = http.ConnId { slot: 8, gen: 6 }
         let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hello"}]}"#, .OpenAi) else { assert false; return }
@@ -1335,7 +1340,7 @@ priv fn read_stream(port: u16, ack: Shared<std.sync.Semaphore>) -> bool
 
 test "single flight flushes each SSE token over TCP without a ticker" {
     provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Live, std.sys.Net.Live,
-              std.sys.Poll.Live, std.tasks.PoolTasks, hexnpu_cdsp.Runtime } {
+              std.sys.Poll.Live, std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim, LiveChatDevices } {
         let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hi"}],"stream":true}"#, .OpenAi) else { assert false; return }
         let rt = test_runtime(1)?
         rt.tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "first", "second", "third"], [], [0], .Raw)

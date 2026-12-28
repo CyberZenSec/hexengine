@@ -616,7 +616,8 @@ pub fn tokenizer_from_hf_json_bytes(raw: [u8]) -> BpeTokenizer fails { hexnpu_ir
     }
     let add_bos = pp_add_bos || template == .MuseGlimmer || template == .Llama3
     let stop_ids: Vec<u32> = []
-    for name in ["<|end_of_text|>", "<|eot_id|>", "<|im_end|>", "<|eot|>", "<|endoftext|>", "</s>"] {
+    for name in ["<|end_of_text|>", "<|eot_id|>", "<|im_end|>", "<|eot|>", "<|endoftext|>", "</s>",
+        "<end_of_turn>", "<|end|>", "<|END_OF_TURN_TOKEN|>"] {
         if template == .MuseGlimmer && name != "<|end_of_text|>" && name != "<|eot|>" { continue }
         if token_to_id.lookup(name) is .Some(id) { push_unique_stop(mut stop_ids, id) }
     }
@@ -625,6 +626,10 @@ pub fn tokenizer_from_hf_json_bytes(raw: [u8]) -> BpeTokenizer fails { hexnpu_ir
         ChatTemplate.MuseGlimmer => "muse_glimmer"
         ChatTemplate.Llama3 => "llama"
         ChatTemplate.Qwen3ChatMl => "qwen3"
+        .Phi4 => "phi4"
+        .MistralInst => "mistral"
+        .Gemma => "gemma"
+        .CommandR => "command-r"
         ChatTemplate.Raw => "hf_bpe"
     }
 

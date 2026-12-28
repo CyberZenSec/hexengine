@@ -935,15 +935,16 @@ pub fn generate_stream_spec(
 
 // Thin file-mmap loader in `hexnpu_cdsp` calling pure `caps: []` `hexnpu_tok.tokenizer_from_gguf_bytes`!
 pub fn tokenizer_load_gguf(gguf_path: str) -> hexnpu_tok.BpeTokenizer needs { std.os.Libc, ArmOryonIsa } fails { hexnpu_ir.GgufError } {
-    let gmap = try { std.os.mmap_ro(gguf_path)? } catch { std.os.Errno { code } => fail hexnpu_ir.GgufError.OpenFailed { errno: code } }
-    let gbytes = gmap.view_of()
-    let tok_res = try { hexnpu_tok.tokenizer_from_gguf_bytes(gbytes)? }
-    let _ = ArmOryonIsa.madv_dontneed(gbytes, 0u64, gbytes.len())
-    let _ = close_readmap_checked(move gmap)
-    match tok_res {
-        .Ok(tok) => tok
-        .Err(e) => fail e
+    let ar = gguf_archive_open(gguf_path) catch {
+        NpuError.GgufFailed(-22) => fail hexnpu_ir.GgufError.InvalidHeader
+        NpuError.GgufFailed(code) => fail hexnpu_ir.GgufError.OpenFailed { errno: code }
+        _ => fail hexnpu_ir.GgufError.InvalidHeader
     }
+    defer gguf_archive_close(move ar)
+    let bytes = ar.maps.view_linear()[0].view_of()
+    let tok = hexnpu_tok.tokenizer_from_gguf_bytes(bytes)?
+    safe_madv_dontneed(bytes, 0, bytes.len())
+    tok
 }
 
 priv fn drop_grammar_shared(move s: std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>) {

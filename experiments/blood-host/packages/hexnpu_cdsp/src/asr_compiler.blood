@@ -15,27 +15,6 @@ namespace hexnpu_cdsp
 //       * `ThermalMonitor` pacing & strictly 1 live CDSP session!
 // ============================================================================
 
-@inline
-priv fn asr_read_f16_le(src: [u8], off: u64) -> f32 {
-    let bits = src[off].to_u16() | (src[off + 1u64].to_u16() << 8u16)
-    std.f16.to_f32(std.f16.from_bits(bits))
-}
-
-@inline
-priv fn asr_read_bf16_le(src: [u8], off: u64) -> f32 {
-    let bits = src[off].to_u16() | (src[off + 1u64].to_u16() << 8u16)
-    std.f32.from_bits(bits.to_u32() << 16u32)
-}
-
-@inline
-priv fn asr_read_f32_le(src: [u8], off: u64) -> f32 {
-    let u = src[off].to_u32() |
-        (src[off + 1u64].to_u32() << 8u32) |
-        (src[off + 2u64].to_u32() << 16u32) |
-        (src[off + 3u64].to_u32() << 24u32)
-    std.f32.from_bits(u)
-}
-
 priv fn asr_write_stdout(s: str) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(s) }
 }
@@ -81,7 +60,6 @@ pub fn asr_fold_conv_bn_f64(
 
 // Quantize a 32-row F16 / F32 / BF16 matrix slice `[32 x k_cols]` directly into one `HEX2_W8G32_Q8_0` HVX tile
 // (`2176 B` per 64-k superblock: 2048 B PACK8 codes `(q + 128)` + 128 B FP16 scales `d[2][32]`).
-@overflow(wrap)
 pub fn asr_pack_float_tile_as_q8_0(
     raw: [u8],
     wtype: u32,
@@ -90,70 +68,7 @@ pub fn asr_pack_float_tile_as_q8_0(
     k_cols: u64,
     mut out: [u8],
 ) {
-    let n_sb = k_cols / 64u64
-    let elem_b: u64 = if wtype == hexnpu_ir.GGML_T_F32 { 4u64 } else { 2u64 }
-    let min_sub: f32 = 5.960464477539063e-8f32 // smallest FP16 subnormal 2^-24
-    let vals: [f32; 32] = [0.0f32; 32]
-
-    let sb: u64 = 0u64
-    while sb < n_sb {
-        let sb_out = sb * 2176u64
-        let g: u64 = 0u64
-        while g < 2u64 {
-            let g_out = sb_out + g * 1024u64
-            let d_out = sb_out + 2048u64 + g * 64u64
-            let k_base = (sb * 2u64 + g) * 32u64
-            let r: u64 = 0u64
-            while r < 32u64 {
-                let row_off = base_off + r * row_stride + k_base * elem_b
-                let amax: f32 = 0.0f32
-                let j: u64 = 0u64
-                while j < 32u64 {
-                    let v = if wtype == hexnpu_ir.GGML_T_F16 {
-                        asr_read_f16_le(raw, row_off + j * 2u64)
-                    } else if wtype == hexnpu_ir.GGML_T_BF16 {
-                        asr_read_bf16_le(raw, row_off + j * 2u64)
-                    } else {
-                        asr_read_f32_le(raw, row_off + j * 4u64)
-                    }
-                    vals[j] = v
-                    let av = std.f32.abs(v)
-                    if av > amax { amax = av }
-                    j += 1u64
-                }
-                let d_raw: f32 = if amax > 0.0f32 {
-                    let dr = amax / 127.0f32
-                    if dr < min_sub { min_sub } else if dr > 65504.0f32 { 65504.0f32 } else { dr }
-                } else {
-                    0.0f32
-                }
-                let d_f16 = d_raw.to_f16()
-                let d_bits = std.f16.to_bits(d_f16)
-                let d_eff = std.f16.to_f32(d_f16)
-                let inv: f32 = if d_eff > 0.0f32 { 1.0f32 / d_eff } else { 0.0f32 }
-
-                out[d_out + r * 2u64] = (d_bits & 0xFFu16).to_u8()
-                out[d_out + r * 2u64 + 1u64] = (d_bits >> 8u16).to_u8()
-
-                let r4 = r * 4u64
-                let e: u64 = 0u64
-                while e < 8u64 {
-                    let e_off = g_out + e * 128u64 + r4
-                    let l: u64 = 0u64
-                    while l < 4u64 {
-                        let qi = std.f32.round_ties_even(vals[e * 4u64 + l] * inv).to_i32()
-                        let cl = if qi < -127i32 { -127i32 } else if qi > 127i32 { 127i32 } else { qi }
-                        out[e_off + l] = (cl + 128i32).to_u8()
-                        l += 1u64
-                    }
-                    e += 1u64
-                }
-                r += 1u64
-            }
-            g += 1u64
-        }
-        sb += 1u64
-    }
+    pack_tile_via_dequant_f32(.Q8_0, wtype, raw, base_off, row_stride, 0, k_cols, mut out)
 }
 
 // Host decoder input embedding: LayerNorm(tok_emb[tok] + pos_enc[pos], norm_w, norm_b, eps=1e-5).
@@ -1153,16 +1068,11 @@ pub fn active_asr_open_policy(
         let k_c = j.k_cols
         std.tasks.par_for_chunks_mut(mut dst_slice, tb) { t_idx, mut t_buf =>
             let base = f_off + (t_idx * tr) * r_str
-            if fmt == hexnpu_ir.TileFmt.HmxN2x {
-                pack_tile_hmx_n2x(gbytes, base, r_str, 0u64, k_c, wt, u_fwht, mut t_buf)
-            } else if fmt == hexnpu_ir.TileFmt.HmxSc {
-                pack_tile_hmx_sc(gbytes, base, r_str, 0u64, k_c, wt, u_fwht, mut t_buf)
-            } else if fmt == hexnpu_ir.TileFmt.HmxC {
-                pack_tile_hmx_c(gbytes, base, r_str, 0u64, k_c, wt, u_fwht, mut t_buf)
-            } else if is_fq8 {
+            if is_fq8 {
                 asr_pack_float_tile_as_q8_0(gbytes, wt, base, r_str, k_c, mut t_buf)
             } else {
-                pack_one_tile(fmt, gbytes, base, r_str, 0u64, k_c, false, mut t_buf)
+                let flags = if u_fwht { hexnpu_ir.HEX2_MM_FWHT128 } else { 0u16 }
+                pack_one_tile_ex(fmt, wt, flags, gbytes, base, r_str, 0, k_c, false, mut t_buf)
             }
         }
         let dst_addr = av[j.arena.to_u64()].addr

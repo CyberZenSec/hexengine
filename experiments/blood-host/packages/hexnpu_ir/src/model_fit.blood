@@ -73,6 +73,9 @@ priv const MIB: u64 = 1_048_576
 
 pub fn evaluate_model_fit(input: ModelFitInput) -> ModelFitReport {
     let recipe = resolve_model_recipe(input.arch, input.ctx_len, 1, .Auto)
+    let contract = recipe.family.block_contract()
+    let npu_ok = contract.supports_backend(true)
+    let gpu_ok = contract.supports_backend(false)
     let embedding = input.arch is "nomic-bert" | "bert" | "jina-bert-v2"
     let kv: u64 = 0
     let va: u64 = 0
@@ -90,10 +93,13 @@ pub fn evaluate_model_fit(input: ModelFitInput) -> ModelFitReport {
         _ if input.file_bytes == 0 || input.arch.is_empty() => (.InvalidModel, "Expected a nonempty GGUF with general.architecture")
         "eagle3" | "dflash" => (.UnsupportedArch, "Draft model; pass with --eagle3 alongside a dense base model")
         "inkling2_loop" | "qwen3moe" => (.UnsupportedArch, "Sparse MoE GGUF; inspect with hexnpu plan-moe (dense NPU path does not load MoE directly)")
-        _ if recipe.family == .Unsupported && !embedding => (.UnsupportedArch, "Supported dense: llama, qwen2, qwen3. Supported ASR: cohere_asr, cohere_v2")
+        _ if recipe.family == .Unsupported && !embedding => (.UnsupportedArch, "Dense models include llama, qwen2, qwen3, mistral, phi3 and phi4. ASR supports cohere_asr and cohere_v2.")
+        _ if !embedding && !recipe.runnable_asr && !npu_ok && !gpu_ok =>
+            (.UnsupportedArch, "Unsupported block for ${input.arch}. Missing ${describe_bcaps(contract.missing_caps(false))}")
         _ if input.avail_ram_bytes > 0 && ram > input.avail_ram_bytes => (.InsufficientRam, "Free RAM or choose a smaller model (need about ${ram / MIB} MiB)")
         _ if embedding => (.FitsCpuEmbedding, "Run on CPU with hexnpu embed")
         _ if recipe.runnable_asr => (.FitsNpu, if input.npu_ready { "Run with hexnpu transcribe" } else { "ASR requires a working Hexagon CDSP" })
+        _ if !npu_ok && gpu_ok => (.FitsGpu, "NPU lacks ${describe_bcaps(contract.missing_caps(true))}. Use --backend gpu")
         _ if !input.npu_ready => (.FitsGpu, "Hexagon CDSP not ready; run on Adreno GPU (--backend gpu) or fix /dev/fastrpc-cdsp")
         _ if va > 3840 * MIB => (.FitsGpu, "Estimated NPU address space exceeds 3840 MiB. Use --backend gpu")
         _ if input.ctx_len > 8192 => (.FitsGpu, "Context exceeds 8192 tokens. Use --backend gpu or reduce --ctx")

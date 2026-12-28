@@ -64,6 +64,15 @@ priv fn hxmf_stat_expected_key(
     let resolved = try { std.sys.Fs.resolve(gguf_path)? } catch { std.sys.IoError { .. } => gguf_path.clone() }
     let st = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return .None }
     if st.kind != std.sys.FileKind.File { return .None }
+    // The key fingerprints only one file. A cache hit also skips NPU planning.
+    let .Ok(map) = try std.os.mmap_ro(resolved) else { return .None }
+    defer close_readmap_quiet(move map)
+    let bytes = map.view_of()
+    let .Ok(spec) = try gguf_split_spec(resolved, bytes) else { return .None }
+    if spec.split_count > 1 { return .None }
+    let .Some(arch) = gguf.get_str(bytes, "general.architecture") else { return .None }
+    let sw = gguf_sliding_window(bytes, arch)
+    if sw > 0 && opts.ctx_len > sw { return .None }
     let exp = hexnpu_ir.HxmfExpectedKey {
         src_path: resolved,
         src_size: st.len,
@@ -373,11 +382,10 @@ priv fn hxmf_try_load_cached(
 
     // Reject stale single-pass images before opening the device. CPU slices
     // are stored by physical layer, including when the DSP visits them again.
-    let (physical, visits) = match (try dense_gguf_layout(vsrc.map.view_of())) {
-        .Ok((_, layers, schedule)) if schedule.len() == hdr.n_layers => (layers, schedule)
+    let (physical, visits) = match (try dense_gguf_layout(vsrc.maps.view_linear()[0].view_of(), true)) {
+        .Ok((_, _, layers, schedule)) if schedule.len() == hdr.n_layers => (layers, schedule)
         _ => {
-            let GgufVocabSource { map, .. } = vsrc
-            close_readmap_quiet(move map)
+            close_gguf_vocab_source(move vsrc)
             return .None
         }
     }
@@ -385,8 +393,7 @@ priv fn hxmf_try_load_cached(
     fastrpc_rpcmem_init()
     let h_out: Vec<u64> = [0u64]
     if fastrpc_cdsp_open(mut h_out) != 0i32 {
-        let GgufVocabSource { map, .. } = vsrc
-        let _ = close_readmap_checked(move map)
+        close_gguf_vocab_source(move vsrc)
         return .None
     }
     let handle = h_out[0]
@@ -394,8 +401,7 @@ priv fn hxmf_try_load_cached(
         .Ok(wb) => wb
         .Err(_) => {
             let _ = fastrpc_cdsp_close(handle)
-            let GgufVocabSource { map, .. } = vsrc
-            let _ = close_readmap_checked(move map)
+            close_gguf_vocab_source(move vsrc)
             return .None
         }
     }
@@ -404,8 +410,7 @@ priv fn hxmf_try_load_cached(
         .Ok(wm) => wm
         .Err(_) => {
             let _ = fastrpc_cdsp_close(handle)
-            let GgufVocabSource { map, .. } = vsrc
-            let _ = close_readmap_checked(move map)
+            close_gguf_vocab_source(move vsrc)
             return .None
         }
     }
@@ -420,8 +425,7 @@ priv fn hxmf_try_load_cached(
                 arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
                 release_mapped_arena(move work, true)
                 let _ = fastrpc_cdsp_close(handle)
-                let GgufVocabSource { map, .. } = vsrc
-                let _ = close_readmap_checked(move map)
+                close_gguf_vocab_source(move vsrc)
                 return .None
             }
         }
@@ -430,8 +434,7 @@ priv fn hxmf_try_load_cached(
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
             release_mapped_arena(move work, true)
             let _ = fastrpc_cdsp_close(handle)
-            let GgufVocabSource { map, .. } = vsrc
-            let _ = close_readmap_checked(move map)
+            close_gguf_vocab_source(move vsrc)
             return .None
         }}
         let fbytes = amap_file.view_of()
@@ -456,8 +459,7 @@ priv fn hxmf_try_load_cached(
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
             release_mapped_arena(move work, true)
             let _ = fastrpc_cdsp_close(handle)
-            let GgufVocabSource { map, .. } = vsrc
-            let _ = close_readmap_checked(move map)
+            close_gguf_vocab_source(move vsrc)
             return .None
         }
 
@@ -484,8 +486,7 @@ priv fn hxmf_try_load_cached(
             arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
             release_mapped_arena(move work, true)
             let _ = fastrpc_cdsp_close(handle)
-            let GgufVocabSource { map, .. } = vsrc
-            let _ = close_readmap_checked(move map)
+            close_gguf_vocab_source(move vsrc)
             return .None
         }
 
@@ -495,8 +496,7 @@ priv fn hxmf_try_load_cached(
                 arenas.drain_with { move ar => release_mapped_arena(move ar, true) }
                 release_mapped_arena(move work, true)
                 let _ = fastrpc_cdsp_close(handle)
-                let GgufVocabSource { map, .. } = vsrc
-                let _ = close_readmap_checked(move map)
+                close_gguf_vocab_source(move vsrc)
                 return .None
             }
         }
@@ -507,8 +507,7 @@ priv fn hxmf_try_load_cached(
     let sess = match try { cdsp_init_session_from_mapped_arenas(handle, move work, move arenas, hdr.n_layers, hdr.dim, kv_dim, opts.ctx_len, opts.kv_fmt)? } {
         .Ok(s) => s
         .Err(_) => {
-            let GgufVocabSource { map, .. } = vsrc
-            let _ = close_readmap_checked(move map)
+            close_gguf_vocab_source(move vsrc)
             return .None
         }
     }
@@ -520,20 +519,17 @@ priv fn hxmf_try_load_cached(
         let disk_opt: Option<Vec<u8>> = try { std.sys.Fs.read(sk_path)? }
         let .Some(disk_bytes) = disk_opt else {
             let _ = cdsp_session_close(move sess)
-            let GgufVocabSource { map, .. } = vsrc
-            let _ = close_readmap_checked(move map)
+            close_gguf_vocab_source(move vsrc)
             return .None
         }
         if disk_bytes.len() != man.sketch_disk_bytes || hxmf_hash_slice_parallel(disk_bytes.view_of()) != man.sketch_checksum {
             let _ = cdsp_session_close(move sess)
-            let GgufVocabSource { map, .. } = vsrc
-            let _ = close_readmap_checked(move map)
+            close_gguf_vocab_source(move vsrc)
             return .None
         }
         let .Some(sk_dec) = sketch_lm_deserialize_raw(disk_bytes.view_of(), dim, vocab_size, k_global) else {
             let _ = cdsp_session_close(move sess)
-            let GgufVocabSource { map, .. } = vsrc
-            let _ = close_readmap_checked(move map)
+            close_gguf_vocab_source(move vsrc)
             return .None
         }
         sk_dec
@@ -549,8 +545,7 @@ priv fn hxmf_try_load_cached(
             "${cache_dir}/costream.bin", physical.to_u64(), visits, dim, hdr.ffn_dim.to_u64(), man.cpu_r.to_u64(), man.costream_checksum,
         ) else {
             let _ = cdsp_session_close(move sess)
-            let GgufVocabSource { map, .. } = vsrc
-            let _ = close_readmap_checked(move map)
+            close_gguf_vocab_source(move vsrc)
             return .None
         }
         loaded_cs
@@ -582,16 +577,7 @@ priv fn hxmf_try_load_cached(
         n_sync_pairs: man.n_sync_pairs,
         vtcm_peak: man.vtcm_peak,
     }
-    let v_src_list: Vec<GgufVocabSource> = Vec.new_linear()
-    v_src_list.push_linear(move vsrc)
-    let vocab = CompiledVocab {
-        hdr: hdr,
-        b8: Vec.new(),
-        s8: Vec.new(),
-        emb: Vec.new(),
-        gguf_src: v_src_list,
-        hex2_src: Vec.new_linear(),
-    }
+    let vocab = compiled_vocab_with_source(hdr, [], [], move vsrc)
 
     let eff_qp = compile_opts_effective_policy(opts)
     .Some(LoadedGgufBundle {

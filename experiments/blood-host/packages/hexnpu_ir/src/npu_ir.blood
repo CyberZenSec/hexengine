@@ -376,7 +376,8 @@ pub fn verify_npu_ir_for(
             }
             NpuOp.ExpertFfn { gu_fmt, dn_fmt, flags, expert_ffn_dim, dim: edim, table_off, gu_tile_bytes, dn_tile_bytes, n_experts, .. } => {
                 verify_flags(at, HEX2_OP_EXPERT_FFN, flags, 0xFF, HEX2_MM_ADD_TO_DST | 0x0C00u16)?
-                if ((flags >> 10u16) & 3u16) > HEX2_ACT_RELU {
+                let activation = (flags >> 10u16) & 3u16
+                if activation != HEX2_ACT_SWIGLU && activation != HEX2_ACT_GEGLU && activation != HEX2_ACT_RELU {
                     return .Err(.UnsupportedFlag { pc: at, op: HEX2_OP_EXPERT_FFN, flags })
                 }
                 if n_experts == 0u32 || expert_ffn_dim == 0u32 || expert_ffn_dim % HEX2_TILE_ROWS != 0u32 ||

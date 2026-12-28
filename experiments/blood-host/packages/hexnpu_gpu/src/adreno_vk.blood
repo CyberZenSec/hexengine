@@ -47,11 +47,6 @@ shareable extern service AdrenoVkShim {
     fn destroy(handle: u64) = "avk_destroy"
 }
 
-// Inspect a GGUF file header cleanly via first-party `pkg/gguf` before touching Vulkan
-pub fn gguf_matches_adreno_limits(info: gguf.Info) -> bool {
-    info.tensor_count > 0u64 && info.kv_count > 0u64
-}
-
 @derive(Copy, std.Eq, std.Show)
 pub enum AdrenoError {
     ProbeFailed { code: i32 },

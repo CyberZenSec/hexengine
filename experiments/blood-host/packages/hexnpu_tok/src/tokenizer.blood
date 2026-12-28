@@ -1,7 +1,7 @@
 namespace hexnpu_tok
 
 // ============================================================================
-// 100% Pure Blood Native GGUF GPT-2 BPE Tokenizer + Chat Templates +
+// 100% Pure Blood Native GGUF GPT-2 and SentencePiece BPE Tokenizer + Chat Templates +
 // Stop Tokens + `pkg/grammar` JSON Schema / Tool-Call Masking!
 //   - Reads `tokenizer.ggml.{tokens, merges, token_type, bos/eos/add_bos}`
 //     directly from mmap'd `.gguf` via `pkg/gguf` (zero Python / external files).
@@ -21,11 +21,21 @@ pub struct ChatMessage {
 pub enum ChatTemplate {
     Llama3,
     Qwen3ChatMl,
+    Phi4,
+    MistralInst,
+    Gemma,
+    CommandR,
     MuseGlimmer,
     Raw,
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub enum TokModel { Gpt2Bpe, SentencePiece }
+
 pub struct BpeTokenizer {
+    pub model: TokModel = .Gpt2Bpe,
+    pub scores: Vec<f32> = [],
+    pub add_space_prefix: bool = false,
     pub arch: str,
     pub template: ChatTemplate,
     pub vocab: Vec<str>,
@@ -247,12 +257,12 @@ pub fn bpe_str_to_raw_bytes(c2b: [i16], piece: str, mut out: std.bytes.Bytes) {
 // --- Direct GGUF Tokenizer Loader ---
 
 @overflow(wrap)
-priv fn read_i32_le_tok(buf: [u8], off: u64) -> i32 {
+priv fn read_u32_le_tok(buf: [u8], off: u64) -> u32 {
     let u = buf[off].to_u32() |
         (buf[off + 1u64].to_u32() << 8u32) |
         (buf[off + 2u64].to_u32() << 16u32) |
         (buf[off + 3u64].to_u32() << 24u32)
-    u.to_i32()
+    u
 }
 
 priv fn push_unique_stop(mut dst: Vec<u32>, id: u32) {
@@ -261,7 +271,12 @@ priv fn push_unique_stop(mut dst: Vec<u32>, id: u32) {
 
 priv fn chat_template_from_tokens(tokens: Map<str, u32>) -> ChatTemplate {
     if tokens.contains("<|start_header_id|>") { return .Llama3 }
-    if tokens.contains("<|im_start|>") { return .Qwen3ChatMl }
+    if tokens.contains("<|im_start|>") {
+        return if tokens.contains("<|im_sep|>") { .Phi4 } else { .Qwen3ChatMl }
+    }
+    if tokens.contains("<start_of_turn>") { return .Gemma }
+    if tokens.contains("<|START_OF_TURN_TOKEN|>") { return .CommandR }
+    if tokens.contains("[INST]") { return .MistralInst }
     .Raw
 }
 
@@ -272,6 +287,18 @@ priv fn finish_tokenizer(
     move special_tokens: Vec<str>, move special_ids: Vec<u32>, move stop_ids: Vec<u32>,
     bos: Option<u32>, eos: Option<u32>, add_bos: bool, ignore_merges: bool,
 ) -> BpeTokenizer {
+    // Some exporters omit token types or label delimiters as ordinary pieces.
+    for marker in [
+        "<|im_start|>", "<|im_sep|>", "<|im_end|>", "<|end|>", "[INST]", "[/INST]", "<s>", "</s>",
+        "<start_of_turn>", "<end_of_turn>", "<|START_OF_TURN_TOKEN|>", "<|END_OF_TURN_TOKEN|>",
+        "<|SYSTEM_TOKEN|>", "<|CHATBOT_TOKEN|>", "<|USER_TOKEN|>",
+    ] {
+        if token_to_id.lookup(marker) is .Some(id) && token_type[id.to_u64()] != 3 {
+            token_type[id.to_u64()] = 3
+            special_tokens.push(marker.clone())
+            special_ids.push(id)
+        }
+    }
     let (byte_to_cp, cp_to_byte) = build_gpt2_byte_tables()
     BpeTokenizer {
         arch, template, vocab, token_type, token_to_id, merge_rank, special_tokens, special_ids,
@@ -287,11 +314,19 @@ pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { hexnpu_ir
     let arch = gguf.get_str(gbytes, "general.architecture") ?? "llama"
     let bos = gguf.get_u32(gbytes, "tokenizer.ggml.bos_token_id")
     let eos = gguf.get_u32(gbytes, "tokenizer.ggml.eos_token_id")
+    let model = if (gguf.get_str(gbytes, "tokenizer.ggml.model") ?? "") == "llama" {
+        TokModel.SentencePiece
+    } else { TokModel.Gpt2Bpe }
+    let add_space_prefix = gguf.get_bool(gbytes, "tokenizer.ggml.add_space_prefix") ?? (model == .SentencePiece)
     let default_bos = arch == "llama"
     let add_bos = gguf.get_bool(gbytes, "tokenizer.ggml.add_bos_token") ?? default_bos
 
     let .Some(tok_arr) = gguf.get_array_info(gbytes, "tokenizer.ggml.tokens") else {
         fail hexnpu_ir.GgufError.TokenizerMissing { field: "tokenizer.ggml.tokens" }
+    }
+    if tok_arr.elem_type != .String || tok_arr.count > std.u32.MAX || tok_arr.data_offset > gbytes.len() ||
+       tok_arr.count > (gbytes.len() - tok_arr.data_offset) / 8 {
+        fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "invalid tokens array" }
     }
     let n_vocab = tok_arr.count
     let vocab: Vec<str> = Vec.with_capacity(n_vocab)
@@ -310,32 +345,29 @@ pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { hexnpu_ir
         i += 1u64
     }
 
-    let token_type: Vec<i32> = Vec.with_capacity(n_vocab)
-    let special_tokens: Vec<str> = Vec.new()
-    let special_ids: Vec<u32> = Vec.new()
-    match gguf.get_array_info(gbytes, "tokenizer.ggml.token_type") {
-        .Some(tt_arr) => {
-            let ti: u64 = 0u64
-            while ti < n_vocab {
-                let tt = if ti < tt_arr.count && tt_arr.data_offset + (ti + 1u64) * 4u64 <= gbytes.len() {
-                    read_i32_le_tok(gbytes, tt_arr.data_offset + ti * 4u64)
-                } else {
-                    1i32
-                }
-                token_type.push(tt)
-                // Type 3 = CONTROL/SPECIAL token (e.g. <|begin_of_text|>, <|im_start|>, <|eot_id|>)
-                if tt == 3i32 && vocab[ti].len() >= 3u64 {
-                    special_tokens.push(vocab[ti].clone())
-                    special_ids.push(ti.to_u32())
-                }
-                ti += 1u64
-            }
+    let scores: Vec<f32> = Vec.filled(n_vocab, 0.0f32)
+    if gguf.get_array_info(gbytes, "tokenizer.ggml.scores") is .Some(sc_arr) {
+        if sc_arr.elem_type != .Float32 || sc_arr.data_offset > gbytes.len() ||
+           sc_arr.count > (gbytes.len() - sc_arr.data_offset) / 4u64 {
+            fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "invalid scores array" }
         }
-        .None => {
-            let ti: u64 = 0u64
-            while ti < n_vocab {
-                token_type.push(1i32)
-                ti += 1u64
+        for j in 0..std.num.min(n_vocab, sc_arr.count) {
+            scores[j] = std.f32.from_bits(read_u32_le_tok(gbytes, sc_arr.data_offset + j * 4))
+        }
+    }
+    let token_type: Vec<i32> = Vec.filled(n_vocab, 1)
+    let special_tokens: Vec<str> = []
+    let special_ids: Vec<u32> = []
+    if gguf.get_array_info(gbytes, "tokenizer.ggml.token_type") is .Some(tt) {
+        if !(tt.elem_type is .Int32 | .Uint32) || tt.data_offset > gbytes.len() ||
+           tt.count > (gbytes.len() - tt.data_offset) / 4 {
+            fail hexnpu_ir.GgufError.InvalidTokenizer { reason: "invalid token_type array" }
+        }
+        for j in 0..std.num.min(n_vocab, tt.count) {
+            token_type[j] = read_u32_le_tok(gbytes, tt.data_offset + j * 4).to_i32()
+            if token_type[j] == 3 && !vocab[j].is_empty() {
+                special_tokens.push(vocab[j].clone())
+                special_ids.push(j.to_u32())
             }
         }
     }
@@ -359,15 +391,17 @@ pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { hexnpu_ir
 
     let stop_ids: Vec<u32> = Vec.new()
     if eos is .Some(eos_id) { push_unique_stop(mut stop_ids, eos_id) }
-    let known_stops: [str; 6] = ["<|eot_id|>", "<|eot|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "</s>"]
+    let known_stops = ["<|eot_id|>", "<|eot|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "</s>",
+        "<end_of_turn>", "<|end|>", "<|END_OF_TURN_TOKEN|>"]
     for stop in known_stops {
         if token_to_id.lookup(stop) is .Some(id) { push_unique_stop(mut stop_ids, id) }
     }
     let template = chat_template_from_tokens(token_to_id)
-    finish_tokenizer(
+    let tok = finish_tokenizer(
         move arch, template, move vocab, move token_type, move token_to_id, move merge_rank,
         move special_tokens, move special_ids, move stop_ids, bos, eos, add_bos, false,
     )
+    BpeTokenizer { model, scores, add_space_prefix, ..tok }
 }
 
 // --- GPT-2 / Llama-3 / Qwen3 Pre-Tokenization + Rank-Ordered BPE Encoding ---
@@ -501,15 +535,130 @@ priv fn bpe_encode_plain(tok: BpeTokenizer, raw: [u8], mut out: Vec<u32>) {
     }
 }
 
+// A max-heap orders merges by score, then by the leftmost symbol.
+// Only the two neighbors of a merge need new candidates.
+@derive(Copy, Ord)
+priv struct SpPair {
+    score: f32,
+    reverse_left: u64,
+    end: u64,
+}
+
+@derive(Copy)
+priv struct SpSymbol {
+    start: u64,
+    prev: u64,
+    next: u64,
+}
+
+priv fn sp_plain_id(tok: BpeTokenizer, piece: str) -> Option<u32> {
+    let .Some(id) = tok.token_to_id.lookup(piece) else { return .None }
+    if id < tok.token_type.len() && tok.token_type[id.to_u64()] == 3 { return .None }
+    .Some(id)
+}
+
+priv fn sp_queue_pair(tok: BpeTokenizer, raw: [u8], syms: [SpSymbol], i: u64, mut heap: std.BinaryHeap<SpPair>) {
+    let j = syms[i].next
+    if j >= syms.len() { return }
+    let end = syms[j].next
+    let stop = if end < syms.len() { syms[end].start } else { raw.len() }
+    let piece = std.text.from_utf8_slice(raw[syms[i].start..stop]) ?? return
+    let .Some(id) = sp_plain_id(tok, piece) else { return }
+    let score = tok.scores.get_cloned(id.to_u64()) ?? 0.0f32
+    if score == score { heap.push(SpPair { score, reverse_left: ~i, end }) }
+}
+
+priv fn sp_byte_piece(b: u8) -> str {
+    let hex = "0123456789ABCDEF"
+    let hi = b.to_u64() / 16
+    let lo = b.to_u64() % 16
+    "<0x${hex[hi..hi + 1]}${hex[lo..lo + 1]}>"
+}
+
+priv fn sp_encode_plain(tok: BpeTokenizer, raw: [u8], add_prefix: bool, mut out: Vec<u32>) {
+    if raw.is_empty() { return }
+    let normalized = std.bytes.Bytes.with_capacity(raw.len())
+    if add_prefix { normalized.push_str("▁") }
+    for b in raw {
+        if b == 32 { normalized.push_str("▁") } else { normalized.push_byte(b) }
+    }
+    let bytes = normalized.view_of()
+    let syms: Vec<SpSymbol> = []
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let len = utf8_seq_len(bytes[pos])
+        let valid = len > 0 && len <= bytes.len() - pos && utf8_valid_cont_prefix(bytes, pos, len, len)
+        let idx = syms.len()
+        syms.push(SpSymbol { start: pos, prev: if idx == 0 { 0 } else { idx - 1 }, next: idx + 1 })
+        pos += if valid { len } else { 1 }
+    }
+    let heap: std.BinaryHeap<SpPair> = std.BinaryHeap.new()
+    for i in 0..syms.len() { sp_queue_pair(tok, bytes, syms, i, mut heap) }
+    while heap.pop() is .Some(pair) {
+        let left = ~pair.reverse_left
+        let right = syms[left].next
+        // Removed symbols point to the end. A changed span invalidates the old pair.
+        if right >= syms.len() || syms[right].next != pair.end { continue }
+        syms[right].next = syms.len()
+        syms[left].next = pair.end
+        if pair.end < syms.len() { syms[pair.end].prev = left }
+        if left > 0 { sp_queue_pair(tok, bytes, syms, syms[left].prev, mut heap) }
+        sp_queue_pair(tok, bytes, syms, left, mut heap)
+    }
+    let i: u64 = 0
+    while i < syms.len() {
+        let next = syms[i].next
+        let stop = if next < syms.len() { syms[next].start } else { bytes.len() }
+        let piece = bytes[syms[i].start..stop]
+        let s = std.text.from_utf8_slice(piece) ?? ""
+        if !s.is_empty() && sp_plain_id(tok, s) is .Some(id) {
+            out.push(id)
+        } else {
+            for b in piece {
+                if sp_plain_id(tok, sp_byte_piece(b)) is .Some(id) { out.push(id) }
+            }
+        }
+        i = next
+    }
+}
+
+priv fn sp_piece_to_raw_bytes(piece: str, mut out: std.bytes.Bytes) {
+    if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with(">") {
+        let hi = hex_val(piece.byte(3))
+        let lo = hex_val(piece.byte(4))
+        if hi >= 0 && lo >= 0 {
+            out.push_byte((hi * 16 + lo).to_u8())
+            return
+        }
+    }
+    let i: u64 = 0
+    while i < piece.len() {
+        if piece.len() - i >= 3 && piece.byte(i) == 0xE2 && piece.byte(i + 1) == 0x96 && piece.byte(i + 2) == 0x81 {
+            out.push_byte(32)
+            i += 3
+        } else {
+            out.push_byte(piece.byte(i))
+            i += 1
+        }
+    }
+}
+
+priv fn encode_plain(tok: BpeTokenizer, raw: [u8], add_prefix: bool, mut out: Vec<u32>) {
+    match tok.model {
+        .SentencePiece => sp_encode_plain(tok, raw, add_prefix, mut out)
+        .Gpt2Bpe => bpe_encode_plain(tok, raw, mut out)
+    }
+}
+
 priv fn match_special_at(tok: BpeTokenizer, raw: [u8], pos: u64) -> Option<(u32, u64)> {
-    if pos >= raw.len() || raw[pos] != 60u8 { return .None } // fast path: special tokens start with '<'
+    if pos >= raw.len() || !(raw[pos] is 60u8 | 91u8) { return .None }
     let best_len: u64 = 0u64
     let best_id: u32 = 0u32
     let i: u64 = 0u64
     while i < tok.special_tokens.len() {
         let sp = tok.special_tokens[i]
         let slen = sp.len()
-        if slen > best_len && pos + slen <= raw.len() {
+        if slen > best_len && slen <= raw.len() - pos {
             let ok = true
             let j: u64 = 0u64
             while j < slen {
@@ -542,7 +691,7 @@ priv fn tokenizer_encode_opts(tok: BpeTokenizer, text: str, add_bos: bool, allow
     }
 
     if !allow_special {
-        bpe_encode_plain(tok, raw, mut out)
+        encode_plain(tok, raw, tok.add_space_prefix, mut out)
         return out
     }
 
@@ -552,7 +701,7 @@ priv fn tokenizer_encode_opts(tok: BpeTokenizer, text: str, add_bos: bool, allow
     while i < n {
         if match_special_at(tok, raw, i) is .Some((sid, slen)) {
             if i > seg_start {
-                bpe_encode_plain(tok, raw[seg_start..i], mut out)
+                encode_plain(tok, raw[seg_start..i], tok.add_space_prefix && seg_start == 0, mut out)
             }
             out.push(sid)
             i += slen
@@ -562,7 +711,7 @@ priv fn tokenizer_encode_opts(tok: BpeTokenizer, text: str, add_bos: bool, allow
         }
     }
     if n > seg_start {
-        bpe_encode_plain(tok, raw[seg_start..n], mut out)
+        encode_plain(tok, raw[seg_start..n], tok.add_space_prefix && seg_start == 0, mut out)
     }
     out
 }
@@ -584,30 +733,32 @@ pub fn tokenizer_token_raw_bytes(tok: BpeTokenizer, id: u32, skip_special: bool,
     let idx = id.to_u64()
     if idx >= tok.vocab.len() { return }
     if skip_special && idx < tok.token_type.len() && tok.token_type[idx] == 3i32 { return }
-    bpe_str_to_raw_bytes(tok.cp_to_byte, tok.vocab[idx], mut out)
+    if tok.model == .SentencePiece {
+        sp_piece_to_raw_bytes(tok.vocab[idx], mut out)
+    } else {
+        bpe_str_to_raw_bytes(tok.cp_to_byte, tok.vocab[idx], mut out)
+    }
 }
 
 pub fn tokenizer_decode(tok: BpeTokenizer, ids: [u32], skip_special: bool) -> str {
     let out = std.bytes.Bytes.new()
-    let i: u64 = 0u64
-    while i < ids.len() {
-        let idx = ids[i].to_u64()
-        if idx < tok.vocab.len() {
-            let is_sp = idx < tok.token_type.len() && tok.token_type[idx] == 3i32
-            if !skip_special || !is_sp {
-                bpe_str_to_raw_bytes(tok.cp_to_byte, tok.vocab[idx], mut out)
-            }
-        }
-        i += 1u64
+    for id in ids { tokenizer_token_raw_bytes(tok, id, skip_special, mut out) }
+    let bytes = out.view_of()
+    if tok.model == .SentencePiece && tok.add_space_prefix && bytes.len() > 0 && bytes[0] == 32 {
+        return slice_to_str_lossy(bytes[1..])
     }
     bytes_to_str_lossy(out)
+}
+
+priv fn chat_plain(tok: BpeTokenizer, text: str, mut out: Vec<u32>) {
+    encode_plain(tok, text, false, mut out)
 }
 
 priv fn push_special_or_plain(tok: BpeTokenizer, marker: str, mut out: Vec<u32>) {
     if tok.token_to_id.lookup(marker) is .Some(sid) {
         out.push(sid)
     } else {
-        bpe_encode_plain(tok, std.bytes.of_str(marker), mut out)
+        chat_plain(tok, marker, mut out)
     }
 }
 
@@ -660,45 +811,48 @@ pub fn tokenizer_encode_chat_opts(
     let add_gen_prompt = opts.add_gen_prompt
     let enable_thinking = opts.enable_thinking
     let out: Vec<u32> = Vec.new()
+    if tok.template is .Raw | .Gemma | .MistralInst | .CommandR {
+        if tok.add_bos && (tok.has_bos || tok.bos_id > 0) { out.push(tok.bos_id) }
+    }
     match tok.template {
         ChatTemplate.Llama3 => {
             push_special_or_plain(tok, "<|begin_of_text|>", mut out)
             let i: u64 = 0u64
             while i < msgs.len() {
                 push_special_or_plain(tok, "<|start_header_id|>", mut out)
-                bpe_encode_plain(tok, std.bytes.of_str(msgs[i].role), mut out)
+                chat_plain(tok, msgs[i].role, mut out)
                 push_special_or_plain(tok, "<|end_header_id|>", mut out)
-                bpe_encode_plain(tok, std.bytes.of_str("\n\n"), mut out)
-                bpe_encode_plain(tok, std.bytes.of_str(msgs[i].content), mut out)
+                chat_plain(tok, "\n\n", mut out)
+                chat_plain(tok, msgs[i].content, mut out)
                 push_special_or_plain(tok, "<|eot_id|>", mut out)
                 i += 1u64
             }
             if add_gen_prompt {
                 push_special_or_plain(tok, "<|start_header_id|>", mut out)
-                bpe_encode_plain(tok, std.bytes.of_str("assistant"), mut out)
+                chat_plain(tok, "assistant", mut out)
                 push_special_or_plain(tok, "<|end_header_id|>", mut out)
-                bpe_encode_plain(tok, std.bytes.of_str("\n\n"), mut out)
+                chat_plain(tok, "\n\n", mut out)
             }
         }
         ChatTemplate.Qwen3ChatMl => {
             let i: u64 = 0u64
             while i < msgs.len() {
                 push_special_or_plain(tok, "<|im_start|>", mut out)
-                bpe_encode_plain(tok, std.bytes.of_str(msgs[i].role), mut out)
-                bpe_encode_plain(tok, std.bytes.of_str("\n"), mut out)
-                bpe_encode_plain(tok, std.bytes.of_str(msgs[i].content), mut out)
+                chat_plain(tok, msgs[i].role, mut out)
+                chat_plain(tok, "\n", mut out)
+                chat_plain(tok, msgs[i].content, mut out)
                 push_special_or_plain(tok, "<|im_end|>", mut out)
-                bpe_encode_plain(tok, std.bytes.of_str("\n"), mut out)
+                chat_plain(tok, "\n", mut out)
                 i += 1u64
             }
             if add_gen_prompt {
                 push_special_or_plain(tok, "<|im_start|>", mut out)
-                bpe_encode_plain(tok, std.bytes.of_str("assistant\n"), mut out)
+                chat_plain(tok, "assistant\n", mut out)
                 if !enable_thinking {
                     push_special_or_plain(tok, "<think>", mut out)
-                    bpe_encode_plain(tok, std.bytes.of_str("\n\n"), mut out)
+                    chat_plain(tok, "\n\n", mut out)
                     push_special_or_plain(tok, "</think>", mut out)
-                    bpe_encode_plain(tok, std.bytes.of_str("\n\n"), mut out)
+                    chat_plain(tok, "\n\n", mut out)
                 }
             }
         }
@@ -708,26 +862,89 @@ pub fn tokenizer_encode_chat_opts(
             while i < msgs.len() {
                 push_special_or_plain(tok, "<|start|>", mut out)
                 let safe_role = escape_muse_content(msgs[i].role)
-                bpe_encode_plain(tok, std.bytes.of_str(safe_role), mut out)
+                chat_plain(tok, safe_role, mut out)
                 push_special_or_plain(tok, "<|message|>", mut out)
                 let safe_content = escape_muse_content(msgs[i].content)
-                bpe_encode_plain(tok, std.bytes.of_str(safe_content), mut out)
+                chat_plain(tok, safe_content, mut out)
                 push_special_or_plain(tok, "<|eot|>", mut out)
                 i += 1u64
             }
             if add_gen_prompt {
                 push_special_or_plain(tok, "<|start|>", mut out)
-                bpe_encode_plain(tok, std.bytes.of_str("assistant"), mut out)
+                chat_plain(tok, "assistant", mut out)
                 push_special_or_plain(tok, "<|message|>", mut out)
             }
         }
+        .Phi4 => {
+            for msg in msgs {
+                push_special_or_plain(tok, "<|im_start|>", mut out)
+                chat_plain(tok, msg.role, mut out)
+                push_special_or_plain(tok, "<|im_sep|>", mut out)
+                chat_plain(tok, msg.content, mut out)
+                push_special_or_plain(tok, "<|im_end|>", mut out)
+            }
+            if add_gen_prompt {
+                push_special_or_plain(tok, "<|im_start|>", mut out)
+                chat_plain(tok, "assistant", mut out)
+                push_special_or_plain(tok, "<|im_sep|>", mut out)
+            }
+        }
+        .MistralInst => {
+            let system = ""
+            let first = true
+            for msg in msgs {
+                if first && msg.role == "system" {
+                    system.push(msg.content)
+                    system.push("\n\n")
+                } else if msg.role == "assistant" {
+                    chat_plain(tok, msg.content, mut out)
+                    push_special_or_plain(tok, "</s>", mut out)
+                } else {
+                    first = false
+                    push_special_or_plain(tok, "[INST]", mut out)
+                    chat_plain(tok, " $system${msg.content} ", mut out)
+                    system = ""
+                    push_special_or_plain(tok, "[/INST]", mut out)
+                }
+            }
+        }
+        .Gemma => {
+            for msg in msgs {
+                push_special_or_plain(tok, "<start_of_turn>", mut out)
+                let role = if msg.role == "assistant" { "model" } else { msg.role.clone() }
+                chat_plain(tok, "$role\n", mut out)
+                chat_plain(tok, msg.content, mut out)
+                push_special_or_plain(tok, "<end_of_turn>", mut out)
+                chat_plain(tok, "\n", mut out)
+            }
+            if add_gen_prompt {
+                push_special_or_plain(tok, "<start_of_turn>", mut out)
+                chat_plain(tok, "model\n", mut out)
+            }
+        }
+        .CommandR => {
+            for msg in msgs {
+                let role = match msg.role {
+                    "system" => "<|SYSTEM_TOKEN|>"
+                    "assistant" => "<|CHATBOT_TOKEN|>"
+                    _ => "<|USER_TOKEN|>"
+                }
+                push_special_or_plain(tok, "<|START_OF_TURN_TOKEN|>", mut out)
+                push_special_or_plain(tok, role, mut out)
+                chat_plain(tok, msg.content, mut out)
+                push_special_or_plain(tok, "<|END_OF_TURN_TOKEN|>", mut out)
+            }
+            if add_gen_prompt {
+                push_special_or_plain(tok, "<|START_OF_TURN_TOKEN|>", mut out)
+                push_special_or_plain(tok, "<|CHATBOT_TOKEN|>", mut out)
+            }
+        }
         ChatTemplate.Raw => {
-            if tok.add_bos && (tok.has_bos || tok.bos_id > 0u32) { out.push(tok.bos_id) }
             let i: u64 = 0u64
             while i < msgs.len() {
-                bpe_encode_plain(tok, std.bytes.of_str(msgs[i].content), mut out)
+                encode_plain(tok, msgs[i].content, i == 0 && tok.add_space_prefix, mut out)
                 if i + 1u64 < msgs.len() {
-                    bpe_encode_plain(tok, std.bytes.of_str("\n"), mut out)
+                    chat_plain(tok, "\n", mut out)
                 }
                 i += 1u64
             }
@@ -1175,10 +1392,7 @@ pub fn grammar_vocab_from_tokenizer(tok: BpeTokenizer) -> GrammarVocab {
     let i: u64 = 0u64
     while i < n {
         offsets.push(raw_buf.len().to_u32())
-        let is_sp = i < tok.token_type.len() && tok.token_type[i] == 3i32
-        if !is_sp {
-            bpe_str_to_raw_bytes(tok.cp_to_byte, tok.vocab[i], mut raw_buf)
-        }
+        tokenizer_token_raw_bytes(tok, i.to_u32(), true, mut raw_buf)
         i += 1u64
     }
     offsets.push(raw_buf.len().to_u32())

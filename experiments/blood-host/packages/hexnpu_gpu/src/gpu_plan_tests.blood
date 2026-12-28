@@ -739,3 +739,14 @@ test "verify: GpuPlanModel accepts valid plans and verify.breaks catches every i
         .try_explore(verify.ExploreOptions { name: "gpu_plan_seq_ovf" }).verdict
     verify.breaks("gpu_seq_overflow", v4, verify.BreakOptions { op: .Some("RunCheck") }).assert_caught()
 }
+
+test "128 MiB maxStorageBufferRange (Adreno X1-45 Turnip) plans 8B models cleanly across weight chunks" {
+    let hw_128m: u64 = 134_217_728u64
+    let (ops_8b, tiles_8b) = make_sample_layer_ops(36u32, 4096u32, 12288u32, 1024u32, 73728u32, 221184u32)
+    let .Ok(plan) = plan_weight_chunks(ops_8b.view_of(), tiles_8b, 0u32, hw_128m) else { assert false; return }
+    assert plan.chunk_limit == hw_128m
+    assert plan.chunks.len() > 32u64 && plan.chunks.len() <= ADRENO_MAX_W_CHUNKS.to_u64()
+    for ci in 0..plan.chunks.len() {
+        assert plan.chunks[ci].seg_bytes <= hw_128m
+    }
+}

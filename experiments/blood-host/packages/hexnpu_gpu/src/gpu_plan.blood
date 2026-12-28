@@ -7,7 +7,7 @@ namespace hexnpu_gpu
 pub const ADRENO_UMA_HEAP_BYTES: u64 = 37484326912u64   // 34.91 GiB verified UMA heap
 pub const ADRENO_MAX_SSBO_RANGE: u64 = 2147483647u64    // 2 GiB - 1 B maxStorageBufferRange
 pub const ADRENO_DEFAULT_CHUNK_BYTES: u64 = 1073741824u64 // 1 GiB per SSBO chunk
-pub const ADRENO_MAX_W_CHUNKS: u32 = 32u32
+pub const ADRENO_MAX_W_CHUNKS: u32 = 128u32
 pub const ADRENO_MAX_KV_CHUNKS: u32 = 16u32
 pub const ADRENO_MAX_TOKENS: u32 = 64u32
 pub const ADRENO_MAX_LAYERS: u32 = 128u32

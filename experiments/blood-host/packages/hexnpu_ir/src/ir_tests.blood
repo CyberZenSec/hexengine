@@ -36,12 +36,10 @@ pub enum IrCheckAction {
     RunVerifier,
 }
 
-@derive(Copy)
-pub struct IrCheckModel {
-    bug_vtcm_overflow: bool,
-    bug_unbalanced_sync: bool,
-    bug_oob_dma: bool,
-    bug_oob_arena: bool,
+@derive(Copy, std.Eq, std.Show)
+priv enum IrCheckModel {
+    Clean, Vtcm, UnbalancedSync, Dma, Arena, UnknownFlag, BadSource, BadDest, InplaceExport, GpuMode,
+    Hmx { target: IrTarget, fwht: bool },
 }
 
 impl verify.Named<IrCheckAction> for IrCheckModel {
@@ -61,24 +59,34 @@ impl verify.Model<IrCheckState, IrCheckAction> for IrCheckModel {
         if s.verified { return .None }
         let caps = snapdragon_x2_elite_caps()
         let arenas: Vec<u64> = [4194304u64, 4194304u64]
-        let sram: u64 = if m.bug_vtcm_overflow { 5500000u64 } else { 262144u64 }
-        let mm_arena: u32 = if m.bug_oob_arena { 5u32 } else { 0u32 }
-        let mm_off: u64 = if m.bug_oob_dma { 4190000u64 } else { 4096u64 }
-
-        let ops: Vec<NpuOp> = Vec.new()
-        ops.push(NpuOp.RmsNorm { layer: 0u16, flags: 0u16, n: 2048u32, gamma_off: 0u32, beta_off: 0u32 })
-        ops.push(NpuOp.CpuExport { layer: 0u16, flags: HEX2_SLOT_XNORM, n: 2048u32 })
-        ops.push(NpuOp.MatMul {
-            layer: 0u16, fmt: 0u16, flags: 0u16, n: 6656u32, k: 2048u32,
-            arena: mm_arena, w_off: mm_off, tile_bytes: 2048u32, aux0: 0u32, aux1: 0u32,
-        })
-        ops.push(NpuOp.SwiGlu { layer: 0u16, flags: 0u16, n: 6656u32 })
-        if !m.bug_unbalanced_sync {
-            ops.push(NpuOp.CpuAdd { layer: 0u16, flags: HEX2_SLOT_X << 4u16, n: 2048u32 })
+        let sram: u64 = if m == .Vtcm { 5500000 } else { 262144 }
+        let norm = match m {
+            .InplaceExport => HEX2_NORM_INPLACE
+            .GpuMode => HEX2_NORM_POST_EPS
+            .UnknownFlag => 0x8000u16
+            _ => 0u16
         }
-        ops.push(NpuOp.Halt { layer: 0u16 })
-
-        let ok = verify_npu_ir(ops, caps, arenas, sram, 2048u32, 8192u32).is_ok()
+        let flags = match m {
+            .BadSource => 6u16
+            .BadDest => 0x60u16
+            .Hmx { fwht: true, .. } => HEX2_MM_FWHT128
+            _ => 0u16
+        }
+        let target = if m is .Hmx { target: t, .. } { t } else { IrTarget.CdspV81 }
+        let hmx = m is .Hmx { .. }
+        let ops: Vec<NpuOp> = [
+            .RmsNorm { layer: 0, flags: norm, n: 2048, gamma_off: 0, beta_off: 0 },
+            .CpuExport { layer: 0, flags: HEX2_SLOT_XNORM, n: 2048 },
+            .MatMul {
+                layer: 0, fmt: if hmx { HEX2_W4_HMX_N2X } else { HEX2_W4G32_Q4_0 }, flags, n: 64, k: 2048,
+                arena: if m == .Arena { 5 } else { 0 }, w_off: if m == .Dma { 4190000 } else { 4096 },
+                tile_bytes: if hmx { hex2_hmx_tile_bytes(HEX2_W4_HMX_N2X, 2048).to_u32() } else { 4096 }, aux0: 0, aux1: 0,
+            },
+            .SwiGlu { layer: 0, flags: 0, n: 64 },
+        ]
+        if m != .UnbalancedSync { ops.push(.CpuAdd { layer: 0, flags: HEX2_SLOT_X << 4u16, n: 2048 }) }
+        ops.push(.Halt { layer: 0 })
+        let ok = verify_npu_ir_for(target, ops, caps, arenas, sram, 2048, 8192).is_ok()
         .Some(IrCheckState { verified: true, accepted: ok })
     }
 
@@ -90,30 +98,19 @@ impl verify.Model<IrCheckState, IrCheckAction> for IrCheckModel {
 }
 
 test "verify: typed NpuOp IR verifier proves valid programs + verify.breaks catches VTCM/sync/OOB mutants" {
-    let clean = IrCheckModel { bug_vtcm_overflow: false, bug_unbalanced_sync: false, bug_oob_dma: false, bug_oob_arena: false }
-    let ok_v = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(clean)
-        .try_explore(verify.ExploreOptions { name: "npu_ir_clean" }).verdict
-    ok_v.assert_proved()
-
-    let m_vtcm = IrCheckModel { bug_vtcm_overflow: true, bug_unbalanced_sync: false, bug_oob_dma: false, bug_oob_arena: false }
-    let v_vtcm = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(m_vtcm)
-        .try_explore(verify.ExploreOptions { name: "npu_ir_mutant_vtcm" }).verdict
-    verify.breaks("ir_vtcm_overflow", v_vtcm, verify.BreakOptions { op: .Some("RunVerifier") }).assert_caught()
-
-    let m_sync = IrCheckModel { bug_vtcm_overflow: false, bug_unbalanced_sync: true, bug_oob_dma: false, bug_oob_arena: false }
-    let v_sync = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(m_sync)
-        .try_explore(verify.ExploreOptions { name: "npu_ir_mutant_sync" }).verdict
-    verify.breaks("ir_unbalanced_sync", v_sync, verify.BreakOptions { op: .Some("RunVerifier") }).assert_caught()
-
-    let m_dma = IrCheckModel { bug_vtcm_overflow: false, bug_unbalanced_sync: false, bug_oob_dma: true, bug_oob_arena: false }
-    let v_dma = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(m_dma)
-        .try_explore(verify.ExploreOptions { name: "npu_ir_mutant_dma" }).verdict
-    verify.breaks("ir_oob_dma", v_dma, verify.BreakOptions { op: .Some("RunVerifier") }).assert_caught()
-
-    let m_ar = IrCheckModel { bug_vtcm_overflow: false, bug_unbalanced_sync: false, bug_oob_dma: false, bug_oob_arena: true }
-    let v_ar = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(m_ar)
-        .try_explore(verify.ExploreOptions { name: "npu_ir_mutant_arena" }).verdict
-    verify.breaks("ir_oob_arena", v_ar, verify.BreakOptions { op: .Some("RunVerifier") }).assert_caught()
+    let cases: Vec<IrCheckModel> = [
+        .Clean, .Vtcm, .UnbalancedSync, .Dma, .Arena, .UnknownFlag, .BadSource, .BadDest, .InplaceExport, .GpuMode,
+    ]
+    for target in [IrTarget.CdspV81, .CdspV79, .CdspV73, .AdrenoGpu] {
+        for fwht in [false, true] { cases.push(.Hmx { target, fwht }) }
+    }
+    for m in cases {
+        let name = std.text.show(m)
+        let verdict = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(m)
+            .try_explore(verify.ExploreOptions { name: name.clone() }).verdict
+        if m is .Clean | .Hmx { target: .CdspV81, .. } { verdict.assert_proved() }
+        else { verify.breaks(name, verdict, verify.BreakOptions { op: .Some("RunVerifier") }).assert_caught() }
+    }
 
     let inst = Hex2VmInst {
         op: HEX2_OP_MATMUL, layer: 7u16, fmt: 1u16, flags: 2u16, n: 2048u32, k: 8192u32,
@@ -134,6 +131,7 @@ test "CDSP rejects each GPU-only mode with its opcode and original flags" {
     for node in ops {
         let ins = lower_npu_op(node)
         let program: Vec<NpuOp> = [.SwiGlu { layer: 0, flags: HEX2_SWIGLU_SILU, n: 256 }, node]
+        assert verify_npu_ir_for(.AdrenoGpu, program, caps, [], 4096, 128, 256).is_ok()
         let result = verify_npu_ir(program, caps, [], 4096, 128, 256)
         assert result.err() == .Some(IrError.UnsupportedFlag { pc: 1, op: ins.op, flags: ins.flags })
     }
@@ -173,6 +171,34 @@ test "verify: P1-5 hardened verify_npu_ir rejects Raw op, OOB SRAM, unaligned K,
         NpuOp.Halt { layer: 0u16 },
     ]
     assert (try { verify_npu_ir(ops_ovf, caps, arenas, sram, 2048u32, 8192u32)? }) is .Err(IrError.DmaRangeOverflow { .. })
+}
+
+test "only a routed CPU export can start a program" {
+    let caps = snapdragon_x2_elite_caps()
+    let ops: Vec<NpuOp> = [.CpuExport { layer: 0, flags: 5, n: 128 }, .CpuAdd { layer: 0, flags: 0x50, n: 128 }]
+    assert verify_npu_ir(ops, caps, [], 0, 128, 256) is .Err(.InvalidCpuExportSite { pc: 0, layer: 0 })
+    ops[0] = .CpuExport { layer: 0, flags: HEX2_EXP_MOE_ROUTE | 5u16, n: 128 }
+    assert verify_npu_ir(ops, caps, [], 0, 128, 256).is_ok()
+    ops[1] = .CpuAdd { layer: 0, flags: 0x60, n: 128 }
+    assert verify_npu_ir(ops, caps, [], 0, 128, 256) is .Err(.SlotOutOfBounds { pc: 1, slot: 6, .. })
+}
+
+test "profile merge sums every counter across chunks and saturates both widths" {
+    let chunk = OpProfile {
+        magic: HEX2_OP_PROF_MAGIC, version: HEX2_OP_PROF_VERSION, step_kind: 1, m_tokens: 3,
+        op_ticks: [1; 16], op_calls: [2; 16], fmt_ticks: [3; 16], fmt_hmx: [4; 16], fmt_wait: [5; 16],
+        fmt_bytes: [6; 16], fmt_macs: [7; 16], fmt_calls: [8; 16],
+    }
+    let acc = chunk.clone()
+    for _ in 0..2u64 { op_profile_merge(mut acc, chunk) }
+    assert acc.m_tokens == 9 && acc.op_ticks == [3; 16] && acc.op_calls == [6; 16]
+    assert acc.fmt_ticks == [9; 16] && acc.fmt_hmx == [12; 16] && acc.fmt_wait == [15; 16]
+    assert acc.fmt_bytes == [18; 16] && acc.fmt_macs == [21; 16] && acc.fmt_calls == [24; 16]
+    acc.m_tokens = std.u32.MAX - 1
+    acc.op_calls[15] = std.u32.MAX
+    acc.fmt_macs[0] = std.u64.MAX - 1
+    op_profile_merge(mut acc, chunk)
+    assert acc.m_tokens == std.u32.MAX && acc.op_calls[15] == std.u32.MAX && acc.fmt_macs[0] == std.u64.MAX
 }
 
 priv fn hex2_exp_route_off(m: u32, n: u32) -> u32 {

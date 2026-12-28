@@ -324,7 +324,7 @@ pub fn compile_gguf_to_adreno(
     let rope_theta = gguf.get_f32(gbytes, "${arch}.rope.freq_base") ?? 10000.0f32
     let bos_id = (gguf.get_u32(gbytes, "tokenizer.ggml.bos_token_id") ?? 1u32).to_i32()
     let eos_id = (gguf.get_u32(gbytes, "tokenizer.ggml.eos_token_id") ?? 2u32).to_i32()
-    let eot_id = -1i32
+    let eot_id = hexnpu_cdsp.gguf_resolve_eot_id(gbytes, eos_id)
 
     let .Some(ti_emb) = gguf.find_tensor(gbytes, info, "token_embd.weight") else {
         fail hexnpu_cdsp.NpuError.GgufFailed { code: -31i32 }
@@ -350,8 +350,8 @@ pub fn compile_gguf_to_adreno(
        ti_emb.dims[0] != dim.to_u64() || ti_out.dims[0] != dim.to_u64() || ti_out.dims[1] != vocab_size.to_u64() {
         fail hexnpu_cdsp.NpuError.GgufFailed { code: -42i32 }
     }
-    if !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti_emb.offset, vocab_size.to_u64() * emb_row_bytes) ||
-       !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti_out.offset, vocab_size.to_u64() * out_row_bytes) {
+    if !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti_emb.offset, hexnpu_ir.sat_mul_u64(vocab_size.to_u64(), emb_row_bytes)) ||
+       !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti_out.offset, hexnpu_ir.sat_mul_u64(vocab_size.to_u64(), out_row_bytes)) {
         fail hexnpu_cdsp.NpuError.GgufFailed { code: -43i32 }
     }
 
@@ -407,7 +407,7 @@ pub fn compile_gguf_to_adreno(
             let r_str = hexnpu_cdsp.ggml_tensor_row_bytes(ti.elem_type, k_u)
             if ti.n_dims != 2u32 || k_u == 0u64 || r_str == 0u64 || k_u % sbk_orig != 0u64 || k_u % sbk != 0u64 || k_u % 64u64 != 0u64 ||
                n_u == 0u64 || n_u % hexnpu_ir.HEX2_TILE_ROWS.to_u64() != 0u64 ||
-               !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti.offset, n_u * r_str) {
+               !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti.offset, hexnpu_ir.sat_mul_u64(n_u, r_str)) {
                 fail hexnpu_cdsp.NpuError.GgufFailed { code: -41i32 }
             }
             if k_u.to_u32() > max_k { max_k = k_u.to_u32() }
@@ -449,7 +449,7 @@ pub fn compile_gguf_to_adreno(
         let r_str_o = hexnpu_cdsp.ggml_tensor_row_bytes(ti_o.elem_type, ko_u)
         if ti_o.n_dims != 2u32 || ko_u == 0u64 || r_str_o == 0u64 || ko_u % sbk_o != 0u64 || ko_u % 64u64 != 0u64 ||
            no_u == 0u64 || no_u % hexnpu_ir.HEX2_TILE_ROWS.to_u64() != 0u64 ||
-           !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti_o.offset, no_u * r_str_o) {
+           !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti_o.offset, hexnpu_ir.sat_mul_u64(no_u, r_str_o)) {
             fail hexnpu_cdsp.NpuError.GgufFailed { code: -41i32 }
         }
         if ko_u.to_u32() > max_k { max_k = ko_u.to_u32() }
@@ -482,7 +482,7 @@ pub fn compile_gguf_to_adreno(
             let r_str = hexnpu_cdsp.ggml_tensor_row_bytes(ti.elem_type, k_u)
             if ti.n_dims != 2u32 || k_u == 0u64 || r_str == 0u64 || k_u % sbk != 0u64 || k_u % 64u64 != 0u64 ||
                n_u == 0u64 || n_u % hexnpu_ir.HEX2_TILE_ROWS.to_u64() != 0u64 ||
-               !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti.offset, n_u * r_str) {
+               !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti.offset, hexnpu_ir.sat_mul_u64(n_u, r_str)) {
                 fail hexnpu_cdsp.NpuError.GgufFailed { code: -41i32 }
             }
             if k_u.to_u32() > max_k { max_k = k_u.to_u32() }
@@ -516,7 +516,7 @@ pub fn compile_gguf_to_adreno(
         let r_str_d = hexnpu_cdsp.ggml_tensor_row_bytes(ti_d.elem_type, kd_u)
         if ti_d.n_dims != 2u32 || kd_u == 0u64 || r_str_d == 0u64 || kd_u % sbk_d_orig != 0u64 || kd_u % sbk_d != 0u64 || kd_u % 64u64 != 0u64 ||
            nd_u == 0u64 || nd_u % hexnpu_ir.HEX2_TILE_ROWS.to_u64() != 0u64 ||
-           !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti_d.offset, nd_u * r_str_d) {
+           !hexnpu_cdsp.check_tensor_bounds(gbytes.len(), info.data_offset, ti_d.offset, hexnpu_ir.sat_mul_u64(nd_u, r_str_d)) {
             fail hexnpu_cdsp.NpuError.GgufFailed { code: -41i32 }
         }
         if kd_u.to_u32() > max_k { max_k = kd_u.to_u32() }

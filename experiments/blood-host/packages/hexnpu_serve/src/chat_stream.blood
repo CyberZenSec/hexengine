@@ -14,17 +14,20 @@ priv fn flight_piece(tok: hexnpu_tok.BpeTokenizer, mut fl: SseGenFlight) -> str 
 }
 
 priv fn flight_end(mut fl: SseGenFlight, piece: str) -> str {
-    fl.done = true
     let tail = hexnpu_tok.utf8_stream_flush(mut fl.pending_utf8)
     if tail.is_empty() { piece.clone() } else { "$piece$tail" }
 }
 
+@derive(Copy, std.Eq)
+pub enum SseFrame { Delta, Final }
+
 priv fn flight_chunk(mut fl: SseGenFlight, piece: str, done: bool) -> str {
     let usage = chat_usage(fl.prompt_len, fl.step_idx)
     let deltas = fl.output.decode(piece, done)
+    let frame = if done { SseFrame.Final } else { SseFrame.Delta }
     match fl.protocol {
-        .OpenAi => fl.output.openai_sse(fl.model_name, deltas, usage, done, fl.sampler.records)
-        .Anthropic => fl.output.anthropic_sse(fl.model_name, deltas, usage, done)
+        .OpenAi => fl.output.openai_sse(fl.model_name, deltas, usage, frame, fl.sampler.records, fl.terminal.is_truncated())
+        .Anthropic => fl.output.anthropic_sse(fl.model_name, deltas, usage, frame, fl.terminal.is_truncated())
     }
 }
 
@@ -34,8 +37,9 @@ priv fn openai_chunk(model: str, delta: str, finish: str, include_usage: bool, l
 }
 
 pub fn ChatOutput.openai_sse(
-    mut state: ChatOutput, model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage, done: bool, records: [TokenLogprob],
+    mut state: ChatOutput, model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage, frame: SseFrame, records: [TokenLogprob], truncated: bool,
 ) -> str {
+    let done = frame == .Final
     let out = ""
     if !state.started {
         out.push(openai_chunk(model, "{\"role\":\"assistant\"}", "null", state.include_usage, ""))
@@ -66,7 +70,7 @@ pub fn ChatOutput.openai_sse(
         out.push(openai_chunk(model, delta, "null", state.include_usage, fields))
     }
     if done {
-        let reason = finish_reason(.OpenAi, state.calls > 0, state.truncated)
+        let reason = finish_reason(.OpenAi, state.calls > 0, truncated)
         out.push(openai_chunk(model, "{}", std.json.encode(reason), state.include_usage, ""))
         if state.include_usage {
             out.push("data: {\"id\":\"hex-1\",\"object\":\"chat.completion.chunk\",\"model\":${std.json.encode(model)},\"choices\":[],\"usage\":${std.json.encode(usage)}}\n\n")
@@ -91,8 +95,9 @@ priv fn ChatOutput.start_block(mut state: ChatOutput, kind: str, block: str, mut
 }
 
 pub fn ChatOutput.anthropic_sse(
-    mut state: ChatOutput, model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage, done: bool,
+    mut state: ChatOutput, model: str, deltas: [hexnpu_tok.AgentDelta], usage: OpenAiUsage, frame: SseFrame, truncated: bool,
 ) -> str {
+    let done = frame == .Final
     let out = ""
     if !state.started {
         state.started = true
@@ -119,7 +124,7 @@ pub fn ChatOutput.anthropic_sse(
     }
     if done {
         state.end_block(mut out)
-        let reason = finish_reason(.Anthropic, state.calls > 0, state.truncated)
+        let reason = finish_reason(.Anthropic, state.calls > 0, truncated)
         out.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":${usage.completion_tokens}}}\n\n")
         out.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
     }

@@ -2017,6 +2017,26 @@ pub fn cdsp_init_session_from_mapped_arenas(
     cdsp_init_session_with_kv_layers(handle, move work, move arenas, n_layers, dim, kv_dim, ctx_len, kv_fmt)?
 }
 
+// Scan once, keeping the first non-EOS match at each priority.
+pub fn gguf_resolve_eot_id(gbytes: [u8], eos_id: i32) -> i32 {
+    let .Some(tokens) = gguf.get_array_info(gbytes, "tokenizer.ggml.tokens") else { return -1 }
+    if tokens.elem_type != .String || tokens.count > std.i32.MAX.to_u64() { return -1 }
+    let pos = tokens.data_offset
+    let im_end = -1i32
+    let eot = -1i32
+    for i in 0..tokens.count {
+        let .Some(entry) = gguf.read_str_span(gbytes, pos, gguf.MAX_STR_LEN) else { return -1 }
+        pos = entry.next
+        let id = i.to_i32()
+        if id == eos_id { continue }
+        let token = gbytes[entry.span.offset..pos]
+        if token.eq(b"<|eot_id|>") { return id }
+        if im_end < 0 && token.eq(b"<|im_end|>") { im_end = id }
+        if eot < 0 && token.eq(b"<|eot|>") { eot = id }
+    }
+    if im_end >= 0 { im_end } else { eot }
+}
+
 // Build and verify both programs before opening FastRPC or allocating any DMA memory.
 priv fn plan_dense_gguf(
     gbytes: [u8], caps: hexnpu_ir.HwCaps, opts: CompileOptions,
@@ -2043,7 +2063,7 @@ priv fn plan_dense_gguf(
     let rope_theta = gguf.get_f32(gbytes, "${arch}.rope.freq_base") ?? 10000.0f32
     let bos_id = (gguf.get_u32(gbytes, "tokenizer.ggml.bos_token_id") ?? 1u32).to_i32()
     let eos_id = (gguf.get_u32(gbytes, "tokenizer.ggml.eos_token_id") ?? 2u32).to_i32()
-    let eot_id = -1i32
+    let eot_id = gguf_resolve_eot_id(gbytes, eos_id)
 
     let opt_emb = gguf.find_tensor(gbytes, info, "token_embd.weight")
     let .Some(ti_emb) = opt_emb else {

@@ -94,6 +94,57 @@ priv fn server_routes() -> Vec<(http.Method, str, u32)> {
     ]
 }
 
+priv fn pull_chat(mut rt: ServerRuntime, fid: u64, now_ms: u64) -> (str, http.PullStep)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } {
+    let others: Vec<SseGenFlight> = Vec.new_linear()
+    while try { rt.active_flight.pop_linear()? } is .Ok(fl) {
+        if fl.flight_id != fid { others.push_linear(move fl); continue }
+        others.drain_with { move o => rt.active_flight.push_linear(move o) }
+        let batched = rt.max_cc > 1
+        let (piece, fin, ready) = if batched {
+            server_emit_ready_token(rt.tok, mut fl)
+        } else {
+            server_advance_flight(mut rt, mut fl, now_ms)
+        }
+        if fl.terminal.is_failed() {
+            scheduler_release_slot(mut rt.scheduler, fl.batch_slot)
+            sse_flight_close(move fl)
+            return ("", http.PullStep.Abort)
+        }
+        let chunk = if ready { flight_chunk(mut fl, piece, fin) } else { "" }
+        if fin {
+            scheduler_release_slot(mut rt.scheduler, fl.batch_slot)
+            sse_flight_close(move fl)
+            return (chunk, http.PullStep.Done)
+        }
+        rt.active_flight.push_linear(move fl)
+        return (chunk, if batched { http.PullStep.Wait } else { http.PullStep.More })
+    }
+    others.drain_with { move o => rt.active_flight.push_linear(move o) }
+    ("", http.PullStep.Done)
+}
+
+priv fn sync_chat_reply(mut rt: ServerRuntime, move fl: SseGenFlight, now_ms: u64) -> http.Response
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } {
+    let text = ""
+    let index = fl.batch_slot.index
+    swap_slot_history(mut rt, index)
+    while !flight_is_done(fl) {
+        let (piece, _, _) = server_advance_flight(mut rt, mut fl, now_ms)
+        text.push(piece)
+    }
+    swap_slot_history(mut rt, index)
+    scheduler_release_slot(mut rt.scheduler, fl.batch_slot)
+    defer sse_flight_close(move fl)
+    if fl.terminal.is_failed() {
+        if rt.backend == .Gpu { return http.Response.error_json(503, "gpu_error", "Adreno GPU decode failed") }
+        return http.Response.error_json(503, "npu_error", "Hexagon CDSP decode failed")
+    }
+    rt.last_activity_ms = std.sys.Clock.now() / 1000000
+    chat_reply(mut fl.output, fl.protocol, fl.model_name, text, chat_usage(fl.prompt_len, fl.step_idx),
+        fl.sampler.records, fl.terminal.is_truncated())
+}
+
 pub layer HexEngineHttpExchange(
     move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
     move api_key: str,
@@ -214,26 +265,7 @@ pub layer HexEngineHttpExchange(
                         rt.active_flight.push_linear(move fl)
                         return http.Outcome.Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(id) }
                     }
-                    let text = ""
-                    let index = fl.batch_slot.index
-                    swap_slot_history(mut rt, index)
-                    while !fl.done {
-                        let (piece, _) = server_advance_flight(mut rt, mut fl, now_ms)
-                        text.push(piece)
-                    }
-                    swap_slot_history(mut rt, index)
-                    if fl.failed {
-                        scheduler_release_slot(mut rt.scheduler, fl.batch_slot)
-                        sse_flight_close(move fl)
-                        return .Reply(http.Response.error_json(503, "gpu_error", "Adreno GPU decode failed"))
-                    }
-                    let usage = chat_usage(fl.prompt_len, fl.step_idx)
-                    let reply = chat_reply(mut fl.output, proto, fl.model_name, text, usage, fl.sampler.records)
-                    let slot = fl.batch_slot
-                    sse_flight_close(move fl)
-                    scheduler_release_slot(mut rt.scheduler, slot)
-                    rt.last_activity_ms = std.sys.Clock.now() / 1000000
-                    http.Outcome.Reply(reply)
+                    http.Outcome.Reply(sync_chat_reply(mut rt, move fl, now_ms))
                 } catch {
                     ChatOpenError { backend, cause } => {
                         let err = ChatOpenError { backend, cause }
@@ -366,63 +398,7 @@ pub layer HexEngineHttpExchange(
         let now_ms = std.sys.Clock.now() / 1000000u64
         let fid = flight.raw()
         let (chunk_str, step) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
-            if rt.max_cc > 1u16 {
-                // Extract target flight from `active_flight`; emit 1 ready token and yield via
-                // `PullStep.Wait` so all concurrent connections multiplex into ONE HMX batch wave!
-                let others: Vec<SseGenFlight> = Vec.new_linear()
-                let target: Vec<SseGenFlight> = Vec.new_linear()
-                while try { rt.active_flight.pop_linear()? } is .Ok(cand) {
-                    if cand.flight_id == fid && target.len() == 0u64 {
-                        target.push_linear(move cand)
-                    } else {
-                        others.push_linear(move cand)
-                    }
-                }
-                others.drain_with { move o => rt.active_flight.push_linear(move o) }
-                let out_s = ""
-                let out_fin = true
-                target.drain_with { move fl =>
-                    let (piece, fin, ready) = server_emit_ready_token(rt.tok, mut fl)
-                    if !ready && !fin {
-                        out_fin = false
-                        rt.active_flight.push_linear(move fl)
-                    } else {
-                        out_s = flight_chunk(mut fl, piece, fin)
-                        out_fin = fin
-                        if fin {
-                            let bslot = fl.batch_slot
-                            sse_flight_close(move fl)
-                            scheduler_release_slot(mut rt.scheduler, bslot)
-                        } else {
-                            rt.active_flight.push_linear(move fl)
-                        }
-                    }
-                }
-                return (out_s, if out_fin { http.PullStep.Done } else { http.PullStep.Wait })
-            }
-            let fl = match try { rt.active_flight.pop_linear()? } {
-                .Ok(f) => f
-                .Err(_) => return ("", http.PullStep.Done)
-            }
-            if fl.flight_id != fid {
-                rt.active_flight.push_linear(move fl)
-                return ("", http.PullStep.Done)
-            }
-            let (piece, fin) = server_advance_flight(mut rt, mut fl, now_ms)
-            if fl.failed {
-                scheduler_release_slot(mut rt.scheduler, fl.batch_slot)
-                sse_flight_close(move fl)
-                return ("", http.PullStep.Abort)
-            }
-            let s = flight_chunk(mut fl, piece, fin)
-            if fin {
-                let bslot = fl.batch_slot
-                sse_flight_close(move fl)
-                scheduler_release_slot(mut rt.scheduler, bslot)
-            } else {
-                rt.active_flight.push_linear(move fl)
-            }
-            (s, if fin { http.PullStep.Done } else { http.PullStep.More })
+            pull_chat(mut rt, fid, now_ms)
         }
         out.push_str(chunk_str)
         // Flush the frame before the next decode. The in-memory exchange

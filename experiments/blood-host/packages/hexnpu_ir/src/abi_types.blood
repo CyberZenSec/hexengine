@@ -86,6 +86,7 @@ pub const HEX2_SLOT_Q: u16 = 2u16
 pub const HEX2_SLOT_K: u16 = 3u16
 pub const HEX2_SLOT_V: u16 = 4u16
 pub const HEX2_SLOT_OUT: u16 = 5u16
+pub const HEX2_N_SLOTS: u16 = 6u16
 pub const HEX2_SLOT_POS: u16 = 6u16
 pub const HEX2_SLOT_POS_P: u16 = 7u16
 pub const HEX2_NORM_INPLACE: u16 = 1u16
@@ -110,9 +111,14 @@ pub const HEX2_ATT_SWA: u16 = 8u16
 pub const HEX2_ATT_BIDIR: u16 = 16u16 // 1 << 4
 
 // Sparse MoE flags & extended header constants (exact match to dsp/out/libhex2_skel.so)
+pub const HEX2_EXP_MOE_ROUTE: u16 = 256u16
 pub const HEX2_RTR_SIGMOID: u16 = 16u16       // 1 << 4
 pub const HEX2_RTR_RENORM: u16 = 32u16        // 1 << 5
+pub const HEX2_RTR_TOPK_FIRST: u16 = 64u16
+pub const HEX2_RTR_CPU_OFFLOAD: u16 = 128u16
 pub const HEX2_ACT_SWIGLU: u16 = 0u16
+pub const HEX2_ACT_GEGLU: u16 = 1u16
+pub const HEX2_ACT_RELU: u16 = 2u16
 
 pub const HEX2_STEP_PREFILL: u32 = 2u32
 pub const HEX2_STEP_ENCODE: u32 = 4u32
@@ -421,6 +427,27 @@ pub struct OpProfile {
     pub fmt_bytes: [u64; 16],
     pub fmt_macs: [u64; 16],
     pub fmt_calls: [u32; 16],
+}
+
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    if a > std.u32.MAX - b { std.u32.MAX } else { a + b }
+}
+
+pub fn op_profile_merge(mut acc: OpProfile, next: OpProfile)
+    requires acc.magic == HEX2_OP_PROF_MAGIC && next.magic == HEX2_OP_PROF_MAGIC &&
+        acc.version == next.version && acc.step_kind == next.step_kind
+    ensures { _ => acc.m_tokens >= next.m_tokens } {
+    acc.m_tokens = sat_add_u32(acc.m_tokens, next.m_tokens)
+    for i in 0..HEX2_OP_PROF_OPS {
+        acc.op_ticks[i] = sat_add_u64(acc.op_ticks[i], next.op_ticks[i])
+        acc.op_calls[i] = sat_add_u32(acc.op_calls[i], next.op_calls[i])
+        acc.fmt_ticks[i] = sat_add_u64(acc.fmt_ticks[i], next.fmt_ticks[i])
+        acc.fmt_hmx[i] = sat_add_u64(acc.fmt_hmx[i], next.fmt_hmx[i])
+        acc.fmt_wait[i] = sat_add_u64(acc.fmt_wait[i], next.fmt_wait[i])
+        acc.fmt_bytes[i] = sat_add_u64(acc.fmt_bytes[i], next.fmt_bytes[i])
+        acc.fmt_macs[i] = sat_add_u64(acc.fmt_macs[i], next.fmt_macs[i])
+        acc.fmt_calls[i] = sat_add_u32(acc.fmt_calls[i], next.fmt_calls[i])
+    }
 }
 
 priv fn op_prof_read_u32_le(b: [u8], off: u64) -> u32 {

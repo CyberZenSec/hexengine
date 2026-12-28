@@ -222,7 +222,7 @@ pub layer LiveHex2Embed(move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAsse
 // Profiling and regular inference use the same chunk boundaries and output slices.
 priv fn prefill_chunks(
     input: [f32], count: u32, mut output: [f32], dim: u64, cap: u32,
-    run: ([f32], u32, u32) -> Result<(StepMetrics, u64, u64), NpuError>,
+    capture: (u64, u32) -> (), run: ([f32], u32, u32) -> Result<(StepMetrics, u64, u64), NpuError>,
 ) -> StepMetrics needs { FastrpcShim } fails { NpuError } {
     let needed = count.to_u64() * dim
     if input.len() < needed || output.len() < needed || cap == 0 { fail NpuError.StepFailed(-5) }
@@ -236,6 +236,7 @@ priv fn prefill_chunks(
             .Ok(row) => row
             .Err(e) => fail e
         }
+        capture(addr, pos)
         cdsp_read_out_checked(addr, mut output[start..end], n)?
         total += step.dsp_us
         pos += m
@@ -256,11 +257,12 @@ priv fn pure_chunk(
 
 priv fn pure_prefill(
     session: Mutex<CdspSession>, input: [f32], count: u32, mut output: [f32], flags: u32,
+    capture: (u64, u32) -> (),
 ) -> StepMetrics needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
     let (dim, pf_cap) = session.with { s => (s.dim, s.pf_cap) }
     let cap = prefill_capacity(dim, pf_cap)
     let effective = if cap > 0 { flags | hexnpu_ir.HEX2_STEP_PREFILL } else { flags }
-    prefill_chunks(input, count, mut output, dim, std.num.max(1, cap)) { chunk, m, pos =>
+    prefill_chunks(input, count, mut output, dim, std.num.max(1, cap), capture) { chunk, m, pos =>
         try { pure_chunk(session, chunk, m, pos, effective)? }
     }?
 }
@@ -275,7 +277,7 @@ priv fn pure_decode(
 
 pub layer LivePureNpuBackend(sess_m: view std.sync.Mutex<CdspSession>): ComputeBackend needs { FastrpcShim, ArmOryonIsa } {
     fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        pure_prefill(sess_m, in_h, n_prompt, mut out_h, 0)?
+        pure_prefill(sess_m, in_h, n_prompt, mut out_h, 0) { _, _ => () }?
     }
 
     fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
@@ -356,12 +358,13 @@ priv fn costream_chunk(
 priv fn costream_prefill(
     session: Mutex<CoStreamSession>, sh: CostreamShared, ctrl: SoCWaveControl, pf_full: bool,
     input: [f32], count: u32, mut output: [f32], flags: u32,
+    capture: (u64, u32) -> (),
 ) -> StepMetrics needs { FastrpcShim, ArmOryonIsa } fails { NpuError } {
     let pf_cap = session.with { pair => pair.sess.pf_cap }
     let rows = prefill_capacity(sh.dim, pf_cap)
     let full = pf_full && rows > 0
     let cap = if full { rows } else { std.num.clamp(rows, 1, CS_MAX_BATCH.to_u32()) }
-    prefill_chunks(input, count, mut output, sh.dim, cap) { chunk, m, pos =>
+    prefill_chunks(input, count, mut output, sh.dim, cap, capture) { chunk, m, pos =>
         try { costream_chunk(session, sh, ctrl, chunk, m, pos, flags, full, rows)? }
     }?
 }
@@ -389,7 +392,7 @@ pub layer LiveCoStreamBackend(
     pf_full: bool,
 ): ComputeBackend needs { FastrpcShim, ArmOryonIsa } {
     fn prefill(in_h: [f32], n_prompt: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
-        costream_prefill(cs_sess_m, sh, ctrl, pf_full, in_h, n_prompt, mut out_h, 0)?
+        costream_prefill(cs_sess_m, sh, ctrl, pf_full, in_h, n_prompt, mut out_h, 0) { _, _ => () }?
     }
 
     fn decode_step(in_h: [f32], pos: u32, mut out_h: [f32]) -> StepMetrics fails { NpuError } {
@@ -475,7 +478,15 @@ pub layer Sketch2BitLmHead(
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
         std.sync.Shared.with_mutex(assets_s) { mut a =>
             let nc = compiled_vocab_sketch_topk(a.vocab, mut a.sk, hidden)
-            SamplerService.pick_and_accept(a.sk.top_pairs.view_of()[0u64..nc])?
+            SamplerService.pick_and_accept(a.sk.top_pairs[..nc]) catch {
+                SamplerError.EmptyInput => {
+                    let logits = vocabulary_logits(a.vocab, a.sk, hidden)
+                    let full: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(logits.len())
+                    for i in 0..logits.len() { full.push(hexnpu_ir.LogitPair { id: i.to_u32(), logit: logits[i] }) }
+                    SamplerService.pick_and_accept(full)?
+                }
+                e => fail e
+            }
         }
     }
 }
@@ -948,6 +959,7 @@ pub layer GrammarMaskSamplerLayer(
         let filtered = std.sync.Shared.with_mutex(gs_s) { gs =>
             hexnpu_tok.grammar_mask_candidates(gs, cands)
         }
+        if filtered.is_empty() { fail SamplerError.EmptyInput }
         // A grammar singleton is deterministic, even with temperature enabled.
         let chosen = if filtered.len() == 1 && !std.f32.is_nan(filtered[0].logit) {
             SamplerService.accept_only(filtered[0].id)

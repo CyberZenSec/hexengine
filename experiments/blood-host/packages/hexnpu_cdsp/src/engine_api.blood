@@ -375,22 +375,13 @@ priv fn prefill_slot(
     }
 }
 
-// The tokenizer's unscored fallback picks the first legal ID. On a sketch
-// miss, keep EOS priority for complete JSON and score all other legal IDs.
+// Share the CLI shortlist and EOS policy. A miss needs full logits for
+// both grammar-constrained sampling and request logprobs.
 priv fn grammar_candidates(
     gs: hexnpu_tok.GrammarSession, shortlist: [hexnpu_ir.LogitPair], project: () -> Vec<f32>,
 ) -> (Vec<hexnpu_ir.LogitPair>, Vec<f32>) {
-    let allowed: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(shortlist.len())
-    for pair in shortlist {
-        if hexnpu_tok.grammar_session_probe_token(gs, pair.id) { allowed.push(pair) }
-    }
-    if !allowed.is_empty() { return (allowed, []) }
-    for id in gs.stop_ids {
-        if hexnpu_tok.grammar_session_probe_token(gs, id) {
-            return ([hexnpu_ir.LogitPair { id, logit: 0.0 }], [])
-        }
-    }
-    if gs.terminated { return (allowed, []) }
+    let allowed = hexnpu_tok.grammar_mask_candidates(gs, shortlist)
+    if !allowed.is_empty() || gs.terminated { return (allowed, []) }
     let logits = project()
     for i in 0..logits.len() {
         let id = i.to_u32()

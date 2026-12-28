@@ -443,74 +443,36 @@ test "verify: M4a generate_stream_spec (Suffix64) is 100% bit-exact identical to
     }
 }
 
+// The forced-key fixture needs scores for the whole seven-token vocabulary.
+priv layer MockJsonHead: LmHeadService needs { SamplerService } {
+    fn select_next(_hidden: [f32]) -> u32 fails { SamplerError } {
+        let pairs: Vec<hexnpu_ir.LogitPair> = []
+        for id in 0u32..7u32 { pairs.push(hexnpu_ir.LogitPair { id, logit: if id == 1 { 2.0 } else { 1.0 } }) }
+        SamplerService.pick_and_accept(pairs)?
+    }
+}
+
 test "verify: M4a Forced-Grammar Multi-Token StepBatch(k) skips deterministic JSON keys in ONE verify step" {
     provide { std.tasks.PoolTasks } {
         let dim: u64 = 16u64
-        let (b2c, c2b) = hexnpu_tok.build_gpt2_byte_tables()
-        let vocab: Vec<str> = ["{", "\"", "city", ":", "Paris", "}", "<eos>"]
-        let ttype: Vec<i32> = [1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 3i32]
-        let t2id: Map<str, u32> = Map.new()
-        let i: u64 = 0u64
-        while i < vocab.len() { t2id.insert(vocab[i].clone(), i.to_u32()); i += 1u64 }
-        let tok = hexnpu_tok.BpeTokenizer {
-            arch: "llama",
-            vocab: vocab, token_type: ttype, token_to_id: t2id, merge_rank: Map.new(),
-            special_tokens: ["<eos>"], special_ids: [6u32],
-            bos_id: 6u32, eos_id: 6u32, stop_ids: [6u32], add_bos: false,
-            template: hexnpu_tok.ChatTemplate.Raw, byte_to_cp: b2c, cp_to_byte: c2b,
-        }
+        let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["{", "\"", "city", ":", "Paris", "}", "<eos>"], [], [6], .Raw)
         let gv = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
         let schema = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"additionalProperties\":false}"
-        let gs = match try { hexnpu_tok.grammar_session_json_schema(gv, schema)? } {
-            .Ok(g) => g
-            .Err(_) => { hexnpu_tok.grammar_vocab_close(move gv); assert false; return }
-        }
-        hexnpu_tok.grammar_vocab_close(move gv)
-
-        let gs_s = std.sync.Shared.new_mutex(move gs)
-        let opt_g: Vec<std.sync.Shared<std.sync.Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
-        opt_g.push_linear(std.sync.Shared.share(gs_s))
-        let samp_s = std.sync.Shared.new_mutex(sampler_new(default_greedy_params()))
+        defer hexnpu_tok.grammar_vocab_close(move gv)
+        let gs = Shared.new_mutex(hexnpu_tok.grammar_session_json_schema(gv, schema)?)
+        let opt_g: Vec<Shared<Mutex<hexnpu_tok.GrammarSession>>> = Vec.new_linear()
+        opt_g.push_linear(gs.share())
+        defer release_grammar_vec(move opt_g)
         let cs = std.tasks.CancelSource.new()
-        let ctok = cs.token()
-        let no_e3: Vec<Eagle3Drafter> = Vec.new()
-        let prompt: Vec<u32> = [6u32]
-
-        let sres_r = try {
-            provide {
-                MockEmbed(dim),
-                MockComputeBackend(dim),
-                PureSamplerLayer(std.sync.Shared.share(samp_s)),
-                GrammarMaskSamplerLayer(std.sync.Shared.share(gs_s)),
-                MockLmHead(4u32),
-                NoopTelemetry,
-            } {
-                try {
-                    generate_stream_spec(
-                        prompt, dim, 12u32, 128u32, [6u32],
-                        hexnpu_ir.SpecMode.None, 7u64, mut no_e3, opt_g, ctok,
-                    )?
-                } catch {
-                    NpuError.StepFailed { code } => fail NpuError.StepFailed { code: code }
-                    NpuError.OpenFailed { code } => fail NpuError.OpenFailed { code: code }
-                    NpuError.AllocFailed { bytes } => fail NpuError.AllocFailed { bytes: bytes }
-                    NpuError.MapFailed { code } => fail NpuError.MapFailed { code: code }
-                    NpuError.InitFailed { code } => fail NpuError.InitFailed { code: code }
-                    NpuError.ServeFailed => fail NpuError.ServeFailed
-                    NpuError.InvalidHex2 { code } => fail NpuError.InvalidHex2 { code: code }
-                    NpuError.GgufFailed { code } => fail NpuError.GgufFailed { code: code }
-                    SamplerError.EmptyInput => fail NpuError.StepFailed { code: -40i32 }
-                    SamplerError.NanLogit { .. } => fail NpuError.StepFailed { code: -41i32 }
-                }
-            }
+        defer std.tasks.CancelSource.close(move cs)
+        let no_e3: Vec<Eagle3Drafter> = []
+        let cfg = SpecRunConfig { mode: .None, spec_k: 7, eagle3_path: "", json_schema: schema }
+        let sres = provide {
+            MockEmbed(dim), MockComputeBackend(dim), PureSamplerLayer(Shared.new_mutex(sampler_new(default_greedy_params()))),
+            GrammarMaskSamplerLayer(move gs), MockJsonHead, NoopTelemetry,
+        } {
+            run_generation([6], dim, 12, 128, [6], cfg, mut no_e3, opt_g, cs.token())?
         }
-        release_grammar_vec(move opt_g)
-        std.sync.Shared.release_mutex_with(move gs_s) { move g => hexnpu_tok.grammar_session_close(move g) }
-        std.tasks.CancelSource.close(move cs)
-        std.sync.Shared.release_mutex(move samp_s)
-
-        let .Ok(sres) = sres_r else { assert false; return }
-        // First token `{` emitted after prefill; next SINGLE StepBatch(6) skips `"city":"` (5 forced tokens!) in ONE verify call!
         assert sres.stats.forced_grammar_tokens >= 5u64
         assert sres.stats.verify_calls >= 1u64
         let out_txt = hexnpu_tok.tokenizer_decode(tok, sres.tokens, true)
@@ -659,6 +621,64 @@ test "request sampler scores all valid tokens when the top 256 miss the grammar"
         []
     }
     assert stop.len() == 1 && stop[0].id == 0
+}
+
+test "profile capture includes each prefill chunk and the one-row decode tail" {
+    provide { FastrpcShim } {
+        let profiles = OpProfPair { prefill: .None, decode: .None }
+        let out = [0.0f32; 5]
+        let _ = prefill_chunks([1.0f32; 5], 5, mut out, 1, 2, { _, pos =>
+            let raw = std.bytes.Bytes.new()
+            raw.push_u32_le(hexnpu_ir.HEX2_OP_PROF_MAGIC)
+            raw.push_u32_le(hexnpu_ir.HEX2_OP_PROF_VERSION)
+            raw.push_u32_le(if pos == 4 { 0 } else { 1 })
+            raw.push_u32_le(if pos == 4 { 1 } else { 2 })
+            raw.push_u64_le(10)
+            raw.resize(hexnpu_ir.HEX2_WORK_OP_PROF_BYTES, 0)
+            merge_prefill(mut profiles, pos, hexnpu_ir.op_profile_decode_bytes(raw))
+        }) { _, _, _ => .Ok((StepMetrics { dsp_us: 1 }, 0, 0)) }?
+        assert profiles.prefill is .Some(p) && p.step_kind == 1 && p.m_tokens == 5 && p.op_ticks[0] == 30
+        assert profiles.decode.is_none()
+    }
+}
+
+test "CLI sketch retries a fully masked top 256 with real vocabulary scores" {
+    provide { std.tasks.Tasks.Deterministic, std.os.Libc } {
+        let words = Vec.filled(384, "bad")
+        words[352] = "{}"
+        words[353] = r#"{"a":1}"#
+        let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(words, [], [0], .Raw)
+        let gv = hexnpu_tok.grammar_vocab_from_tokenizer(tok)
+        defer hexnpu_tok.grammar_vocab_close(move gv)
+        let gs = hexnpu_tok.grammar_session_json_schema(gv, r#"{"type":"object"}"#)?
+        let .Some(hdr) = hexnpu_ir.parse_hex2_header([0u8; 168]) else {
+            hexnpu_tok.grammar_session_close(move gs)
+            assert false
+            return
+        }
+        hdr.dim = 128
+        hdr.vocab_size = 384
+        // Only channel zero contributes. Both JSON rows score below every invalid row.
+        let hidden = [0.0f32; 128]
+        hidden[0] = 1.0
+        let weights = Vec.filled(384 * 128, 10u8)
+        weights[352 * 128] = 1
+        weights[352 * 128 + 4] = 2
+        let vocab = CompiledVocab { hdr, b8: weights, s8: [], emb: [], gguf_src: Vec.new_linear(), hex2_src: Vec.new_linear() }
+        let sk = sketch_lm_init_scratch(128, 384, 256, Vec.filled(384 * 32, 0), Vec.filled(384, 0.0), Vec.filled(384, 1.0))
+        assert compiled_vocab_sketch_topk(vocab, mut sk, hidden) == 256
+        assert hexnpu_tok.grammar_mask_candidates(gs, sk.top_pairs).is_empty()
+        let assets = lm_assets_from_compiled(move vocab, move sk, exact_lm_scratch_new(128, 384))
+        let sampler = Shared.new_mutex(sampler_new(SamplerParams { repeat_last_n: 8, repeat_penalty: 1.2, ..default_greedy_params() }))
+        defer Shared.release_mutex(move sampler)
+        provide {
+            PureSamplerLayer(sampler.share()), GrammarMaskSamplerLayer(Shared.new_mutex(move gs)),
+            Sketch2BitLmHead(Shared.new_mutex(move assets)),
+        } {
+            assert LmHeadService.select_next(hidden)? == 353
+        }
+        Shared.with_mutex(sampler) { s => assert s.ring_len == 1 && s.ring[0] == 353 }
+    }
 }
 
 test "grammar singleton updates history without consuming a random draw" {

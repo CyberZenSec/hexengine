@@ -305,6 +305,11 @@ test "automatic backend KV recommendation applies only to auto without explicit 
         let explicit = o.clone()
         auto_backend(mut explicit)
         assert explicit.kv == .Q8_0
+        std.sys.Fs.write("/hybrid.gguf", hub_gguf("lfm2", 30, 1))?
+        let .Ok(h) = parse_run(["--backend=auto", "--ctx=16384", "--model=/hybrid.gguf"]) else { assert false; return }
+        let hybrid = h.clone()
+        auto_backend(mut hybrid)
+        assert hybrid.backend == .Npu && hybrid.kv == .Q4_0
     }
 }
 

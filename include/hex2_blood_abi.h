@@ -103,7 +103,11 @@ typedef struct Hex2ExtHdr {
     float final_logit_softcap;
     uint32_t cross_kv_heads;
     float enc_rope_theta;
-    uint32_t pad[5];
+    uint32_t shortconv_l_cache;
+    uint32_t sram_rope_freq_swa_off;
+    float attn_logit_softcap;
+    uint32_t n_conv_layers;
+    uint32_t pad;
 } Hex2ExtHdr;
 _Static_assert(sizeof(Hex2ExtHdr) == 128, "Hex2ExtHdr: size");
 _Static_assert(_Alignof(Hex2ExtHdr) == 4, "Hex2ExtHdr: align");
@@ -134,7 +138,11 @@ _Static_assert(offsetof(Hex2ExtHdr, output_multiplier) == 92, "Hex2ExtHdr.output
 _Static_assert(offsetof(Hex2ExtHdr, final_logit_softcap) == 96, "Hex2ExtHdr.final_logit_softcap: offset");
 _Static_assert(offsetof(Hex2ExtHdr, cross_kv_heads) == 100, "Hex2ExtHdr.cross_kv_heads: offset");
 _Static_assert(offsetof(Hex2ExtHdr, enc_rope_theta) == 104, "Hex2ExtHdr.enc_rope_theta: offset");
-_Static_assert(offsetof(Hex2ExtHdr, pad) == 108, "Hex2ExtHdr.pad: offset");
+_Static_assert(offsetof(Hex2ExtHdr, shortconv_l_cache) == 108, "Hex2ExtHdr.shortconv_l_cache: offset");
+_Static_assert(offsetof(Hex2ExtHdr, sram_rope_freq_swa_off) == 112, "Hex2ExtHdr.sram_rope_freq_swa_off: offset");
+_Static_assert(offsetof(Hex2ExtHdr, attn_logit_softcap) == 116, "Hex2ExtHdr.attn_logit_softcap: offset");
+_Static_assert(offsetof(Hex2ExtHdr, n_conv_layers) == 120, "Hex2ExtHdr.n_conv_layers: offset");
+_Static_assert(offsetof(Hex2ExtHdr, pad) == 124, "Hex2ExtHdr.pad: offset");
 
 typedef struct Hex2ExpertLoc {
     uint32_t gate_arena;
@@ -279,6 +287,40 @@ _Static_assert(sizeof(Hex2SeqTable) == 512, "Hex2SeqTable: size");
 _Static_assert(_Alignof(Hex2SeqTable) == 4, "Hex2SeqTable: align");
 _Static_assert(offsetof(Hex2SeqTable, kv_base) == 0, "Hex2SeqTable.kv_base: offset");
 _Static_assert(offsetof(Hex2SeqTable, kv_pos) == 256, "Hex2SeqTable.kv_pos: offset");
+
+typedef struct Hex2ConvCtrl {
+    uint32_t magic;
+    uint32_t active_slot;
+    uint32_t action;
+    uint32_t aux_slot;
+    uint32_t pad[12];
+    uint8_t row_slot[64];
+} Hex2ConvCtrl;
+_Static_assert(sizeof(Hex2ConvCtrl) == 128, "Hex2ConvCtrl: size");
+_Static_assert(_Alignof(Hex2ConvCtrl) == 4, "Hex2ConvCtrl: align");
+_Static_assert(offsetof(Hex2ConvCtrl, magic) == 0, "Hex2ConvCtrl.magic: offset");
+_Static_assert(offsetof(Hex2ConvCtrl, active_slot) == 4, "Hex2ConvCtrl.active_slot: offset");
+_Static_assert(offsetof(Hex2ConvCtrl, action) == 8, "Hex2ConvCtrl.action: offset");
+_Static_assert(offsetof(Hex2ConvCtrl, aux_slot) == 12, "Hex2ConvCtrl.aux_slot: offset");
+_Static_assert(offsetof(Hex2ConvCtrl, pad) == 16, "Hex2ConvCtrl.pad: offset");
+_Static_assert(offsetof(Hex2ConvCtrl, row_slot) == 64, "Hex2ConvCtrl.row_slot: offset");
+
+typedef struct Hex2ConvTable {
+    int32_t fd;
+    uint32_t bytes;
+    uint32_t n_slots;
+    uint32_t n_conv_layers;
+    uint32_t d_conv;
+    uint32_t dim;
+} Hex2ConvTable;
+_Static_assert(sizeof(Hex2ConvTable) == 24, "Hex2ConvTable: size");
+_Static_assert(_Alignof(Hex2ConvTable) == 4, "Hex2ConvTable: align");
+_Static_assert(offsetof(Hex2ConvTable, fd) == 0, "Hex2ConvTable.fd: offset");
+_Static_assert(offsetof(Hex2ConvTable, bytes) == 4, "Hex2ConvTable.bytes: offset");
+_Static_assert(offsetof(Hex2ConvTable, n_slots) == 8, "Hex2ConvTable.n_slots: offset");
+_Static_assert(offsetof(Hex2ConvTable, n_conv_layers) == 12, "Hex2ConvTable.n_conv_layers: offset");
+_Static_assert(offsetof(Hex2ConvTable, d_conv) == 16, "Hex2ConvTable.d_conv: offset");
+_Static_assert(offsetof(Hex2ConvTable, dim) == 20, "Hex2ConvTable.dim: offset");
 
 typedef struct Hex2OpProfile {
     uint32_t magic;

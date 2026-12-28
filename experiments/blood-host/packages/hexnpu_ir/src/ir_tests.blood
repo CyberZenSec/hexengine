@@ -42,6 +42,8 @@ pub enum IrCheckAction {
 priv enum IrCheckModel {
     Clean, Vtcm, UnbalancedSync, Dma, Arena, UnknownFlag, BadSource, BadDest, InplaceExport, GpuMode,
     Hmx { target: IrTarget, fwht: bool },
+    ConvGpu, ConvFlag, ConvZero, ConvWidth, ConvMismatch, ConvSmall, ConvLarge, ConvLayer, ConvDup,
+    ConvAlign, ConvRange, ConvStage, ConvQ, ConvTaps, ConvGap,
 }
 
 impl verify.Named<IrCheckAction> for IrCheckModel {
@@ -87,8 +89,40 @@ impl verify.Model<IrCheckState, IrCheckAction> for IrCheckModel {
             .SwiGlu { layer: 0, flags: 0, n: 64 },
         ]
         if m != .UnbalancedSync { ops.push(.CpuAdd { layer: 0, flags: HEX2_SLOT_X << 4u16, n: 2048 }) }
+        let dim = match m {
+            .ConvZero => 0u32
+            .ConvWidth => 2049u32
+            _ => 2048u32
+        }
+        let ffn = if m == .ConvQ { 2048u32 } else { 8192u32 }
+        if m == .ConvGpu { target = .AdrenoGpu }
+        if m == .ConvStage || m == .ConvQ {
+            caps.vtcm_bytes = estimate_vtcm_peak(sram, dim, ffn) + (if m == .ConvQ { 16384u64 } else { 0u64 })
+        }
+        if !hmx {
+            ops.push(.ShortConv {
+                layer: if m == .ConvLayer { 128 } else { 0 },
+                flags: if m == .ConvFlag { 2 } else { HEX2_SC_NO_WRITE },
+                dim: if m == .ConvMismatch { 1024 } else { dim },
+                l_cache: match m {
+                    .ConvSmall => 1
+                    .ConvLarge => 9
+                    _ => 3
+                },
+                conv_w_off: match m {
+                    .ConvAlign => 1
+                    .ConvRange => 262016
+                    _ => 128
+                },
+            })
+            if m is .ConvDup | .ConvTaps | .ConvGap {
+                let layer: u16 = if m == .ConvDup { 0 } else if m == .ConvGap { 2 } else { 1 }
+                ops.push(.ShortConv { layer, flags: 0, dim,
+                    l_cache: if m == .ConvTaps { 7 } else { 3 }, conv_w_off: 128 })
+            }
+        }
         ops.push(.Halt { layer: 0 })
-        let ok = verify_npu_ir_for(target, ops, caps, arenas, sram, 2048, 8192).is_ok()
+        let ok = verify_npu_ir_for(target, ops, caps, arenas, sram, dim, ffn).is_ok()
         .Some(IrCheckState { verified: true, accepted: ok })
     }
 
@@ -101,6 +135,8 @@ impl verify.Model<IrCheckState, IrCheckAction> for IrCheckModel {
 
 test "verify: typed NpuOp IR verifier proves valid programs + verify.breaks catches VTCM/sync/OOB mutants" {
     let cases: Vec<IrCheckModel> = [
+        .ConvGpu, .ConvFlag, .ConvZero, .ConvWidth, .ConvMismatch, .ConvSmall, .ConvLarge, .ConvLayer,
+        .ConvDup, .ConvAlign, .ConvRange, .ConvStage, .ConvQ, .ConvTaps, .ConvGap,
         .Clean, .Vtcm, .UnbalancedSync, .Dma, .Arena, .UnknownFlag, .BadSource, .BadDest, .InplaceExport, .GpuMode,
     ]
     for target in [IrTarget.CdspV81, .CdspV79, .CdspV73, .AdrenoGpu] {
@@ -241,4 +277,22 @@ test "verify: M4.0 typed domain errors (GgufError, SchemaError, SessionError, Pr
     assert session_error_http_status(SessionError.ServeDied) == 503u16
     assert prefill_error_http_status(PrefillError.EmptyPrompt) == 400u16
     assert prefill_error_http_status(PrefillError.PartialFailure { completed: 2u32, total: 5u32 }) == 503u16
+}
+
+test "ShortConv round-trips all tap widths on each Hexagon target" {
+    for target in [IrTarget.CdspV81, .CdspV79, .CdspV73] {
+        let caps = snapdragon_x2_elite_caps()
+        if target != .CdspV81 { caps.vtcm_bytes = 4194304 }
+        for taps in 2..=8u32 {
+            let op = NpuOp.ShortConv { layer: 0, dim: 2048, l_cache: taps, flags: HEX2_SC_NO_WRITE, conv_w_off: 128 }
+            let inst = lower_npu_op(op)
+            assert inst.op == 12 && lift_vm_inst(inst) == op
+            assert verify_npu_ir_for(target, [op], caps, [], 1048576, 2048, 10752).is_ok()
+        }
+    }
+    let contract = block_contract_for_arch("lfm2")
+    assert contract.supports_backend(true) && !contract.supports_backend(false)
+    assert contract.rope_neox && contract.required_caps == (BCAP_QK_NORM | BCAP_SHORTCONV)
+    let recipe = contract.family.recipe(8192, 1, .Tuned)
+    assert recipe.runnable_chat && recipe.name == "lfm2-tuned"
 }

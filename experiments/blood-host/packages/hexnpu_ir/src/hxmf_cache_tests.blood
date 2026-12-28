@@ -67,7 +67,7 @@ priv fn make_sample_hxmf_manifest(exp: HxmfExpectedKey) -> HxmfV2Manifest {
         req_cpu_r: exp.req_cpu_r,
         cpu_r_explicit: if exp.cpu_r_explicit { 1u32 } else { 0u32 },
         cpu_r: 3584u32,
-        kv_fmt_flag: exp.kv_fmt_flag,
+        kv_fmt_flag: exp.kv_fmt_flag, n_conv_layers: exp.n_conv_layers, shortconv_l_cache: exp.shortconv_l_cache,
         policy_id: exp.policy_id,
         mixed_tensors: 32u32,
         mixed_saved_bytes: 169345024u64,
@@ -251,5 +251,17 @@ test "verify: M4c HxmfV2Manifest bind.Pack round-trip, decode faults, and valida
             j += 1u64
         }
         i += 1u64
+    }
+}
+
+test "HXMF hybrid cache keys bind the layer count and window size" {
+    let key = sample_hxmf_key()
+    let hybrid = HxmfExpectedKey { n_conv_layers: 22, shortconv_l_cache: 3, ..key.clone() }
+    let m = make_sample_hxmf_manifest(hybrid)
+    hxmf_manifest_validate(m, hybrid)?
+    for changed in [key, HxmfExpectedKey { shortconv_l_cache: 7, ..hybrid.clone() },
+        HxmfExpectedKey { n_conv_layers: 21, ..hybrid.clone() }] {
+        assert hxmf_cache_key(changed) != hxmf_cache_key(hybrid)
+        assert (try hxmf_manifest_validate(m, changed)) is .Err(.ConfigMismatch)
     }
 }

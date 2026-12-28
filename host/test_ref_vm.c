@@ -912,11 +912,65 @@ static int run_cli(int argc, char **argv) {
     return rc;
 }
 
+static void test_shortconv(void) {
+    enum { D = 64 };
+    const uint32_t rows[] = {1, 2, 5, 64}, starts[] = {0, 1, 2, 7};
+    float x[71 * D], y[64 * D], w[8 * D], proj[3 * D * D] = {0};
+    for (uint32_t i = 0; i < 71 * D; ++i) x[i] = (float)((int)(i % 17) - 8) / 16.0f;
+    for (uint32_t i = 0; i < 8 * D; ++i) w[i] = (float)(i + 1) / 512.0f;
+    /* Exact Q4_0 diagonal projections with distinct B, C and X scales. */
+    for (uint32_t i = 0; i < 3 * D; ++i) proj[i * D + i % D] = 7.0f * (float)(1U << (i / D));
+    buf_t sram = {0}, tiles = {0}, vocab = {0};
+    buf_append(&sram, w, sizeof(w), 128);
+    uint32_t tb;
+    const uint64_t off = pack_tile_q4_0(&tiles, 3 * D, D, proj, NULL, &tb);
+    for (uint32_t taps = 2; taps <= 8; ++taps) {
+        hex2_header_t h = { .magic = HEX2_MAGIC, .version = HEX2_VERSION, .n_layers = 1, .dim = D,
+            .n_heads = 1, .n_kv_heads = 1, .head_dim = D, .max_seq = 128, .n_instructions = 3 };
+        hex2_ext_hdr_t ext = { .magic = HEX2_EXT_MAGIC, .size = 128, .shortconv_l_cache = taps, .n_conv_layers = 1 };
+        hex2_vm_inst_t prog[] = {
+            mk_inst(HEX2_OP_MATMUL, 0, HEX2_W4G32_Q4_0, HEX2_SLOT_Q << 4, 3 * D, D, off, tb, 0, 0),
+            mk_inst(HEX2_OP_SHORTCONV, 0, 0, 0, D, taps, 0, 0, 0, 0),
+            mk_inst(HEX2_OP_MATMUL, 0, HEX2_W4G32_Q4_0, HEX2_SLOT_XNORM | HEX2_MM_ADD_TO_DST, D, D, off, tb, 0, 0),
+        };
+        size_t size;
+        uint8_t *image = build_hex2_blob(&h, &ext, prog, 3, NULL, &sram, &tiles, &vocab, &size);
+        hex2_ref_vm_t *vm = hex2_ref_vm_open_mem(image, size, 0, HEX2_KV_Q8_0);
+        assert(vm);
+        for (unsigned a = 0; a < 4; ++a) for (unsigned b = 0; b < 4; ++b) {
+            const uint32_t pos = starts[a], m = rows[b];
+            if (pos) assert(!hex2_ref_vm_step(vm, x, y, pos, 0));
+            for (int probe = 1; probe >= 0; --probe) {
+                prog[1].flags = probe ? HEX2_SC_NO_WRITE : 0;
+                memcpy(image + h.manifest_off, prog, sizeof(prog));
+                assert(!hex2_ref_vm_step(vm, x + pos * D, y, m, pos));
+                for (uint32_t r = 0; r < m; ++r) for (uint32_t c = 0; c < D; ++c) {
+                    float sum = 0.0f;
+                    for (uint32_t j = 0; j < taps; ++j) {
+                        const int t = (int)(pos + r + j + 1) - (int)taps;
+                        if (t < 0) continue;
+                        const float z = x[t * D + c];
+                        sum += (7 * z) * (28 * z) * w[j * D + c];
+                    }
+                    const float cur = x[(pos + r) * D + c];
+                    assert(fabsf(y[r * D + c] - (cur + 7 * (14 * cur * sum))) < 1e-3f);
+                }
+            }
+        }
+        hex2_ref_vm_close(vm);
+        free(image);
+    }
+    free(sram.data);
+    free(tiles.data);
+    puts("ShortConv: 2..8 taps, 4 lengths, 4 prefix positions, no-write and commit passed");
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) return run_cli(argc, argv);
     test_fp16();
     test_all_5_tile_formats();
     test_dense_kv_q8_vs_q4();
+    test_shortconv();
     test_moe_router_and_experts();
     test_asr_conformer_and_cross_attn();
     printf("ALL hex2_ref_vm self-tests PASSED.\n");

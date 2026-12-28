@@ -107,6 +107,7 @@ typedef enum {
     HEX2_OP_REL_POS_ATTN = 9, /* Bidirectional Transformer-XL relative-position MHSA (enc_head_dim % 32 == 0) */
     HEX2_OP_CONV_DW     = 10, /* 1D depthwise conv over [T x D] with folded BN (aux0 = w[k x D], aux1 = b[D]) */
     HEX2_OP_CROSS_ATTN  = 11, /* bit0 WRITE_KV: encoder writes cross_kv[layer]; bit0=0: decoder cross-attn */
+    HEX2_OP_SHORTCONV   = 12, /* layer=conv index, n=dim, k=taps, aux0=tap-major SRAM offset */
 } hex2_vm_op_t;
 
 /* RMSNORM / LayerNorm flags */
@@ -156,6 +157,14 @@ typedef enum {
 #define HEX2_ACT_RELU        2U
 
 /* ATTENTION flags */
+#define HEX2_SC_NO_WRITE (1U << 0)
+#define HEX2_CONV_CTRL_MAGIC 0x564E4348U
+#define HEX2_CONV_ACT_RW 0U
+#define HEX2_CONV_ACT_SNAP 1U
+#define HEX2_CONV_ACT_RESTORE 2U
+#define HEX2_CONV_ACT_ZERO 3U
+#define HEX2_CONV_ACT_ZERO_SNAP 4U
+
 #define HEX2_ATT_NEOX       (1U << 0)  /* rotate pairs (i, i + rope_dim/2) instead of (2i, 2i+1) */
 #define HEX2_ATT_QK_NORM    (1U << 1)  /* per-head RMSNorm on q (gamma aux0) and k (gamma aux1) before RoPE */
 #define HEX2_ATT_NO_ROPE    (1U << 2)  /* skip RoPE (ASR decoder with additive sinusoidal/learned pos emb) */
@@ -228,10 +237,12 @@ typedef Hex2VmInst hex2_vm_inst_t;
 #define HEX2_WORK_ROWS_BYTES (2U * 1024U * 1024U)
 #define HEX2_WORK_STEP_OFF    0U                  /* hex2_step_desc_t */
 #define HEX2_WORK_SEQ_OFF     128U                /* hex2_seq_table_t (512 B, when HEX2_STEP_MULTI_SEQ) */
+#define HEX2_WORK_CONV_CTRL_OFF 640U
 #define HEX2_WORK_OP_PROF_OFF 1024U               /* hex2_op_profile_t (inside [0..4096) step page & VTCM ctx->step) */
 #define HEX2_WORK_MBOX_OFF    4096U               /* hex2_mbox_t */
 #define HEX2_WORK_ARENA_OFF 8192U                 /* hex2_arena_table_t */
 #define HEX2_WORK_KV_TABLE_OFF 12288U             /* hex2_kv_table_t */
+#define HEX2_WORK_CONV_TABLE_OFF 16384U
 #define HEX2_WORK_TAP_OFF   (64U * 1024U)         /* 3-layer hidden-state tap [3][M][dim] FP32 */
 #define HEX2_WORK_TAP_BYTES (960U * 1024U)        /* 64 KiB .. 1 MiB (0 extra workspace RAM) */
 #define HEX2_WORK_IN_OFF    (1U * 1024U * 1024U)  /* FP32 input hidden [M x dim] */
@@ -310,6 +321,13 @@ static inline hex2_kv_t hex2_kv_view(void *base, uint32_t rows, uint32_t dim) {
 
 /* A row uses kv_pos for RoPE and writes to physical row kv_base + kv_pos. */
 typedef Hex2SeqTable hex2_seq_table_t;
+typedef Hex2ConvCtrl hex2_conv_ctrl_t;
+typedef Hex2ConvTable hex2_conv_table_t;
+_Static_assert(sizeof(hex2_conv_ctrl_t) == 128U && sizeof(hex2_conv_table_t) == 24U, "conv ABI");
+_Static_assert(HEX2_WORK_SEQ_OFF + sizeof(hex2_seq_table_t) <= HEX2_WORK_CONV_CTRL_OFF &&
+               HEX2_WORK_CONV_CTRL_OFF + sizeof(hex2_conv_ctrl_t) <= HEX2_WORK_OP_PROF_OFF, "conv control overlap");
+_Static_assert(HEX2_WORK_KV_TABLE_OFF + sizeof(hex2_kv_table_t) <= HEX2_WORK_CONV_TABLE_OFF &&
+               HEX2_WORK_CONV_TABLE_OFF + sizeof(hex2_conv_table_t) <= HEX2_WORK_TAP_OFF, "conv table overlap");
 
 #define HEX2_OP_PROF_MAGIC          0x504F3248U /* "H2OP" */
 #define HEX2_OP_PROF_OPS            16U         /* [0..11]=hex2_vm_op_t, 12=QUANT, 13=PF_OUT, 14=SYNC_WAIT, 15=OTHER */

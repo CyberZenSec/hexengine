@@ -210,10 +210,67 @@ priv fn decision_plan(
     DecisionPlan { mode: .CanonicalKey, groups, keys }
 }
 
+priv fn native_plan(
+    tok: hexnpu_tok.BpeTokenizer, q: DecisionQuestion, labels: [str],
+) -> DecisionPlan fails { hexnpu_ir.DecisionError } {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let keys: Vec<str> = []
+    match q.kind {
+        .Choice { .. } => {
+            if labels.len() > alphabet.len() { fail .TooManyOptions }
+            for i in 0..labels.len() { keys.push(alphabet[i..i + 1].clone()) }
+        }
+        .Score { .. } => {
+            if labels.len() > 10 { fail .InvalidScale }
+            for i in 0..labels.len() { keys.push("$i") }
+        }
+        .Noul => keys = ["yes", "no"]
+    }
+    let groups: Vec<Vec<u32>> = []
+    for key in keys {
+        let ids = hexnpu_tok.tokenizer_encode(tok, key, false)
+        if ids.len() != 1 || hexnpu_tok.tokenizer_decode(tok, ids, false) != key { fail .MultiTokenNotAllowed }
+        groups.push(ids)
+    }
+    DecisionPlan { mode: if q.kind is .Choice { .. } { .CanonicalKey } else { .SingleToken }, keys, groups }
+}
+
+priv fn native_prefix(state: str) -> str {
+    let text = "<|startoftext|><|im_start|>user\n"
+    if !state.is_empty() { text.push("$state\n\n\nQUESTION:\n") }
+    text
+}
+
+priv fn native_prompt(state: str, q: DecisionQuestion, labels: [str], keys: [str]) -> str {
+    let text = native_prefix(state)
+    text.push(q.text)
+    match q.kind {
+        .Choice { .. } => {
+            text.push("\n\nOptions:\n")
+            for i in 0..labels.len() {
+                if i != 0 { text.push("\n") }
+                text.push("${keys[i]} ${labels[i]}")
+            }
+            text.push("\n\nReply with the option code only.")
+        }
+        .Noul => text.push("\n\nReply with yes or no only.")
+        .Score { .. } => {
+            text.push("\n\n")
+            for i in 0..labels.len() { text.push("$i ${labels[i]}\n") }
+            text.push("\nReply with a single digit 0-${labels.len() - 1} only.")
+        }
+    }
+    text.push("<|im_end|>\n<|im_start|>assistant\n")
+    text
+}
+
 priv fn decision_prompt(
     tok: hexnpu_tok.BpeTokenizer, contract: hexnpu_ir.DecisionContract, state: str, q: DecisionQuestion,
     labels: Vec<str>, plan: DecisionPlan,
 ) -> Vec<u32> {
+    if contract.dialect == .NativeSystemOne {
+        return hexnpu_tok.tokenizer_encode(tok, native_prompt(state, q, labels, plan.keys), false)
+    }
     let system = "You are a precise classification engine. Reply with ONLY the single requested answer label and nothing else."
     let user = "Context:\n$state\n\nQuestion: ${q.text}\n"
     if plan.mode == .CanonicalKey {
@@ -306,6 +363,9 @@ priv struct DecisionWork {
     base: u32,
     cap: u64,
     ring: bool,
+    hybrid: bool = false,
+    checkpoint: hexnpu_ir.DecisionCheckpoint = hexnpu_ir.DecisionCheckpoint {},
+    command: hexnpu_ir.RingState = hexnpu_ir.RingState {},
     active: Vec<u32>,
     input: Vec<f32>,
     hidden: Vec<f32>,
@@ -331,8 +391,9 @@ priv fn decision_step(
             let result = try {
                 for (start, end) in spans {
                     if start == end { continue }
-                    hexnpu_cdsp.active_engine_prefill_slot(
-                        mut eng, work.active[..end], start, work.base, mut work.input, mut work.hidden,
+                    let command = work.command.chunk(start - reuse, end - reuse, work.active.len() - reuse)
+                    hexnpu_cdsp.active_engine_prefill_slot_conv(
+                        mut eng, work.active[..end], start, work.base, command, mut work.input, mut work.hidden,
                     ) catch { e => fail decision_device_error(false, e) }
                 }
                 decision_rows(eng.vocab, mut eng.sk, work.hidden, ids, policy, sequence, false)?
@@ -411,6 +472,18 @@ priv fn sequence_scores(
             let id = plan.groups[i][depth]
             if !ids.contains(id) { ids.push(id) }
         }
+        if work.hybrid {
+            // Each depth is its own active slot. Restoring into the child keeps
+            // the parent snapshot intact even for a one-token fork.
+            let slot = 2 + depth.to_u32()
+            if slot >= hexnpu_ir.HEX2_CONV_SLOTS { fail .Invalid("Decision branch exceeds convolution slots") }
+            if depth == 0 { work.command.active_slot = slot }
+            else {
+                work.command = hexnpu_ir.RingState {
+                    active_slot: slot, action: hexnpu_ir.HEX2_CONV_ACT_RESTORE, aux_slot: slot - 1,
+                }
+            }
+        }
         let rows = decision_step(mut engines, mut work, start, ids, step_policy, true)?
         if depth == 0 { mass = rows.mass; outside = rows.outside }
         for j in 0..ids.len() {
@@ -435,16 +508,21 @@ priv fn sequence_scores(
 }
 
 priv fn decision_pass(
-    mut rt: ServerRuntime, mut work: DecisionWork, contract: hexnpu_ir.DecisionContract,
-    req: DecisionRequest, q: DecisionQuestion, labels: Vec<str>, plan: DecisionPlan, reversed: bool,
+    mut rt: ServerRuntime, mut work: DecisionWork, move prompt: Vec<u32>,
+    req: DecisionRequest, q: DecisionQuestion, plan: DecisionPlan, reversed: bool,
 ) -> hexnpu_ir.DecisionResult
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } fails { DecisionFailure } {
     if work.ring { clear_all_kv_state(mut rt) }
-    let prompt = decision_prompt(rt.tok, contract, req.state, q, labels, plan)
-    let (reuse, next_active) = hexnpu_ir.decision_kv_transition(work.active, prompt, work.ring)
-    work.active = next_active
-    work.reused += reuse
-    if rt.prefix_cache_enabled && !work.ring {
+    let reuse = if work.hybrid {
+        let (n, command) = hexnpu_ir.decision_hybrid_transition(work.active, prompt, work.checkpoint)
+        work.command = command
+        if n == 0 { work.checkpoint.valid = false }
+        n
+    } else if work.ring { 0u64 } else { hexnpu_ir.common_token_prefix_len(work.active, prompt) }
+    let first = work.hybrid && work.active.len() == reuse
+    work.active = prompt
+    if !first { work.reused += reuse }
+    if rt.prefix_cache_enabled && !work.ring && !first {
         rt.prefix_lookups += 1
         if reuse > 0 { rt.prefix_hits += 1; rt.reused_tokens += reuse }
     }
@@ -462,9 +540,88 @@ priv fn decision_pass(
 priv fn decision_contract(rt: ServerRuntime) -> hexnpu_ir.DecisionContract needs { std.os.Libc } {
     let native = if (try std.os.mmap_ro(rt.gguf_path)) is .Ok(map) {
         defer hexnpu_cdsp.close_readmap_quiet(move map)
-        gguf.get_str(map.view_of(), "decision.protocol") == .Some("systemone")
+        hexnpu_cdsp.gguf_native_decision(map.view_of())
     } else { false }
     hexnpu_ir.resolve_decision_contract(rt.tok.arch, native)
+}
+
+priv struct PreparedDecision {
+    labels: Vec<str>,
+    plan: DecisionPlan,
+    prompt: Vec<u32>,
+    reverse: Vec<u32>,
+}
+
+priv fn prepare_decisions(
+    tok: hexnpu_tok.BpeTokenizer, req: DecisionRequest, contract: hexnpu_ir.DecisionContract, cap: u64,
+) -> std.NonEmptyVec<PreparedDecision> fails { DecisionFailure } {
+    let batch: Vec<PreparedDecision> = Vec.with_capacity(req.questions.len())
+    for q in req.questions {
+        let labels = hexnpu_ir.decision_kind_labels(q.kind) catch { e => fail decision_invalid(e) }
+        let plan = if contract.dialect == .NativeSystemOne {
+            let native = native_plan(tok, q, labels) catch { e => fail decision_invalid(e) }
+            if req.scoring != .Auto && req.scoring != native.mode {
+                fail .Invalid("Scoring mode conflicts with the native System One question type")
+            }
+            native
+        } else { decision_plan(tok, contract, labels, req.scoring) catch { e => fail decision_invalid(e) } }
+        let prompt = decision_prompt(tok, contract, req.state, q, labels, plan)
+        let reverse: Vec<u32> = if req.policy.debiased_order {
+            labels.reverse()
+            let ids = decision_prompt(tok, contract, req.state, q, labels, plan)
+            labels.reverse()
+            ids
+        } else { [] }
+        if prompt.is_empty() || prompt.len() > cap || reverse.len() > cap { fail .Invalid("Decision exceeds model context") }
+        batch.push(PreparedDecision { labels, plan, prompt, reverse })
+    }
+    let .Ok(prepared) = std.NonEmptyVec.from_vec(move batch) else { fail .Invalid("Empty decision batch") }
+    prepared
+}
+
+priv fn checkpoint_prefix(
+    tok: hexnpu_tok.BpeTokenizer, state: str, contract: hexnpu_ir.DecisionContract, batch: std.NonEmptyVec<PreparedDecision>,
+) -> Vec<u32> {
+    // Use the same state boundary for a single native question. This also
+    // keeps quantized prefill chunk boundaries identical to a batch.
+    let prefix = if contract.dialect == .NativeSystemOne && !state.is_empty() {
+        hexnpu_tok.tokenizer_encode(tok, native_prefix(state), false)
+    } else if batch.len() > 1 { batch.first().prompt.clone() } else { return [] }
+    let min_prompt_len = batch.first().prompt.len()
+    for item in batch.as_slice() {
+        min_prompt_len = std.num.min(min_prompt_len, item.prompt.len())
+        prefix.truncate(hexnpu_ir.common_token_prefix_len(prefix, item.prompt))
+        if !item.reverse.is_empty() {
+            min_prompt_len = std.num.min(min_prompt_len, item.reverse.len())
+            prefix.truncate(hexnpu_ir.common_token_prefix_len(prefix, item.reverse))
+        }
+    }
+    if min_prompt_len > 0 { prefix.truncate(min_prompt_len - 1) }
+    prefix
+}
+
+priv fn checkpoint_prefill(
+    mut engines: Vec<ChatEngine>, mut work: DecisionWork, move prefix: Vec<u32>,
+) needs { std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime } fails { DecisionFailure } {
+    if prefix.is_empty() { return }
+    let engine = engines.pop_linear() catch { _ => fail decision_device_error(false, .StepFailed(-5)) }
+    match move engine {
+        .Npu(eng) => {
+            let command = hexnpu_ir.RingState { action: hexnpu_ir.HEX2_CONV_ACT_ZERO_SNAP, aux_slot: 1 }
+            let result = try hexnpu_cdsp.active_engine_prefill_slot_conv(
+                mut eng, prefix, 0, work.base, command, mut work.input, mut work.hidden,
+            )
+            engines.push_linear(.Npu(move eng))
+            if result is .Err(e) { fail decision_device_error(false, e) }
+        }
+        .Gpu(eng) => {
+            engines.push_linear(.Gpu(move eng))
+            fail .Invalid("ShortConv requires the NPU backend")
+        }
+    }
+    work.checkpoint = hexnpu_ir.DecisionCheckpoint { prefix_len: prefix.len(), valid: true }
+    work.prefilled += prefix.len()
+    work.active = prefix
 }
 
 priv fn execute_decisions(
@@ -481,9 +638,9 @@ priv fn execute_decisions(
         e => fail .Backend(if e.backend == .Gpu { "gpu_error" } else { "npu_error" }, chat_open_message(e))
     }
     let contract = decision_contract(rt)
-    let (max_seq, dim, cpu_r, ring) = match rt.active_eng.view_linear()[0] {
-        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, false)
-        .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv)
+    let (max_seq, dim, cpu_r, ring, hybrid) = match rt.active_eng.view_linear()[0] {
+        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, false, eng.sess.has_conv)
+        .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv, false)
     }
     rt.slot_cap = compute_slot_cap(max_seq, rt.max_cc)
     let slot = rt.scheduler.admit(request_id) catch { _ => fail .Busy }
@@ -492,7 +649,7 @@ priv fn execute_decisions(
         rt.last_activity_ms = std.sys.Clock.now() / 1_000_000
     }
     let ns = request_namespace(rt, cpu_r, tenant)
-    let active: Vec<u32> = if !rt.prefix_cache_enabled || ring { [] }
+    let active: Vec<u32> = if !rt.prefix_cache_enabled || ring || hybrid { [] }
         else if rt.max_cc <= 1 && rt.active_namespace == ns.digest { std.mem.take(mut rt.active_kv_tokens) }
         else if rt.max_cc > 1 && rt.slot_namespaces[slot.index] == ns.digest { std.mem.take(mut rt.slot_kv_tokens[slot.index]) }
         else { [] }
@@ -505,19 +662,25 @@ priv fn execute_decisions(
         rt.eagle3 = .Some(move e3)
     }
     let work = DecisionWork {
-        base: slot.index.to_u32() * rt.slot_cap, cap: rt.slot_cap.to_u64(), ring, active,
+        base: slot.index.to_u32() * rt.slot_cap, cap: rt.slot_cap.to_u64(), ring, hybrid, active,
         input: Vec.filled(dim, 0.0f32), hidden: Vec.filled(dim, 0.0f32),
     }
+    let batch = prepare_decisions(rt.tok, req, contract, work.cap)?
+    if hybrid {
+        let prefix = checkpoint_prefix(rt.tok, req.state, contract, batch)
+        checkpoint_prefill(mut rt.active_eng, mut work, move prefix)?
+    }
     let decisions: Vec<DecisionEntry> = Vec.with_capacity(req.questions.len())
-    for q in req.questions {
-        let labels = hexnpu_ir.decision_kind_labels(q.kind) catch { e => fail decision_invalid(e) }
-        let plan = decision_plan(rt.tok, contract, labels, req.scoring) catch { e => fail decision_invalid(e) }
-        let result = decision_pass(mut rt, mut work, contract, req, q, labels, plan, false)?
+    let items = std.NonEmptyVec.into_vec(move batch)
+    for item in move items {
+        let q = req.questions[decisions.len()]
+        let PreparedDecision { labels, plan, prompt, reverse } = item
+        let result = decision_pass(mut rt, mut work, move prompt, req, q, plan, false)?
         if req.policy.debiased_order {
-            labels.reverse()
-            if plan.mode != .CanonicalKey { plan.groups.reverse() }
-            let other = decision_pass(mut rt, mut work, contract, req, q, labels, plan, true)?
-            labels.reverse()
+            if plan.mode != .CanonicalKey && !(contract.dialect == .NativeSystemOne && q.kind is .Score { .. }) {
+                plan.groups.reverse()
+            }
+            let other = decision_pass(mut rt, mut work, move reverse, req, q, plan, true)?
             let mass: Option<f64> = if result.z_mass is .Some(a) && other.z_mass is .Some(b) { .Some((a + b) * 0.5) } else { .None }
             let gpu = rt.backend == .Gpu
             result = hexnpu_ir.combine_debiased_probs(
@@ -526,7 +689,7 @@ priv fn execute_decisions(
         }
         decisions.push(decision_entry(q, move labels, plan.mode, move result))
     }
-    if ring { clear_all_kv_state(mut rt) } else { remember_prompt(mut rt, slot.index, ns, move work.active) }
+    if ring || hybrid { clear_all_kv_state(mut rt) } else { remember_prompt(mut rt, slot.index, ns, move work.active) }
     let dialect = match contract.dialect {
         .RawCompletion => "raw_completion"
         .ChatStructured => "chat_structured"

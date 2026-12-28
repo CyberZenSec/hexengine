@@ -88,3 +88,12 @@ test "ASR and embedding fit without dense KV, drafts and sparse models explain t
     assert evaluate_model_fit(fit_input("")).verdict == .InvalidModel
     assert evaluate_model_fit(ModelFitInput { file_bytes: 0, ..fit_input("llama") }).verdict == .InvalidModel
 }
+
+test "ShortConv needs Hexagon even when GPU fallback would be available for a dense model" {
+    let input = fit_input("lfm2")
+    input.npu_ready = false
+    assert evaluate_model_fit(input).recommended_backend == "npu"
+    input.npu_ready = true
+    input.ctx_len = 16384
+    assert evaluate_model_fit(input).verdict == .FitsNpu
+}

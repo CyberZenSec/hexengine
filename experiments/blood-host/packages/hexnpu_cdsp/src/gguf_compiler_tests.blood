@@ -504,3 +504,116 @@ test "shard index rejects duplicate tensors and truncated payloads" {
     let empty: Map<str, GgufTensorLoc> = Map.new()
     assert (try gguf_index_shard_bytes(0, bytes.view_of()[..bytes.len() - 1], mut empty)).is_err()
 }
+
+priv fn lfm_fixture(taps: u32, elem_type: u32, mixed: bool = false) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    w.push_str("GGUF")
+    w.push_u32_le(3)
+    let layers = if mixed { 3u32 } else { 2u32 }
+    w.push_u64_le(if mixed { 32u64 } else { 21u64 })
+    w.push_u64_le(8)
+    moe_test_string(mut w, "general.architecture")
+    w.push_u32_le(8)
+    moe_test_string(mut w, "lfm2")
+    for (key, value) in [("block_count", layers), ("embedding_length", 256u32),
+        ("attention.head_count", 4u32), ("feed_forward_length", 512u32), ("shortconv.l_cache", taps)] {
+        moe_test_string(mut w, "lfm2.$key")
+        w.push_u32_le(4)
+        w.push_u32_le(value)
+    }
+    moe_test_string(mut w, "lfm2.attention.head_count_kv")
+    w.push_u32_le(9)
+    w.push_u32_le(elem_type)
+    w.push_u64_le(layers.to_u64())
+    w.push_u32_le(0)
+    w.push_u32_le(2)
+    if mixed { w.push_u32_le(4) }
+    moe_test_string(mut w, "tokenizer.chat_templates")
+    w.push_u32_le(9)
+    w.push_u32_le(8)
+    w.push_u64_le(2)
+    moe_test_string(mut w, "chat")
+    moe_test_string(mut w, "systemone")
+    moe_test_tensor(mut w, mut data, "token_embd", [256, 64], 14, 0)
+    moe_test_tensor(mut w, mut data, "token_embd_norm", [256], 0, 0)
+    for l in 0..layers.to_u64() {
+        moe_test_tensor(mut w, mut data, "blk.$l.attn_norm", [256], 0, 0)
+        moe_test_tensor(mut w, mut data, "blk.$l.ffn_norm", [256], 0, 0)
+        moe_test_tensor(mut w, mut data, "blk.$l.ffn_gate", [256, 512], 12, 0)
+        moe_test_tensor(mut w, mut data, "blk.$l.ffn_up", [256, 512], 12, 0)
+        moe_test_tensor(mut w, mut data, "blk.$l.ffn_down", [512, 256], 14, 0)
+    }
+    moe_test_tensor(mut w, mut data, "blk.0.shortconv.in_proj", [256, 768], 12, 0)
+    moe_test_tensor(mut w, mut data, "blk.0.shortconv.out_proj", [256, 256], 12, 0)
+    let at = data.len()
+    moe_test_tensor(mut w, mut data, "blk.0.shortconv.conv", [taps.to_u64(), 256], 0, 0)
+    for i in 0..taps.to_u64() * 256 {
+        put_u32_le(mut data.slice_mut(at, data.len()), i * 4, std.f32.to_bits(i.to_f32()))
+    }
+    for l in 1..layers.to_u64() {
+        let width = if l == 1 { 128u64 } else { 256u64 }
+        for role in ["attn_q", "attn_output"] { moe_test_tensor(mut w, mut data, "blk.$l.$role", [256, 256], 12, 0) }
+        for role in ["attn_k", "attn_v"] { moe_test_tensor(mut w, mut data, "blk.$l.$role", [256, width], 12, 0) }
+        for role in ["attn_q_norm", "attn_k_norm"] { moe_test_tensor(mut w, mut data, "blk.$l.$role", [64], 0, 0) }
+    }
+    w.resize(align_up_u64(w.len(), 32), 0)
+    w.push_bytes(data)
+    w
+}
+
+test "LFM2 signed and unsigned layer maps, transposed taps, sparse KV, split decode and HMX prefill" {
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    let opts = CompileOptions { req_cpu_r: 256, cpu_r_explicit: true, ..dense_loop_options() }
+    for (taps, ty) in [(3u32, 5u32), (7u32, 4u32)] {
+        let bytes = lfm_fixture(taps, ty)
+        assert gguf_native_decision(bytes)
+        let plan = plan_dense_gguf(bytes, caps, opts)?
+        assert plan.layout.n_conv_layers == 1 && plan.layout.n_attn_layers == 1 && plan.hdr.n_kv_heads == 2
+        assert plan.hdr.ext_off == 192 && plan.output.file_off == plan.emb.file_off
+        assert plan.hdr.n_instructions == 26 && plan.hdr.pf_n_instructions == 24
+        assert plan.fit is .PureNpu { kv_bytes, .. } && kv_bytes == hexnpu_ir.estimate_kv_bytes(1, 128, 128, 8)
+        let (indices, offsets) = kv_layer_locations(plan.layout, 2, 1, 4096)
+        assert indices[0] == std.u32.MAX && indices[1] == 0 && offsets[1] == 0
+        let off = plan.sram.layers[0].conv_w_off
+        assert off % 128 == 0 && off > 0
+        for j in 0..taps.to_u64() {
+            for c in 0..256u64 {
+                let bits = read_u32_le(plan.sram.bytes, off.to_u64() + (j * 256 + c) * 4)
+                assert std.f32.from_bits(bits) == (c * taps.to_u64() + j).to_f32()
+            }
+        }
+        for (start, len) in [(0u64, 26u32), (26u64, 24u32)] {
+            let .Some(prog) = hexnpu_ir.parse_hex2_vm_insts(plan.manifest[start * 40..], len) else { assert false; return }
+            assert prog[1].n == 768 && prog[1].flags == (hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_Q << 4))
+            assert hexnpu_ir.lift_vm_inst(prog[2]) == .ShortConv { layer: 0, flags: 0, dim: 256, l_cache: taps, conv_w_off: off }
+            assert prog[3].flags == (hexnpu_ir.HEX2_SLOT_XNORM | hexnpu_ir.HEX2_MM_ADD_TO_DST)
+            let attn = prog[if start == 0 { 15u64 } else { 14u64 }]
+            assert attn.op == hexnpu_ir.HEX2_OP_ATTENTION && attn.layer == 1 && attn.aux0 > off && attn.aux1 > off
+            assert attn.flags == (hexnpu_ir.HEX2_ATT_NEOX | hexnpu_ir.HEX2_ATT_QK_NORM)
+        }
+    }
+    for taps in [1u32, 9] {
+        assert (try plan_dense_gguf(lfm_fixture(taps, 4), caps, opts)) is .Err(NpuError.GgufFailed(-32))
+    }
+}
+
+test "LFM2 attention instructions use each positive KV width within the maximum allocation" {
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    caps.vtcm_bytes = 4194304
+    let plan = plan_dense_gguf(lfm_fixture(7, 4, true), caps, dense_loop_options())?
+    assert plan.hdr.n_kv_heads == 4 && plan.layout.layer_kv_heads == [0u32, 2, 4]
+    let .Some(prog) = hexnpu_ir.parse_hex2_vm_insts(plan.manifest, plan.hdr.n_instructions) else { assert false; return }
+    let widths: Vec<u32> = []
+    for op in prog { if op.op == hexnpu_ir.HEX2_OP_ATTENTION { widths.push(op.k) } }
+    assert widths == [128u32, 256]
+}
+
+test "LFM2 tuned recipe uses portable weights on small VTCM targets" {
+    let base = CompileOptions { recipe_mode: .Tuned, ..dense_loop_options() }
+    let tuned = base.for_arch("lfm2")
+    let profile = hexnpu_ir.snapdragon_x2_elite_profile()
+    assert compile_opts_effective_policy(profile_options(tuned, profile)).use_hmx
+    profile.caps.vtcm_bytes = 4194304
+    assert !compile_opts_effective_policy(profile_options(tuned, profile)).use_hmx
+}

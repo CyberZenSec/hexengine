@@ -285,3 +285,40 @@ pub fn decision_kv_transition(active_kv: [u32], next_prompt: [u32], ring_kv: boo
     let reuse = if ring_kv { 0u64 } else { common_token_prefix_len(active_kv, next_prompt) }
     (reuse, std.slice.to_vec(next_prompt))
 }
+
+// A command describes one logical span. The first chunk prepares its history
+// and the last chunk publishes a snapshot, even for a one-token span.
+@derive(Copy, Eq, std.Show)
+pub struct RingState {
+    pub active_slot: u32 = 0,
+    pub action: u32 = HEX2_CONV_ACT_RW,
+    pub aux_slot: u32 = 0,
+}
+
+pub fn RingState.chunk(r: RingState, start: u64, end: u64, total: u64) -> RingState {
+    let first = start == 0
+    let last = end == total
+    let action = if r.action == HEX2_CONV_ACT_ZERO_SNAP {
+        if first && last { r.action } else if first { HEX2_CONV_ACT_ZERO }
+        else if last { HEX2_CONV_ACT_SNAP } else { HEX2_CONV_ACT_RW }
+    } else if (r.action == HEX2_CONV_ACT_SNAP && last) || (r.action != HEX2_CONV_ACT_SNAP && first) {
+        r.action
+    } else { HEX2_CONV_ACT_RW }
+    RingState { action, ..r }
+}
+
+@derive(Copy, Eq, std.Show)
+pub struct DecisionCheckpoint {
+    pub prefix_len: u64 = 0,
+    pub conv_slot: u32 = 1,
+    pub valid: bool = false,
+}
+
+// Only a matching pair of KV rows and a saved convolution window can be reused.
+pub fn decision_hybrid_transition(active: [u32], next: [u32], ckpt: DecisionCheckpoint) -> (u64, RingState) {
+    if ckpt.valid && ckpt.prefix_len > 0 && next.len() > ckpt.prefix_len &&
+       common_token_prefix_len(active, next) >= ckpt.prefix_len {
+        return (ckpt.prefix_len, RingState { action: HEX2_CONV_ACT_RESTORE, aux_slot: ckpt.conv_slot })
+    }
+    (0, RingState { action: HEX2_CONV_ACT_ZERO })
+}

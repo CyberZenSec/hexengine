@@ -1,12 +1,20 @@
 namespace hexnpu_cdsp
 
-// All supported targets have 8 MiB VTCM. The skel sizes its own HVX pool from QuRT.
-priv fn cdsp_chip_profile() -> hexnpu_ir.ChipProfile needs { std.sys.Fs } {
+// Preserve the dense estimator. For hybrid plans use the smaller VTCM
+// layout on devices where QuRT can grant just one 4 MiB page.
+priv fn cdsp_chip_profile(gguf_path: str = "") -> hexnpu_ir.ChipProfile needs { std.sys.Fs, std.os.Libc } {
     let profile = hexnpu_ir.snapdragon_x2_elite_profile()
     let soc_id = std.sys.Fs.read_text("/sys/devices/soc0/soc_id") ?? ""
     let chip = std.sys.Fs.read_text("/sys/devices/soc0/chip_id") ?? ""
     let machine = std.sys.Fs.read_text("/sys/devices/soc0/machine") ?? ""
-    match hexnpu_ir.classify_soc_sku(soc_id, chip, machine) {
+    let sku = hexnpu_ir.classify_soc_sku(soc_id, chip, machine)
+    if !gguf_path.is_empty() && (sku is .Snapdragon8EliteV79 | .X1EliteV73) {
+        if (try std.os.mmap_ro(gguf_path)) is .Ok(map) {
+            defer close_readmap_quiet(move map)
+            if gguf.get_str(map.view_of(), "general.architecture") == .Some("lfm2") { profile.caps.vtcm_bytes = 4194304 }
+        }
+    }
+    match sku {
         .Snapdragon8EliteV79 => {
             profile.name = "Snapdragon 8 Elite (${chip.trim()}, Hexagon v79 + Oryon Gen-2)"
             profile.caps.host_ram_bytes = 11u64 << 30 // Usable RAM on the 12 GiB Pad 3.
@@ -158,8 +166,8 @@ pub fn active_engine_open(
         process_cdsp_release(move proc_guard)
         fail e
     }}
-    let profile = cdsp_chip_profile()
-    let bundle = try { load_or_compile_gguf_bundle(gguf_path, cache_root, profile, opts, 256u64, true)? } catch { e => {
+    let profile = cdsp_chip_profile(gguf_path)
+    let bundle = try { load_or_compile_gguf_bundle(gguf_path, cache_root, profile, profile_options(opts, profile), 256u64, true)? } catch { e => {
         cdsp_slot_release(slot, move permit)
         process_cdsp_release(move proc_guard)
         fail e
@@ -221,7 +229,15 @@ pub struct SpecRunConfig {
     pub print_text: bool = false,
 }
 
+priv fn session_spec(cfg: SpecRunConfig, sess: CdspSession) -> SpecRunConfig {
+    // Speculative rejection rolls back KV only. Keep the ring on committed tokens.
+    let effective = cfg.clone()
+    if sess.has_conv { effective.mode = .None }
+    effective
+}
+
 pub fn active_engine_max_verify_m(eng: ActiveServerEngine) -> u32 {
+    if eng.sess.has_conv { return 1 }
     let dim = eng.vocab.hdr.dim.to_u64()
     let pf_cap = eng.sess.pf_cap
     let max_buf_m = ((hexnpu_ir.HEX2_WORK_OUT_OFF - hexnpu_ir.HEX2_WORK_IN_OFF) / (dim * 4u64)).to_u32()
@@ -395,6 +411,15 @@ pub fn active_engine_prefill_slot(
     mut step_in: [f32],
     mut step_out: [f32],
 ) needs { std.sys.Fs, std.sys.Clock, CdspHw } fails { NpuError } {
+    // A normal chat/C-ABI caller has no checkpoint for an arbitrary KV prefix.
+    let start = if eng.sess.has_conv { 0u64 } else { reuse_n }
+    active_engine_prefill_slot_conv(mut eng, prompt_ids, start, kv_base, hexnpu_ir.RingState {}, mut step_in, mut step_out)?
+}
+
+pub fn active_engine_prefill_slot_conv(
+    mut eng: ActiveServerEngine, prompt_ids: [u32], reuse_n: u64, kv_base: u32, ring: hexnpu_ir.RingState,
+    mut step_in: [f32], mut step_out: [f32],
+) needs { std.sys.Fs, std.sys.Clock, CdspHw } fails { NpuError } {
     if reuse_n > prompt_ids.len() { fail NpuError.StepFailed(-5) }
     if reuse_n == prompt_ids.len() { return }
     let dim = active_engine_dim(eng)
@@ -403,13 +428,13 @@ pub fn active_engine_prefill_slot(
         eng.cpu_r > 0, eng.pf_full, kv_base != 0, prompt_ids.len() - reuse_n)
     let vocab = eng.vocab
     with_server_workers(eng.workers, plan.helpers, mut eng.sess, mut eng.cm) { sh, ctrl, mut sess, mut cm =>
-        try { prefill_slot(mut sess, sh, mut cm, ctrl, vocab, plan, prompt_ids, reuse_n, kv_base, mut step_out)? }
+        try { prefill_slot(mut sess, sh, mut cm, ctrl, vocab, plan, prompt_ids, reuse_n, kv_base, ring, mut step_out)? }
     }?
 }
 
 priv fn prefill_slot(
     mut sess: CdspSession, sh: CostreamShared, mut cm: CostreamMain, ctrl: SoCWaveControl,
-    vocab: CompiledVocab, plan: PrefillPlan, prompt_ids: [u32], reuse_n: u64, kv_base: u32, mut step_out: [f32],
+    vocab: CompiledVocab, plan: PrefillPlan, prompt_ids: [u32], reuse_n: u64, kv_base: u32, ring: hexnpu_ir.RingState, mut step_out: [f32],
 ) needs { std.sys.Fs, std.sys.Clock, CdspHw } fails { NpuError } {
     let dim = vocab.hdr.dim.to_u64()
     let elements = std.num.min(plan.cap, prompt_ids.len() - reuse_n) * dim
@@ -426,6 +451,7 @@ priv fn prefill_slot(
             compiled_vocab_read_emb(vocab, prompt_ids[pos + k], mut input[k * dim..(k + 1) * dim])?
             positions[k] = (pos + k).to_u32()
         }
+        if sess.has_conv { sess.ring = ring.chunk(pos - reuse_n, pos + m - reuse_n, prompt_ids.len() - reuse_n) }
         let chunk = input[..m * dim]
         let flags = if m > 1 { hexnpu_ir.HEX2_STEP_PREFILL } else { 0u32 }
         let multi = flags | hexnpu_ir.HEX2_STEP_MULTI_SEQ
@@ -873,13 +899,14 @@ priv fn execute_live_session_hw(
     prompt: [u32],
     use_sketch: bool,
     verify_sketch: bool,
-    spec_cfg: SpecRunConfig,
+    requested: SpecRunConfig,
     cpu_r: u32,
     pf_full: bool,
     n_gen: u32,
 ) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.os.Libc, FastrpcShim, ArmOryonIsa } fails { NpuError } {
     let dim = hdr.dim.to_u64()
     let max_seq = sess.max_seq
+    let spec_cfg = session_spec(requested, sess)
     let opt_eagle3: Vec<Eagle3Drafter> = Vec.new()
     if spec_cfg.mode == hexnpu_ir.SpecMode.Eagle3 {
         let t_e30 = std.perf.now_ns()
@@ -1119,14 +1146,14 @@ pub fn run_live_npu_gguf(
 ) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, CdspHw } fails { NpuError } {
     let use_sketch = lm_mode != LmMode.Exact
     let verify_sketch = lm_mode == LmMode.SketchVerified
-    let opts = CompileOptions { need_exact_vocab: !use_sketch || verify_sketch, ..opts_in }
     let proc_guard = process_cdsp_acquire()?
     let slot_permit = try { cdsp_slot_acquire(slot)? } catch { e => {
         process_cdsp_release(move proc_guard)
         fail e
     }}
     let t_total0 = std.perf.now_ns()
-    let profile = cdsp_chip_profile()
+    let profile = cdsp_chip_profile(gguf_path)
+    let opts = CompileOptions { need_exact_vocab: !use_sketch || verify_sketch, ..profile_options(opts_in, profile) }
     let cache_root = resolve_hxmf_cache_root()
     let bundle = try { load_or_compile_gguf_bundle(gguf_path, cache_root, profile, opts, 256u64, use_sketch)? } catch { e => {
         cdsp_slot_release(slot, move slot_permit)
@@ -1186,8 +1213,10 @@ pub fn run_live_npu_gguf(
         exact_lm_scratch_new(128u64, 32u64)
     }
 
+    // The default Llama prompt includes ID 128000, beyond the d1 vocabulary.
+    let text = if sess.has_conv && prompt_text_override.is_empty() { "The capital of France is" } else { prompt_text_override }
     let (prompt_buf, tokenizer) = prepare_gguf_prompt(
-        gguf_path, prompt_override, prompt_text_override, vocab_size, spec_cfg,
+        gguf_path, prompt_override, text, vocab_size, spec_cfg,
     )
 
     let assets_s = std.sync.Shared.new_mutex(lm_assets_from_compiled(move vocab, move sk, move ex_scratch))

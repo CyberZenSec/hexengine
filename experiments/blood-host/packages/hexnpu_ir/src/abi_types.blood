@@ -33,6 +33,15 @@ pub const HEX2_OP_EXPERT_FFN: u16 = 8u16
 pub const HEX2_OP_REL_POS_ATTN: u16 = 9u16
 pub const HEX2_OP_CONV_DW: u16 = 10u16
 pub const HEX2_OP_CROSS_ATTN: u16 = 11u16
+pub const HEX2_OP_SHORTCONV: u16 = 12u16
+pub const HEX2_SC_NO_WRITE: u16 = 1u16
+pub const HEX2_CONV_CTRL_MAGIC: u32 = 0x564E4348u32
+pub const HEX2_CONV_ACT_RW: u32 = 0
+pub const HEX2_CONV_ACT_SNAP: u32 = 1
+pub const HEX2_CONV_ACT_RESTORE: u32 = 2
+pub const HEX2_CONV_ACT_ZERO: u32 = 3
+pub const HEX2_CONV_ACT_ZERO_SNAP: u32 = 4
+pub const HEX2_CONV_SLOTS: u32 = 18
 
 pub const HEX2_W4G32_Q4_0: u16 = 1u16
 pub const HEX2_W4G32_Q4_1: u16 = 2u16
@@ -197,6 +206,8 @@ pub fn kv_layer_bytes(rows: u32, kv_dim: u32, f: KvFmt) -> u32 {
 pub const HEX2_WORK_STEP_OFF: u64 = 0u64
 pub const HEX2_WORK_SEQ_OFF: u64 = 128u64
 pub const HEX2_WORK_SEQ_BYTES: u64 = 512u64
+pub const HEX2_WORK_CONV_CTRL_OFF: u64 = 640u64
+pub const HEX2_WORK_CONV_TABLE_OFF: u64 = 16384u64
 pub const HEX2_WORK_OP_PROF_OFF: u64 = 1024u64
 pub const HEX2_WORK_OP_PROF_BYTES: u64 = 1024u64
 pub const HEX2_OP_PROF_MAGIC: u32 = 0x504F3248u32
@@ -295,7 +306,11 @@ pub struct Hex2ExtHdr {
     pub final_logit_softcap: f32,
     pub cross_kv_heads: u32,
     pub enc_rope_theta: f32,
-    pub pad: [u32; 5],
+    pub shortconv_l_cache: u32,
+    pub sram_rope_freq_swa_off: u32,
+    pub attn_logit_softcap: f32,
+    pub n_conv_layers: u32,
+    pub pad: u32,
 }
 
 pub fn hex2_ext_hdr_empty() -> Hex2ExtHdr {
@@ -309,7 +324,7 @@ pub fn hex2_ext_hdr_empty() -> Hex2ExtHdr {
         vocab_emb_norm_w_off: 0u32, vocab_emb_norm_b_off: 0u32,
         sliding_window: 0u32, post_norm_eps: 0.0f32, output_multiplier: 0.0f32,
         final_logit_softcap: 0.0f32, cross_kv_heads: 0u32, enc_rope_theta: 0.0f32,
-        pad: [0u32; 5],
+        shortconv_l_cache: 0, sram_rope_freq_swa_off: 0, attn_logit_softcap: 0.0f32, n_conv_layers: 0, pad: 0,
     }
 }
 
@@ -404,6 +419,28 @@ pub struct Hex2StepDesc {
 pub struct Hex2SeqTable {
     pub kv_base: [u32; 64],
     pub kv_pos: [u32; 64],
+}
+
+@repr(C)
+@derive(std.Eq, abi.C)
+pub struct Hex2ConvCtrl {
+    pub magic: u32,
+    pub active_slot: u32,
+    pub action: u32,
+    pub aux_slot: u32,
+    pub pad: [u32; 12],
+    pub row_slot: [u8; 64],
+}
+
+@repr(C)
+@derive(Copy, std.Eq, abi.C)
+pub struct Hex2ConvTable {
+    pub fd: i32,
+    pub bytes: u32,
+    pub n_slots: u32,
+    pub n_conv_layers: u32,
+    pub d_conv: u32,
+    pub dim: u32,
 }
 
 // 4b. Hex2OpProfile (exact 1024-byte per-op / per-format roofline profile at HEX2_WORK_OP_PROF_OFF)
@@ -610,6 +647,8 @@ pub fn generate_c11_abi_header() -> str {
         abi.C.c_decl(Option<Hex2Mbox>.None),
         abi.C.c_decl(Option<Hex2StepDesc>.None),
         abi.C.c_decl(Option<Hex2SeqTable>.None),
+        abi.C.c_decl(Option<Hex2ConvCtrl>.None),
+        abi.C.c_decl(Option<Hex2ConvTable>.None),
         abi.C.c_decl(Option<Hex2OpProfile>.None),
         abi.C.c_decl(Option<Hex2ArenaEntry>.None),
         abi.C.c_decl(Option<Hex2ArenaTable>.None),

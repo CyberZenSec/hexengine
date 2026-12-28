@@ -522,7 +522,7 @@ pub fn run_diagnose_asr_gguf(
         )?
     }
 
-    let arch_s = eng.arch.clone()
+    let arch_s = std.text.escape_term_hazards(eng.arch)
     let enc_layers = eng.enc_layers
     let enc_dim = eng.enc_dim
     let dec_layers = eng.dec_layers
@@ -548,7 +548,7 @@ pub fn run_diagnose_asr_gguf(
     let x_rt = if total_infer_ms > 0.0 { r.audio_s / (total_infer_ms / 1000.0) } else { 0.0 }
 
     diag_write("=== HexEngine-Blood `diagnose` Report [ASR ${arch_s}] ===\n")
-    diag_write("  Model: ${cfg.gguf_path} (enc=${enc_layers}L/${enc_dim}D, dec=${dec_layers}L/${dec_dim}D, policy=${pol_spec}, compile=${compile_ms} ms)\n")
+    diag_write("  Model: ${std.text.escape_term_hazards(cfg.gguf_path)} (enc=${enc_layers}L/${enc_dim}D, dec=${dec_layers}L/${dec_dim}D, policy=${pol_spec}, compile=${compile_ms} ms)\n")
     diag_write("  [W] WeightSummary: ${format_diag_weight_summary(w_audit)}\n")
     diag_write("  [A] Timing & Parity: audio=${r.audio_s} s (T_enc=${r.t_enc}) | fe=${r.fe_ms} ms | enc=${r.enc_wall_ms} ms (DSP ${r.enc_dsp_ms} ms) | dec=${r.dec_wall_ms} ms (DSP ${r.dec_dsp_ms} ms, ${r.n_tokens} tok) | Speed=${x_rt}x RT\n")
     diag_write("      Thermal: peak NPU=${r.peak_npu_c} C / CPU=${r.peak_cpu_c} C\n")
@@ -568,7 +568,7 @@ pub fn run_diagnose_asr_gguf(
 priv fn run_diagnose_gguf_hw(
     slot: CdspSlot,
     gguf_path: str,
-    spec_cfg: SpecRunConfig,
+    requested: SpecRunConfig,
     opts_in: CompileOptions,
     n_steps: u32,
     profile_ops: bool,
@@ -579,8 +579,8 @@ priv fn run_diagnose_gguf_hw(
         fail e
     }}
     let t0 = std.perf.now_ns()
-    let profile = cdsp_chip_profile()
-    let opts = CompileOptions { need_exact_vocab: true, use_cache: false, ..opts_in }
+    let profile = cdsp_chip_profile(gguf_path)
+    let opts = CompileOptions { need_exact_vocab: true, use_cache: false, ..profile_options(opts_in, profile) }
     let compiled = try { compile_gguf_to_npu_opts(gguf_path, profile, opts)? } catch { e => {
         cdsp_slot_release(slot, move slot_permit)
         process_cdsp_release(move proc_guard)
@@ -628,6 +628,7 @@ priv fn run_diagnose_gguf_hw(
     let cs_src = std.tasks.CancelSource.new()
     let ctok = cs_src.token()
     let max_seq = sess.max_seq
+    let spec_cfg = session_spec(requested, sess)
     let use_spec = spec_cfg.mode != hexnpu_ir.SpecMode.None
     let opt_e3: Vec<Eagle3Drafter> = Vec.new()
     if spec_cfg.mode == hexnpu_ir.SpecMode.Eagle3 {
@@ -760,7 +761,7 @@ priv fn run_diagnose_gguf_hw(
     }
 
     diag_write("=== HexEngine-Blood `diagnose` Report [Unified EngineRunner] ===\n")
-    diag_write("  Model: ${gguf_path} (${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} V=${vocab_size}, R=${cpu_r}, compile=${compile_ms} ms)\n")
+    diag_write("  Model: ${std.text.escape_term_hazards(gguf_path)} (${hdr.n_layers}L D=${dim} FFN=${hdr.ffn_dim} V=${vocab_size}, R=${cpu_r}, compile=${compile_ms} ms)\n")
     diag_write("  [W] WeightSummary: ${format_diag_weight_summary(w_audit)}\n")
     diag_write("  Pre-flight & IR: ${fit_str} | ${ir_proof.n_ops} ops, ${ir_proof.n_matmuls} matmuls, VTCM ${ir_proof.vtcm_peak / 1024u64} KiB\n")
     if eff_qp.use_hmx && (hmx_n2x_tensors > 0u32 || hmx_sc_tensors > 0u32 || hmx_c_tensors > 0u32) {

@@ -302,7 +302,7 @@ test "decide CLI runs the resident engine and releases it on success and failure
         let trace = Shared.new_mutex(DeviceTrace {})
         defer release_trace(move trace)
         provide { TestChatDevices(trace.share()) } {
-            let .Ok(.Decide(opts)) = parse_command(["decide", path.clone(), "--state", "x", "--choice", "x:x,xx",
+            let .Ok(.Decide(opts)) = parse_command(["decide", "--model", path.clone(), "--state", "x", "--choice", "x:x,xx",
                 "--scoring", "seq", "--backend", "gpu", "--json"]) else { assert false; return }
             provide { std.sys.Stdio.Capture } {
                 assert run_decide_cli(opts) == 0
@@ -377,5 +377,87 @@ test "decision targeted INT8 rows match the vocabulary and reject invalid dimens
         assert hexnpu_cdsp.compiled_vocab_score_tokens(vocab, sk, hidden, [])?.is_empty()
         assert try { hexnpu_cdsp.compiled_vocab_score_tokens(vocab, sk, hidden, [32])? } is .Err(.StepFailed(-42))
         assert try { hexnpu_cdsp.compiled_vocab_score_tokens(vocab, sk, hidden[..127], [0])? } is .Err(.StepFailed(-42))
+    }
+}
+
+test "native System One matches the template and scores letters, digits and lowercase replies" {
+    let tok = hexnpu_tok.tokenizer_from_vocab_and_merges(
+        ["<|startoftext|>", "<|im_start|>", "<|im_end|>", "A", "B", "yes", "no", "0", "1", "Ċ", "x", "y"], [], [2], .Raw)
+    tok.ignore_merges = true
+    tok.has_bos = true
+    tok.bos_id = 0
+    let contract = hexnpu_ir.resolve_decision_contract("lfm2", true)
+    let .Ok(req) = parse_decision_request(r#"{"state":"x","questions":{"a":{"type":"choice","question":"x","options":["x","y"]},"b":{"type":"score","question":"y","levels":["x","y"]},"c":{"type":"noul","question":"x"}}}"#) else {
+        assert false
+        return
+    }
+    let batch = prepare_decisions(tok, req, contract, 128)?
+    let items = batch.as_slice()
+    let prefix = "<|startoftext|><|im_start|>user\nx\n\n\nQUESTION:\n"
+    let end = "<|im_end|>\n<|im_start|>assistant\n"
+    assert items[0].plan.mode == .CanonicalKey && items[0].plan.groups == [[3u32], [4u32]]
+    assert items[1].plan.groups == [[7u32], [8u32]] && items[2].plan.groups == [[5u32], [6u32]]
+    for i in 0..items.len() {
+        assert items[i].prompt[0] == 0 && items[i].prompt[1] == 1
+    }
+    assert native_prompt("x", req.questions[0], items[0].labels, items[0].plan.keys) ==
+        "${prefix}x\n\nOptions:\nA x\nB y\n\nReply with the option code only.$end"
+    assert native_prompt("x", req.questions[1], items[1].labels, items[1].plan.keys) ==
+        "${prefix}y\n\n0 x\n1 y\n\nReply with a single digit 0-1 only.$end"
+    assert native_prompt("", req.questions[2], [], []) ==
+        "<|startoftext|><|im_start|>user\nx\n\nReply with yes or no only.$end"
+    assert checkpoint_prefix(tok, "x", contract, batch) == hexnpu_tok.tokenizer_encode(tok, prefix, false)
+}
+
+test "native choices accept auto or canonical scoring and leave a token for duplicate prompts" {
+    let tok = decision_test_tokenizer()
+    let contract = hexnpu_ir.resolve_decision_contract("lfm3", false)
+    let q = r#"{"type":"choice","question":"x","options":["x","y"]}"#
+    let .Ok(req) = parse_decision_request("{\"scoring\":\"auto\",\"questions\":{\"a\":$q,\"b\":$q}}") else { assert false; return }
+    let batch = prepare_decisions(tok, req, contract, 128)?
+    assert checkpoint_prefix(tok, "", contract, batch).len() == batch.first().prompt.len() - 1
+    req.scoring = .CanonicalKey
+    assert prepare_decisions(tok, req, contract, 128)?.len() == 2
+    req.scoring = .SequenceLogProb
+    assert try { prepare_decisions(tok, req, contract, 128)? } is .Err(.Invalid(_))
+}
+
+test "both decision routes score five native choices by code and agree with an isolated request" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("native_decisions_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { tokens: Vec.filled(512, 3) })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            let rt = gpu_test_runtime(dir.path(), .Gpu)?
+            rt.tok = decision_test_tokenizer()
+            rt.tok.arch = "lfm3"
+            rt.prefix_cache_enabled = false
+            provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "", .None) } {
+                let api = http.TestServer.new()?
+                let questions = ""
+                for i in 0..5u64 {
+                    if i != 0 { questions.push(",") }
+                    let q = if i % 2 == 0 { "x" } else { "y" }
+                    questions.push("\"q$i\":{\"type\":\"choice\",\"question\":\"$q\",\"options\":[\"x\",\"y\"]}")
+                }
+                let body = "{\"state\":\"xxxxx\",\"questions\":{$questions}}"
+                let one = r#"{"state":"xxxxx","questions":{"q":{"type":"choice","question":"x","options":["x","y"]}}}"#
+                for path in ["/v1/decisions", "/v1/systemone"] {
+                    let bad = api.call(http.TestReq.post(path).body_json("{\"scoring\":\"seq\",\"questions\":{$questions}}"))
+                    assert bad.status == 400 && bad.body_text()?.contains("invalid_request_error")
+                    let cold = api.call(http.TestReq.post(path).body_json(one))
+                    let res = api.call(http.TestReq.post(path).body_json(body))
+                    assert cold.status == 200 && res.status == 200
+                    let reference = std.json.decode_bytes<DecisionBatch>(cold.body)?
+                    let batch = std.json.decode_bytes<DecisionBatch>(res.body)?
+                    assert batch.dialect == "native_systemone" && batch.decisions.len() == 5
+                    for d in batch.decisions {
+                        assert d.scoring_mode == "canonical_key" && d.winner_label == "x"
+                        assert d.probs == reference.decisions[0].probs
+                    }
+                }
+            }
+        }
     }
 }

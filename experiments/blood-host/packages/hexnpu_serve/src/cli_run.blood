@@ -210,6 +210,13 @@ priv fn auto_backend(mut opts: RunOptions) needs { std.sys.Fs, std.sys.Stdio } {
         is_safetensors_dir: !opts.args.safetensors.is_empty() || is_dir,
     }
     let dec = choose_optimal_backend(.Auto, bytes, opts.ctx, hints)
+    if dec.backend == .Gpu && !hints.is_safetensors_dir && bytes > 0 {
+        let header = read_gguf_prefix(path, bytes) ?? std.bytes.Bytes.new()
+        if gguf.get_str(header, "general.architecture") == .Some("lfm2") {
+            dec.backend = .Npu
+            dec.reason = "ShortConv requires Hexagon"
+        }
+    }
     write_line("[hexnpu] Auto-backend -> ${dec.backend} (${dec.reason}; size=$bytes B, ctx=${opts.ctx}, recommended_kv_q4=${dec.recommended_kv_q4})\n")
     if opts.recipe_mode == .Auto && dec.recommended_kv_q4 && opts.args.kv.is_empty() { opts.kv = .Q4_0 }
     if is_dir && opts.args.safetensors.is_empty() { opts.args.safetensors = opts.model.clone() }
@@ -417,7 +424,8 @@ priv fn execute_run(
         match try { run_npu(opts, compile)? } {
             .Ok(status) => return status
             .Err(err) => {
-                if opts.mode != .Generate || !retry_on_gpu(requested, opts.backend, err) {
+                if opts.mode != .Generate || !retry_on_gpu(requested, opts.backend, err) ||
+                   hexnpu_cdsp.gguf_architecture(opts.model) == "lfm2" {
                     return backend_error(err, false)
                 }
                 log_gpu_fallback(err)
@@ -463,7 +471,7 @@ priv fn decision_table(batch: DecisionBatch, questions: [DecisionQuestion]) -> s
         let score = if d.expected_score is .Some(x) { std.text.fmt_f64_fixed(x, 4) } else { "-" }
         out.push("${d.id}\t${d.winner_label}\t$confidence\t$margin\t$mass\t$score\t${questions[i].text}\n")
     }
-    out.push("${batch.model} (${batch.backend})  ${std.text.fmt_f64_fixed(batch.wall_ms, 2)} ms\n")
+    out.push("${std.text.escape_term_hazards(batch.model)} (${batch.backend})  ${std.text.fmt_f64_fixed(batch.wall_ms, 2)} ms\n")
     out
 }
 

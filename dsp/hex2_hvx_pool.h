@@ -40,6 +40,7 @@ typedef enum {
     HEX2_JOB_PF_QUANT_U8_SM = 24, /* Prefill native HMX: FP32/FP16 tiles -> optional FWHT-128 -> U8 spatial-major */
     HEX2_JOB_PF_BITS_OUT    = 25, /* Prefill native HMX: N2X 2-plane / SC & C 3-plane digits -> FP32 or FP16 tiles */
     HEX2_JOB_BIDIR_ATTN     = 26, /* Track C ASR: bidirectional QK-Norm + NeoX-RoPE encoder MHSA (any hd % 32 == 0) */
+    HEX2_JOB_SHORTCONV     = 27,
     HEX2_JOB_QUIT    = 99,
 } hex2_hvx_job_kind_t;
 
@@ -56,6 +57,8 @@ typedef struct {
     const float *beta;
     float       *dst;
     float        eps;
+    float       *conv_state;    /* chronological VTCM rows, oldest first */
+    uint32_t     d_conv, skip_state_write;
 
     /* Quantized activations (cached DDR: the GEMV reads them with scalar loads, which stall on VTCM):
      * token m at aq + m*act_stride, as + m*act_stride/32, asum16 + m*act_stride/16 */

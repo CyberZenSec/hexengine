@@ -37,11 +37,13 @@ priv fn doctor_fit(
     let header = read_gguf_prefix(path, size) ?? std.bytes.Bytes.new()
     let info = gguf.inspect(header, size)
     let arch = if valid_gguf_prefix(info, header.len(), size) { gguf.get_str(header, "general.architecture") ?? "" } else { "" }
+    let n_layer = gguf.get_u32(header, "$arch.block_count") ?? 0
+    let layout = hexnpu_cdsp.gguf_layer_layout(header, arch, n_layer) ?? hexnpu_cdsp.LayerLayout {}
     let fit = hexnpu_ir.evaluate_model_fit(hexnpu_ir.ModelFitInput {
         file_bytes: size, ctx_len: ctx, avail_ram_bytes: ram, npu_ready: ready, sku,
-        n_layer: gguf.get_u32(header, "$arch.block_count") ?? 0,
+        n_layer: n_layer - layout.n_conv_layers,
         n_embd: gguf.get_u32(header, "$arch.embedding_length") ?? 0,
-        n_kv_head: gguf.get_u32(header, "$arch.attention.head_count_kv") ?? 0,
+        n_kv_head: layout.n_kv_heads,
         arch,
     })
     if header.is_empty() {
@@ -126,9 +128,9 @@ priv fn format_doctor(report: DoctorReport) -> str {
     out.push("Temperatures       NPU ${temperature(report.npu_c)}  CPU ${temperature(report.cpu_c)}  GPU ${temperature(report.gpu_c)}\n")
     if report.model_fit is .Some(fit) {
         let verdict = std.text.show(fit.verdict).strip_prefix("ModelFitVerdict.") ?? "Unknown"
-        out.push("Model fit          $verdict  ${table_cell(fit.arch)}  ${fit.model_mib} MiB  ctx ${report.ctx}\n")
+        out.push("Model fit          $verdict  ${table_cell(std.text.escape_term_hazards(fit.arch))}  ${fit.model_mib} MiB  ctx ${report.ctx}\n")
         if fit.est_npu_va_mib > 0 { out.push("Estimated NPU VA   ${fit.est_npu_va_mib} MiB\n") }
-        out.push("                   ${fit.reason}\n")
+        out.push("                   ${std.text.escape_term_hazards(fit.reason)}\n")
     }
     out.push("Ready              ${report.ready}\n")
     out

@@ -27,6 +27,7 @@ pub enum NpuOp {
         aux0: u32,
         aux1: u32,
     },
+    ShortConv { layer: u16, flags: u16, dim: u32, l_cache: u32, conv_w_off: u32 },
     Attention { layer: u16, flags: u16, n: u32, k: u32, q_norm_off: u32, k_norm_off: u32 },
     SwiGlu { layer: u16, flags: u16, n: u32 },
     CpuExport { layer: u16, flags: u16, n: u32 },
@@ -84,6 +85,10 @@ pub enum IrError {
     UnalignedWeightOffset { pc: u32, w_off: u64, align: u64 },
     KvSlotOutOfBounds { pc: u32, layer: u16 },
     DuplicateKvSlot { pc: u32, layer: u16 },
+    ShortConvUnsupportedOnGpu { pc: u32 },
+    InvalidShortConv { pc: u32, layer: u16 },
+    DuplicateConvSlot { pc: u32, layer: u16 },
+    MissingConvSlot { layer: u16 },
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -106,6 +111,9 @@ pub fn lift_vm_inst(ins: Hex2VmInst) -> NpuOp {
             layer: ins.layer, fmt: ins.fmt, flags: ins.flags, n: ins.n, k: ins.k,
             arena: ins.arena, w_off: ins.w_off, tile_bytes: ins.tile_bytes, aux0: ins.aux0, aux1: ins.aux1,
         }
+    }
+    if ins.op == HEX2_OP_SHORTCONV {
+        return .ShortConv { layer: ins.layer, flags: ins.flags, dim: ins.n, l_cache: ins.k, conv_w_off: ins.aux0 }
     }
     if ins.op == HEX2_OP_ATTENTION {
         return NpuOp.Attention { layer: ins.layer, flags: ins.flags, n: ins.n, k: ins.k, q_norm_off: ins.aux0, k_norm_off: ins.aux1 }
@@ -151,6 +159,10 @@ pub fn lower_npu_op(node: NpuOp) -> Hex2VmInst {
         NpuOp.MatMul { layer, fmt, flags, n, k, arena, w_off, tile_bytes, aux0, aux1 } => Hex2VmInst {
             op: HEX2_OP_MATMUL, layer: layer, fmt: fmt, flags: flags, n: n, k: k,
             w_off: w_off, tile_bytes: tile_bytes, aux0: aux0, aux1: aux1, arena: arena,
+        }
+        NpuOp.ShortConv { layer, flags, dim, l_cache, conv_w_off } => Hex2VmInst {
+            op: HEX2_OP_SHORTCONV, layer, fmt: 0, flags, n: dim, k: l_cache,
+            w_off: 0, tile_bytes: 0, aux0: conv_w_off, aux1: 0, arena: 0,
         }
         NpuOp.Attention { layer, flags, n, k, q_norm_off, k_norm_off } => Hex2VmInst {
             op: HEX2_OP_ATTENTION, layer: layer, fmt: 0u16, flags: flags, n: n, k: k,
@@ -216,16 +228,14 @@ pub fn verify_npu_ir_for(
     target: IrTarget, ops: [NpuOp], caps: HwCaps, arena_sizes: [u64], sram_bytes: u64, dim: u32, ffn_dim: u32,
 ) -> Result<IrProof, IrError> {
     let gpu = target == .AdrenoGpu
-    let vtcm_peak = estimate_vtcm_peak(sram_bytes, dim, ffn_dim)
-    if vtcm_peak > caps.vtcm_bytes {
-        return .Err(IrError.VtcmOverflow { peak: vtcm_peak, limit: caps.vtcm_bytes })
-    }
-
     let n_arenas = arena_sizes.len().to_u32()
     let n_matmuls: u32 = 0u32
     let n_sync_pairs: u32 = 0u32
     let export_open = false
     let export_layer: u16 = 0u16
+    let seen_conv = [false; 128]
+    let n_conv = 0u64
+    let taps = 0u32
     let seen_kv: [bool; 128] = [false; 128]  // Hex2KvTable.arena
 
     let pc: u64 = 0u64
@@ -246,6 +256,24 @@ pub fn verify_npu_ir_for(
                         return .Err(IrError.SramOutOfBounds { pc: pc.to_u32(), off: beta_off, sram_bytes: sram_bytes })
                     }
                 }
+            }
+            NpuOp.ShortConv { layer, flags, dim: width, l_cache, conv_w_off } => {
+                if gpu { return .Err(.ShortConvUnsupportedOnGpu { pc: at }) }
+                verify_flags(at, HEX2_OP_SHORTCONV, flags, 0, HEX2_SC_NO_WRITE)?
+                let slot = layer.to_u64()
+                if slot >= HEX2_MAX_LAYERS || width != dim || width == 0 || width % 32 != 0 ||
+                   l_cache < 2 || l_cache > 8 || (taps != 0 && taps != l_cache) {
+                    return .Err(.InvalidShortConv { pc: at, layer })
+                }
+                if seen_conv[slot] { return .Err(.DuplicateConvSlot { pc: at, layer }) }
+                seen_conv[slot] = true
+                n_conv += 1
+                let off = conv_w_off.to_u64()
+                if off % 128 != 0 { return .Err(.UnalignedWeightOffset { pc: at, w_off: off, align: 128 }) }
+                if off + l_cache.to_u64() * dim.to_u64() * 4 > sram_bytes {
+                    return .Err(.SramOutOfBounds { pc: at, off: conv_w_off, sram_bytes })
+                }
+                taps = l_cache
             }
             NpuOp.Attention { layer, flags, q_norm_off, k_norm_off, .. } => {
                 let modes = HEX2_ATT_NEOX | HEX2_ATT_QK_NORM | HEX2_ATT_NO_ROPE | HEX2_ATT_BIDIR
@@ -408,6 +436,13 @@ pub fn verify_npu_ir_for(
         pc += 1u64
     }
 
+    for slot in 0..n_conv {
+        if !seen_conv[slot] { return .Err(.MissingConvSlot { layer: slot.to_u16() }) }
+    }
+    let vtcm_peak = hybrid_vtcm_peak(sram_bytes, dim, ffn_dim, taps, caps.vtcm_bytes)
+    if vtcm_peak > caps.vtcm_bytes {
+        return .Err(.VtcmOverflow { peak: vtcm_peak, limit: caps.vtcm_bytes })
+    }
     if export_open {
         return .Err(IrError.DanglingCpuExport { layer: export_layer })
     }

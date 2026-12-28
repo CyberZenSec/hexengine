@@ -73,7 +73,12 @@ priv fn hxmf_stat_expected_key(
     let .Some(arch) = gguf.get_str(bytes, "general.architecture") else { return .None }
     let sw = gguf_sliding_window(bytes, arch)
     if sw > 0 && opts.ctx_len > sw { return .None }
+    let layout = if arch == "lfm2" {
+        let .Ok(l) = try gguf_layer_layout(bytes, arch, gguf.get_u32(bytes, "$arch.block_count") ?? 0) else { return .None }
+        l
+    } else { LayerLayout {} }
     let exp = hexnpu_ir.HxmfExpectedKey {
+        shortconv_l_cache: layout.shortconv_l_cache, n_conv_layers: layout.n_conv_layers,
         src_path: resolved,
         src_size: st.len,
         src_mtime_ns: st.modified.ns,
@@ -267,7 +272,7 @@ priv fn hxmf_save_bundle(
         req_cpu_r: exp.req_cpu_r,
         cpu_r_explicit: if exp.cpu_r_explicit { 1u32 } else { 0u32 },
         cpu_r: cpu_r,
-        kv_fmt_flag: exp.kv_fmt_flag,
+        kv_fmt_flag: exp.kv_fmt_flag, shortconv_l_cache: exp.shortconv_l_cache, n_conv_layers: exp.n_conv_layers,
         policy_id: exp.policy_id,
         mixed_tensors: mixed_tensors,
         mixed_saved_bytes: mixed_saved_bytes,
@@ -390,6 +395,17 @@ priv fn hxmf_try_load_cached(
         }
     }
 
+    let layout = if man.n_conv_layers != 0 {
+        let bytes = vsrc.maps.view_linear()[0].view_of()
+        match try gguf_layer_layout(bytes, "lfm2", physical) {
+            .Ok(l) if l.n_conv_layers == man.n_conv_layers && l.shortconv_l_cache == man.shortconv_l_cache &&
+                hdr.ext_off == hexnpu_ir.HEX2_EXT_OFF_STD && hdr.n_layers == physical => l
+            _ => {
+                close_gguf_vocab_source(move vsrc)
+                return .None
+            }
+        }
+    } else { LayerLayout {} }
     fastrpc_rpcmem_init()
     let h_out: Vec<u64> = [0u64]
     if fastrpc_cdsp_open(mut h_out) != 0i32 {
@@ -504,7 +520,7 @@ priv fn hxmf_try_load_cached(
         a += 1u64
     }
 
-    let sess = match try { cdsp_init_session_from_mapped_arenas(handle, move work, move arenas, hdr.n_layers, hdr.dim, kv_dim, opts.ctx_len, opts.kv_fmt)? } {
+    let sess = match try { cdsp_init_session_from_mapped_arenas(handle, move work, move arenas, hdr.n_layers, hdr.dim, kv_dim, opts.ctx_len, opts.kv_fmt, layout)? } {
         .Ok(s) => s
         .Err(_) => {
             close_gguf_vocab_source(move vsrc)

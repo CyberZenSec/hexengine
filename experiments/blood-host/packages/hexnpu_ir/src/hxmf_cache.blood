@@ -8,7 +8,7 @@ namespace hexnpu_ir
 // ============================================================================
 
 pub const HXMF_V2_MAGIC: u32 = 0x32564D48u32 // "HMV2"
-pub const HXMF_V2_VERSION: u32 = 5u32
+pub const HXMF_V2_VERSION: u32 = 6u32
 pub const HXMF_V2_KEY_SALT: u64 = 0x484D585F504F4C36u64 // "HMX_POL6"
 pub const HXMF_SKETCH_CODEC_RAW: u32 = 0u32
 pub const HXMF_MANIFEST_MAX_BYTES: u64 = 65536u64
@@ -39,6 +39,8 @@ pub struct HxmfExpectedKey {
     pub req_cpu_r: u32,
     pub cpu_r_explicit: bool,
     pub kv_fmt_flag: u32,
+    pub shortconv_l_cache: u32 = 0,
+    pub n_conv_layers: u32 = 0,
     pub policy_id: u32,
     pub sketch_k_global: u64,
 }
@@ -58,6 +60,8 @@ pub struct HxmfV2Manifest {
     pub cpu_r_explicit: u32,
     pub cpu_r: u32,
     pub kv_fmt_flag: u32,
+    pub shortconv_l_cache: u32 = 0,
+    pub n_conv_layers: u32 = 0,
     pub policy_id: u32,
     pub mixed_tensors: u32,
     pub mixed_saved_bytes: u64,
@@ -161,6 +165,8 @@ pub fn hxmf_manifest_checksum(m: HxmfV2Manifest) -> u64 {
     h = hxmf_mix(h, m.cpu_r_explicit.to_u64())
     h = hxmf_mix(h, m.cpu_r.to_u64())
     h = hxmf_mix(h, m.kv_fmt_flag.to_u64())
+    h = hxmf_mix(h, m.shortconv_l_cache.to_u64())
+    h = hxmf_mix(h, m.n_conv_layers.to_u64())
     h = hxmf_mix(h, m.policy_id.to_u64())
     h = hxmf_mix(h, m.mixed_tensors.to_u64())
     h = hxmf_mix(h, m.mixed_saved_bytes)
@@ -264,6 +270,7 @@ pub fn hxmf_manifest_validate(m: HxmfV2Manifest, exp: HxmfExpectedKey) fails { H
     }
     if m.skel_build_id != exp.skel_build_id || m.ctx_len != exp.ctx_len || m.req_cpu_r != exp.req_cpu_r ||
        (m.cpu_r_explicit != 0u32) != exp.cpu_r_explicit ||
+       m.shortconv_l_cache != exp.shortconv_l_cache || m.n_conv_layers != exp.n_conv_layers ||
        m.kv_fmt_flag != exp.kv_fmt_flag || m.policy_id != exp.policy_id ||
        m.sketch_k_global != exp.sketch_k_global {
         fail HxmfCacheError.ConfigMismatch
@@ -292,6 +299,8 @@ pub fn hxmf_cache_key(exp: HxmfExpectedKey) -> str {
     h = hxmf_mix(h, exp.req_cpu_r.to_u64())
     h = hxmf_mix(h, if exp.cpu_r_explicit { 0x4558504Cu64 } else { 0u64 })
     h = hxmf_mix(h, exp.kv_fmt_flag.to_u64())
+    h = hxmf_mix(h, exp.shortconv_l_cache.to_u64())
+    h = hxmf_mix(h, exp.n_conv_layers.to_u64())
     h = hxmf_mix(h, 0x504F4C00u64 | exp.policy_id.to_u64())
     h = hxmf_mix(h, exp.sketch_k_global)
 

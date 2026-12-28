@@ -73,12 +73,26 @@ pub fn tokenizer_from_vocab_and_merges(
 }
 
 // Minimal GGUF v3 vocabulary, also used by the compiler's EOT tests.
-pub fn tokenizer_gguf_fixture(words: [str], zero_ids: [str]) -> std.bytes.Bytes {
+pub fn tokenizer_gguf_fixture(words: [str], zero_ids: [str], lfm: bool = false) -> std.bytes.Bytes {
     let w = std.bytes.Bytes.new()
     w.push_str("GGUF")
     w.push_u32_le(3)
     w.push_u64_le(0)
-    w.push_u64_le(1 + zero_ids.len())
+    w.push_u64_le(1 + zero_ids.len() + (if lfm { 4u64 } else { 0u64 }))
+    if lfm {
+        for (key, value) in [("general.architecture", "lfm2"), ("tokenizer.ggml.model", "gpt2"), ("tokenizer.ggml.pre", "lfm2")] {
+            w.push_u64_le(key.len())
+            w.push_str(key)
+            w.push_u32_le(8)
+            w.push_u64_le(value.len())
+            w.push_str(value)
+        }
+        let key = "tokenizer.ggml.add_bos_token"
+        w.push_u64_le(key.len())
+        w.push_str(key)
+        w.push_u32_le(7)
+        w.push_byte(0)
+    }
     for key in zero_ids {
         w.push_u64_le(key.len())
         w.push_str(key)
@@ -467,4 +481,16 @@ test "four chat templates emit only trusted delimiters even when users supply ev
             _ => "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>$attack<|END_OF_TURN_TOKEN|><|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>"
         }
     }
+}
+
+test "lfm2 exact Llama 3 pieces, whitespace, special markers and no double BOS" {
+    let vocab = ["<|startoftext|>", "<|im_start|>", "<|im_end|>", "user", "Ċ", "can", "'t",
+        "Ġ", "123", "4", "Ġ!Ċ", ":ĊĊĊ", "QUESTION", ":Ċ", "assistant", "yes", "Ġ123"]
+    let tok = tokenizer_from_gguf_bytes(tokenizer_gguf_fixture(vocab, ["tokenizer.ggml.bos_token_id"], true))?
+    assert tok.ignore_merges && !tok.add_bos && tok.has_bos && tokenizer_is_stop(tok, 2)
+    let prompt = "<|startoftext|><|im_start|>user\ncan't 1234 !\n<|im_end|>\n<|im_start|>assistant\n"
+    let expected: Vec<u32> = [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 2, 4, 1, 14, 4]
+    for bos in [false, true] { assert tokenizer_encode(tok, prompt, bos) == expected }
+    assert tokenizer_encode(tok, ":\n\n\nQUESTION:\nyes", false) == [11, 12, 13, 15]
+    assert tokenizer_encode(tok, "yes", tok.add_bos) == [15]
 }

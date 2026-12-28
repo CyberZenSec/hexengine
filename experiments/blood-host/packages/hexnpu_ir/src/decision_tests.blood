@@ -162,3 +162,82 @@ test "decision KV reuses shared prefixes, resets ring KV and drops stale tails" 
         }
     }
 }
+
+// Model the last two inputs to one channel. A wrong restore is observable in
+// the very first output even when later rows replace both history entries.
+@derive(Eq, std.Hash, std.Show)
+priv struct HybridHistory {
+    kv: Vec<u32>,
+    saved: Vec<u32>,
+    tail: Vec<u32>,
+    clean: bool = true,
+    depth: u32 = 0,
+}
+
+@derive(Copy)
+priv struct HybridCheckpointModel { skip_restore: bool }
+
+impl verify.Named<u32> for HybridCheckpointModel {
+    fn action_name(_m: HybridCheckpointModel, q: u32) -> str { "question $q" }
+}
+
+impl verify.Model<HybridHistory, u32> for HybridCheckpointModel {
+    fn init(_m: HybridCheckpointModel, mut out: Vec<HybridHistory>) {
+        out.push(HybridHistory { kv: [], saved: [], tail: [0, 0] })
+    }
+    fn actions(_m: HybridCheckpointModel, s: HybridHistory, mut out: Vec<u32>) {
+        if s.depth < 5 { for q in 0..4u32 { out.push(q) } }
+    }
+    fn step(m: HybridCheckpointModel, s: HybridHistory, q: u32) -> Option<HybridHistory> {
+        let prompt: Vec<u32> = [5, 6 + q / 2, 10 + q]
+        if q % 2 == 0 { prompt.push(20 + q) }
+        let checkpoint = DecisionCheckpoint { valid: !s.saved.is_empty(), prefix_len: 2 }
+        let (reuse, op) = decision_hybrid_transition(s.kv, prompt, checkpoint)
+        let hit = s.saved.len() == 2 && s.saved[1] == prompt[1]
+        let clean = if hit { reuse == 2 && op.action == HEX2_CONV_ACT_RESTORE && op.aux_slot == 1 }
+            else { reuse == 0 && op.action == HEX2_CONV_ACT_ZERO }
+        let window: Vec<u32> = if op.action == HEX2_CONV_ACT_ZERO { [0, 0] }
+            else if m.skip_restore { s.tail.clone() } else { s.saved.clone() }
+        for i in reuse..prompt.len() {
+            let oldest = if i < 2 { 0u32 } else { prompt[i - 2] }
+            let newest = if i == 0 { 0u32 } else { prompt[i - 1] }
+            if window[0] != oldest || window[1] != newest { clean = false }
+            window[0] = window[1]
+            window[1] = prompt[i]
+        }
+        let saved = prompt.slice(0, 2)
+        .Some(HybridHistory { kv: prompt, saved, tail: window, clean, depth: s.depth + 1 })
+    }
+    fn check(_m: HybridCheckpointModel, s: HybridHistory, mut broken: Vec<verify.FailureId>) {
+        if !s.clean { broken.push(verify.FailureId.invariant("hybrid reuse", .Custom("stale window"))) }
+    }
+}
+
+test "hybrid checkpoints never truncate the ring and preserve cold outputs for five questions" {
+    for skip_restore in [false, true] {
+        let model = HybridCheckpointModel { skip_restore }
+        let proof = verify.spec<HybridCheckpointModel, HybridHistory, u32>(model)
+            .try_explore(verify.ExploreOptions { name: "hybrid prefix" }).verdict
+        if skip_restore { verify.breaks("missed restore", proof, verify.BreakOptions { op: .Some("hybrid reuse") }).assert_caught() }
+        else { proof.assert_proved() }
+    }
+    let ckpt = DecisionCheckpoint { valid: true, prefix_len: 2 }
+    assert decision_hybrid_transition([1, 2, 3], [1, 2], ckpt).0 == 0
+    assert decision_hybrid_transition([1, 2, 3], [1, 2, 3, 4], ckpt).0 == 2
+    let snap = RingState { action: HEX2_CONV_ACT_ZERO_SNAP, aux_slot: 1 }
+    for n in [1u64, 64, 65, 128, 129] {
+        let i = 0u64
+        while i < n {
+            let end = std.num.min(i + 64, n)
+            let c = snap.chunk(i, end, n)
+            assert c.active_slot == 0 && c.aux_slot == 1
+            assert c.action == (if n <= 64 { 4u32 } else if i == 0 { 3u32 } else if end == n { 1u32 } else { 0u32 })
+            i = end
+        }
+    }
+    let restore = RingState { action: HEX2_CONV_ACT_RESTORE, aux_slot: 1 }
+    assert restore.chunk(0, 1, 1).action == 2
+    assert restore.chunk(0, 65, 66).chunk(0, 64, 65).action == 2
+    assert restore.chunk(0, 65, 66).chunk(64, 65, 65).action == 0
+    assert restore.chunk(65, 66, 66).action == 0
+}

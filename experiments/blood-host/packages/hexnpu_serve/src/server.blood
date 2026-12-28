@@ -149,7 +149,7 @@ priv fn server_begin_flight(
     let prompt_len = prompt_ids.len().to_u32()
 
     let (eff_max_seq, dim, cpu_r, ring_kv) = match rt.active_eng.view_linear()[0] {
-        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, false)
+        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, eng.sess.has_conv)
         .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv)
     }
     rt.slot_cap = compute_slot_cap(eff_max_seq, rt.max_cc)

@@ -2822,6 +2822,57 @@ static void worker_pf_att_accum(hex2_hvx_pool_t *p, uint32_t tid) {
  * Q6_Wsf_vcvt_Vhf splits it back (lo = row 2p, hi = row 2p+1). Weight tile (32 k x 32 n): vector v holds
  * k = (2v, 2v+1), halfword 2n + (k & 1). */
 
+/* Each worker owns a stripe of channels for the entire chronological window.
+ * Only real rows advance state. Paired HMX rows beyond M are zero. */
+static inline __attribute__((always_inline))
+void shortconv_rows(hex2_hvx_pool_t *p, uint32_t tid, const uint32_t d) {
+    const uint32_t nv = p->K / 32U;
+    const HVX_Vector *src = (const HVX_Vector *)p->src0;
+    const HVX_Vector *weights = (const HVX_Vector *)p->gamma;
+    HVX_Vector *state = (HVX_Vector *)p->conv_state;
+    HVX_Vector *dst = (HVX_Vector *)p->dst, *tiles = (HVX_Vector *)p->a_out;
+    const uint32_t rows = tiles ? (p->M + 31U) & ~31U : p->M;
+    for (uint32_t v = tid; v < nv; v += p->n_workers) {
+        HVX_Vector w[8], st[7], even = Q6_V_vzero();
+        for (uint32_t j = 0; j <= d; ++j) w[j] = weights[j * nv + v];
+        for (uint32_t j = 0; j < d; ++j) st[j] = state[j * nv + v];
+        for (uint32_t m = 0; m < rows; ++m) {
+            HVX_Vector y = Q6_V_vzero();
+            if (m < p->M) {
+                const HVX_Vector *b = src + m * 3U * nv + v;
+                const HVX_Vector bx = Q2SF(QMPY(b[0], b[2U * nv]));
+                HVX_Vector acc = QMPY(st[0], w[0]);
+                for (uint32_t j = 1; j < d; ++j) {
+                    acc = QADD(acc, QMPY(st[j], w[j]));
+                    st[j - 1U] = st[j];
+                }
+                st[d - 1U] = bx;
+                acc = QADD(acc, QMPY(bx, w[d]));
+                y = Q2SF(QMPY(b[nv], Q2SF(acc)));
+                if (dst) dst[m * nv + v] = y;
+            }
+            if (tiles && (m & 1U))
+                tiles[((m >> 5) * nv + v) * TILE_VECS + ((m & 31U) >> 1)] = Q6_Vhf_vcvt_VsfVsf(even, y);
+            even = y;
+        }
+        if (!p->skip_state_write)
+            for (uint32_t j = 0; j < d; ++j) state[j * nv + v] = st[j];
+    }
+}
+
+/* Constant bounds let the compiler keep all taps and history in vector registers. */
+static void worker_shortconv(hex2_hvx_pool_t *p, uint32_t tid) {
+    switch (p->d_conv) {
+        case 1: shortconv_rows(p, tid, 1); break;
+        case 2: shortconv_rows(p, tid, 2); break;
+        case 3: shortconv_rows(p, tid, 3); break;
+        case 4: shortconv_rows(p, tid, 4); break;
+        case 5: shortconv_rows(p, tid, 5); break;
+        case 6: shortconv_rows(p, tid, 6); break;
+        case 7: shortconv_rows(p, tid, 7); break;
+    }
+}
+
 /* RMSNorm of row pairs into FP16 activation tiles and/or FP32 rows */
 static void worker_pf_norm(hex2_hvx_pool_t *p, uint32_t tid) {
     const uint32_t M = p->M, K = p->K, nv = K >> 5, mpad = (M + 31U) & ~31U;
@@ -3831,6 +3882,7 @@ static void hvx_worker_entry(void *arg) {
             case HEX2_JOB_ATTN:    worker_attn(p, tid, &local_sense); break;
             case HEX2_JOB_EXPORT:  worker_export(p, tid); break;
             case HEX2_JOB_ADD:     worker_add(p, tid); break;
+            case HEX2_JOB_SHORTCONV: worker_shortconv(p, tid); break;
             case HEX2_JOB_PF_NORM: worker_pf_norm(p, tid); break;
             case HEX2_JOB_PF_DEQ:  worker_pf_deq(p, tid); break;
             case HEX2_JOB_PF_OUT:  worker_pf_out(p, tid); break;

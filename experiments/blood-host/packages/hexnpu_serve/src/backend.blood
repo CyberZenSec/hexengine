@@ -124,7 +124,9 @@ priv fn open_chat_engine(
     } else { 0u64 }
     let choice = choose_optimal_backend(rt.requested, bytes, opts.ctx_len, BackendHints {})
     if choice.recommended_kv_q4 && opts.recipe_mode == .Auto && !opts.kv_explicit { opts.kv_fmt = .Q4_0 }
-    if choice.backend == .Npu {
+    let hybrid = hexnpu_ir.classify_arch_family(arch) == .HybridLfm2
+    if hybrid && rt.requested == .Gpu { fail ChatOpenError { backend: .Gpu, cause: .GgufFailed(-37) } }
+    if choice.backend == .Npu || hybrid {
         // On model switches keep the existing CDSP context step-down. A
         // missing driver or catalog cannot be fixed by shrinking KV.
         let base = opts.ctx_len
@@ -143,7 +145,7 @@ priv fn open_chat_engine(
                 }
             }
         }
-        if !retry_on_gpu(rt.requested, choice.backend, last) { fail ChatOpenError { backend: .Npu, cause: last } }
+        if hybrid || !retry_on_gpu(rt.requested, choice.backend, last) { fail ChatOpenError { backend: .Npu, cause: last } }
         log_gpu_fallback(last)
     }
     opts.cc = 1
@@ -157,6 +159,8 @@ priv fn install_chat_engine(mut rt: ServerRuntime, move engine: ChatEngine, opts
     rt.backend = if engine is .Gpu(_) { .Gpu } else { .Npu }
     rt.max_cc = if rt.backend == .Gpu { 1 } else { rt.scheduler.capacity().to_u16() }
     if engine is .Npu(eng) {
+        // Step 2A has a single active chronological sequence per step.
+        if eng.sess.has_conv { rt.max_cc = 1 }
         if rt.max_cc > 1 {
             let m = std.num.min(rt.max_cc.to_u64(), hexnpu_cdsp.active_engine_max_cc_m(eng).to_u64())
             let size = m * hexnpu_cdsp.active_engine_dim(eng)
@@ -164,7 +168,7 @@ priv fn install_chat_engine(mut rt: ServerRuntime, move engine: ChatEngine, opts
             rt.wave_out = Vec.filled(size, 0.0f32)
             rt.wave_base = Vec.filled(m, 0u32)
             rt.wave_pos = Vec.filled(m, 0u32)
-        } else if rt.spec_mode == .Eagle3 && !rt.eagle3_path.is_empty() {
+        } else if !eng.sess.has_conv && rt.spec_mode == .Eagle3 && !rt.eagle3_path.is_empty() {
             let draft = hexnpu_cdsp.active_engine_load_eagle3(eng, rt.eagle3_path) catch { e => {
                 close_chat_engine(rt.slot, move engine)
                 fail ChatOpenError { backend: .Npu, cause: e }

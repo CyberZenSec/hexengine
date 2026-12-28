@@ -53,6 +53,7 @@ pub struct BpeTokenizer {
     pub byte_to_cp: Vec<u32>,
     pub cp_to_byte: Vec<i16>, // indexed by cp in 0..384; -1 if unmapped
     pub ignore_merges: bool = false,
+    pub llama3_pre: bool = false,
 }
 
 // --- GPT-2 Byte <-> Unicode Bijection (Exact RFC / llama.cpp / tiktoken Table) ---
@@ -289,7 +290,7 @@ priv fn finish_tokenizer(
 ) -> BpeTokenizer {
     // Some exporters omit token types or label delimiters as ordinary pieces.
     for marker in [
-        "<|im_start|>", "<|im_sep|>", "<|im_end|>", "<|end|>", "[INST]", "[/INST]", "<s>", "</s>",
+        "<|startoftext|>", "<|im_start|>", "<|im_sep|>", "<|im_end|>", "<|end|>", "[INST]", "[/INST]", "<s>", "</s>",
         "<start_of_turn>", "<end_of_turn>", "<|START_OF_TURN_TOKEN|>", "<|END_OF_TURN_TOKEN|>",
         "<|SYSTEM_TOKEN|>", "<|CHATBOT_TOKEN|>", "<|USER_TOKEN|>",
     ] {
@@ -318,7 +319,8 @@ pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { hexnpu_ir
         TokModel.SentencePiece
     } else { TokModel.Gpt2Bpe }
     let add_space_prefix = gguf.get_bool(gbytes, "tokenizer.ggml.add_space_prefix") ?? (model == .SentencePiece)
-    let default_bos = arch == "llama"
+    let lfm = gguf.get_str(gbytes, "tokenizer.ggml.pre") == .Some("lfm2")
+    let default_bos = arch == "llama" && !lfm
     let add_bos = gguf.get_bool(gbytes, "tokenizer.ggml.add_bos_token") ?? default_bos
 
     let .Some(tok_arr) = gguf.get_array_info(gbytes, "tokenizer.ggml.tokens") else {
@@ -399,9 +401,9 @@ pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { hexnpu_ir
     let template = chat_template_from_tokens(token_to_id)
     let tok = finish_tokenizer(
         move arch, template, move vocab, move token_type, move token_to_id, move merge_rank,
-        move special_tokens, move special_ids, move stop_ids, bos, eos, add_bos, false,
+        move special_tokens, move special_ids, move stop_ids, bos, eos, add_bos, lfm,
     )
-    BpeTokenizer { model, scores, add_space_prefix, ..tok }
+    BpeTokenizer { model, scores, add_space_prefix, llama3_pre: lfm, ..tok }
 }
 
 // --- GPT-2 / Llama-3 / Qwen3 Pre-Tokenization + Rank-Ordered BPE Encoding ---
@@ -499,7 +501,63 @@ priv fn bpe_encode_chunk(tok: BpeTokenizer, chunk: [u8], mut out: Vec<u32>) {
     }
 }
 
-// Split plain text into GPT-2 / Llama-3 style BPE pre-tokens (leading space attaches to word/punct)
+// Llama 3 boundaries matter before the whole-piece lookup. In particular,
+// punctuation consumes trailing newlines and a space never joins a number.
+@derive(Copy, Eq)
+priv enum PreClass { Letter, Number, Space, Line, Punct }
+
+priv fn llama3_plain(tok: BpeTokenizer, text: str, mut out: Vec<u32>) {
+    let bytes: [u8] = text
+    let kinds: Vec<PreClass> = Vec.with_capacity(text.len())
+    let offsets: Vec<u64> = Vec.with_capacity(text.len() + 1)
+    let pos = 0u64
+    for c in text.chars() {
+        offsets.push(pos)
+        let kind: PreClass = if c == '\n' || c == '\r' { .Line }
+            else if std.text.is_alphabetic(c) { .Letter }
+            else if std.text.is_alphanumeric(c) { .Number }
+            else if std.text.is_whitespace(c) { .Space } else { .Punct }
+        kinds.push(kind)
+        pos += utf8_seq_len(text.byte(pos))
+    }
+    offsets.push(pos)
+    let n = kinds.len()
+    let i = 0u64
+    while i < n {
+        let start = i
+        let at = offsets[i]
+        let k = kinds[i]
+        if text.byte(at) == 39 && i + 1 < n {
+            for suffix in ["s", "t", "re", "ve", "m", "ll", "d"] {
+                let end = start + 1 + suffix.len()
+                if end <= n && std.text.eq_fold(text[at + 1..offsets[end]], suffix) { i = end; break }
+            }
+        }
+        if i == start {
+            if k == .Letter || (!(k is .Number | .Line) && i + 1 < n && kinds[i + 1] == .Letter) {
+                i += 1
+                while i < n && kinds[i] == .Letter { i += 1 }
+            } else if k == .Number {
+                while i < n && kinds[i] == .Number && i - start < 3 { i += 1 }
+            } else if k == .Punct || (text.byte(at) == 32 && i + 1 < n && kinds[i + 1] == .Punct) {
+                i += 1
+                while i < n && kinds[i] == .Punct { i += 1 }
+                while i < n && kinds[i] == .Line { i += 1 }
+            } else {
+                let line_end = start
+                while i < n && (kinds[i] is .Space | .Line) {
+                    if kinds[i] == .Line { line_end = i + 1 }
+                    i += 1
+                }
+                if line_end > start { i = line_end }
+                else if i < n && i - start > 1 { i -= 1 }
+            }
+        }
+        bpe_encode_chunk(tok, bytes[at..offsets[i]], mut out)
+    }
+}
+
+// Split plain text into GPT-2 style BPE pre-tokens (leading space attaches to word/punct)
 priv fn bpe_encode_plain(tok: BpeTokenizer, raw: [u8], mut out: Vec<u32>) {
     let n = raw.len()
     let i: u64 = 0u64
@@ -643,9 +701,10 @@ priv fn sp_piece_to_raw_bytes(piece: str, mut out: std.bytes.Bytes) {
     }
 }
 
-priv fn encode_plain(tok: BpeTokenizer, raw: [u8], add_prefix: bool, mut out: Vec<u32>) {
+priv fn encode_plain(tok: BpeTokenizer, raw: str, add_prefix: bool, mut out: Vec<u32>) {
     match tok.model {
         .SentencePiece => sp_encode_plain(tok, raw, add_prefix, mut out)
+        .Gpt2Bpe if tok.llama3_pre => llama3_plain(tok, raw, mut out)
         .Gpt2Bpe => bpe_encode_plain(tok, raw, mut out)
     }
 }
@@ -675,9 +734,8 @@ priv fn match_special_at(tok: BpeTokenizer, raw: [u8], pos: u64) -> Option<(u32,
     if best_len > 0u64 { .Some((best_id, best_len)) } else { .None }
 }
 
-priv fn tokenizer_encode_opts(tok: BpeTokenizer, text: str, add_bos: bool, allow_special: bool) -> Vec<u32> {
+priv fn tokenizer_encode_opts(tok: BpeTokenizer, raw: str, add_bos: bool, allow_special: bool) -> Vec<u32> {
     let out: Vec<u32> = Vec.new()
-    let raw = std.bytes.of_str(text)
     if add_bos && (tok.has_bos || tok.bos_id > 0u32) {
         let already_bos = if allow_special {
             match match_special_at(tok, raw, 0u64) {

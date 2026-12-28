@@ -5,7 +5,7 @@ pub enum RecipeMode { Auto, Standard, Tuned }
 
 @derive(Copy, Eq, std.Show)
 pub enum ArchFamily {
-    DenseLlama, DenseQwen2, DenseQwen3, DenseMistral, DensePhi,
+    DenseLlama, DenseQwen2, DenseQwen3, DenseMistral, DensePhi, HybridLfm2,
     DenseGemma2, DenseGemma3, DenseCommandR, CohereAsr, Unsupported,
 }
 
@@ -25,7 +25,9 @@ pub const BCAP_SOFTCAP: u32 = 8u32
 pub const BCAP_PARALLEL_RES: u32 = 16u32
 pub const BCAP_GEGLU: u32 = 32u32
 
-pub const NPU_SUPPORTED_BCAPS: u32 = BCAP_QK_NORM
+pub const BCAP_SHORTCONV: u32 = 64u32
+
+pub const NPU_SUPPORTED_BCAPS: u32 = BCAP_QK_NORM | BCAP_SHORTCONV
 pub const GPU_SUPPORTED_BCAPS: u32 = BCAP_QK_NORM | BCAP_SWA_RING | BCAP_SANDWICH_NORM | BCAP_SOFTCAP
 
 @derive(Copy, Eq, std.Show)
@@ -45,6 +47,7 @@ pub fn classify_arch_family(arch: str) -> ArchFamily {
         "qwen3" => .DenseQwen3
         "mistral" => .DenseMistral
         "phi3" | "phi4" => .DensePhi
+        "lfm2" => .HybridLfm2
         "gemma2" => .DenseGemma2
         "gemma3" => .DenseGemma3
         "command-r" => .DenseCommandR
@@ -61,6 +64,7 @@ pub fn ArchFamily.block_contract(family: ArchFamily) -> BlockContract {
         .DenseLlama | .DenseMistral | .CohereAsr | .Unsupported => base
         .DenseQwen2 => BlockContract { rope_neox: true, ..base }
         .DenseQwen3 => BlockContract { rope_neox: true, required_caps: BCAP_QK_NORM, ..base }
+        .HybridLfm2 => BlockContract { rope_neox: true, required_caps: BCAP_QK_NORM | BCAP_SHORTCONV, ..base }
         .DensePhi => BlockContract { layout: .FusedQkvGateUp, rope_neox: true, ..base }
         .DenseGemma2 | .DenseGemma3 => BlockContract {
             norm: .RmsUnitOffset, act: .GeGlu, rope_neox: true,
@@ -92,7 +96,7 @@ pub fn describe_bcaps(mask: u32) -> str {
     for (bit, name) in [
         (BCAP_QK_NORM, "QK-norm"), (BCAP_SWA_RING, "sliding-window ring"),
         (BCAP_SANDWICH_NORM, "sandwich norm"), (BCAP_SOFTCAP, "logit softcap"),
-        (BCAP_PARALLEL_RES, "parallel residual"), (BCAP_GEGLU, "GeGLU"),
+        (BCAP_PARALLEL_RES, "parallel residual"), (BCAP_GEGLU, "GeGLU"), (BCAP_SHORTCONV, "ShortConv"),
     ] {
         if (mask & bit) != 0 { names.push(name.clone()) }
     }
@@ -132,6 +136,7 @@ pub fn ArchFamily.recipe(family: ArchFamily, ctx_len: u32, cc: u16, mode: Recipe
         .DenseQwen3 => ("qwen3-tuned", quant_policy_from_preset(.HmxA1Mixed))
         .DenseQwen2 => ("qwen2-tuned", quant_policy_from_preset(.HmxA1))
         .DenseMistral => ("mistral-tuned", quant_policy_from_preset(.HmxA1))
+        .HybridLfm2 => ("lfm2-tuned", quant_policy_from_preset(.HmxA1))
         .DensePhi => ("phi-tuned", quant_policy_from_preset(.HmxA1))
         .DenseLlama => ("llama-tuned", quant_policy_from_preset(.HmxA1))
     }

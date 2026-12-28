@@ -447,6 +447,7 @@ priv struct DecideArgs {
 priv fn parse_decide(args: Vec<str>) -> Result<DecideArgs, str> needs { std.sys.Fs, std.sys.Env } {
     let json = args.contains("--json")
     let i: u64 = if json { 2 } else { 1 }
+    if i < args.len() && args[i] == "--model" { i += 1 }
     if i >= args.len() || args[i].is_empty() || args[i].starts_with("-") { return .Err("decide requires a model") }
     let model = args[i]
     i += 1
@@ -621,7 +622,7 @@ priv const HELP: str = """
       list [model directories...] [--json]
       pull <owner/repo> <filename.gguf> [--dir path] [--json]
       embed <model> <text> [text...] [--pooling mean|last] [--json]
-      decide <model> --state <text|@file> (--noul <q> | --choice <q:a,b,c> | --score <q:1,2,3,4,5>)...
+      decide <model | --model path> --state <text|@file> (--noul <q> | --choice <q:a,b,c> | --score <q:1,2,3,4,5>)...
             [--temp 1.0] [--z-mass fast|sketch|exact] [--scoring auto|single|canonical|seq]
             [--debiased] [--backend auto|npu|gpu] [--ctx N] [--json]
       diagnose <model> [--ops] [--weight-audit]

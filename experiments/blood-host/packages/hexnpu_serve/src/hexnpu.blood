@@ -18,6 +18,9 @@ pub fn main() -> u8 {
             .Ok(.Embed(opts)) => provide { std.os.Libc, hexnpu_cdsp.ArmOryonIsa } {
                 run_embed_cli_texts(resolve_cli_model_path(opts.model), opts.texts, opts.pooling != "mean", opts.json)
             }
+            .Ok(.Decide(opts)) => provide { std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim, LiveChatDevices } {
+                run_decide_cli(opts)
+            }
             .Ok(.Run(opts)) => provide { std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
                 execute_run(opts.clone())
             }

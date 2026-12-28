@@ -436,6 +436,72 @@ priv fn parse_run(args: [str]) -> Result<RunOptions, str> needs { std.sys.Fs, st
     })
 }
 
+priv struct DecideArgs {
+    run: RunOptions,
+    request: DecisionRequest,
+    json: bool,
+}
+
+// Walk question flags in argv order. Separate repeated flag lists would lose
+// the interleaving of choice, score and yes/no questions.
+priv fn parse_decide(args: Vec<str>) -> Result<DecideArgs, str> needs { std.sys.Fs, std.sys.Env } {
+    let json = args.contains("--json")
+    let i: u64 = if json { 2 } else { 1 }
+    if i >= args.len() || args[i].is_empty() || args[i].starts_with("-") { return .Err("decide requires a model") }
+    let model = args[i]
+    i += 1
+    let settings = DecisionSettings {}
+    let state: Option<str> = .None
+    let questions: Vec<DecisionQuestion> = []
+    let backend = "auto"
+    let ctx = "1024"
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--debiased" { settings.debiased_order = true; continue }
+        if i >= args.len() || args[i].starts_with("--") { return .Err("Expected a value for $flag") }
+        let value = args[i]
+        i += 1
+        match flag {
+            "--state" => state = .Some(value.clone())
+            "--noul" | "--choice" | "--score" => {
+                let id = "q${questions.len() + 1}"
+                let text = value.trim()
+                let kind: hexnpu_ir.DecisionKind = .Noul
+                if flag != "--noul" {
+                    let at = value.rfind(":") ?? return .Err("Expected $flag question:label,label")
+                    text = value[..at].trim()
+                    let labels = value[at + 1..].clone().split(",")
+                    for label in mut labels { label = label.trim() }
+                    if flag == "--choice" { kind = .Choice { options: labels } }
+                    else {
+                        let values = score_values(labels)
+                        kind = .Score { levels: labels, values }
+                    }
+                }
+                questions.push(DecisionQuestion { id, text, kind })
+            }
+            "--temp" => settings.temperature = std.num.parse_f64(value) ?? return .Err("Invalid --temp")
+            "--z-mass" => settings.z_mass_mode = value.clone()
+            "--scoring" => settings.scoring = value.clone()
+            "--backend" => backend = value.clone()
+            "--ctx" => {
+                let n = std.num.parse_u64(value) ?? 0
+                if n < 256 || n > 524288 { return .Err("--ctx must be in 256..524288") }
+                ctx = value.clone()
+            }
+            _ => return .Err("Unknown decide flag '$flag'")
+        }
+    }
+    let .Some(raw) = state else { return .Err("decide requires --state text or @file") }
+    let content = if raw.starts_with("@") {
+        std.sys.Fs.read_text(raw[1..].clone()) ?? return .Err("Cannot read UTF-8 state file")
+    } else { raw.clone() }
+    let request = decision_request("", move content, move questions, settings)?
+    let run = parse_run(["serve", "--model", model.clone(), "--backend", backend, "--ctx", ctx])?
+    .Ok(DecideArgs { run, request, json })
+}
+
 priv enum Command {
     Help,
     Doctor(DoctorArgs),
@@ -443,6 +509,7 @@ priv enum Command {
     List(ListArgs),
     Pull(PullArgs),
     Embed(EmbedArgs),
+    Decide(DecideArgs),
     PlanMoe(PlanMoeArgs),
     PlanSafetensors(str),
     PlanBatch(str, u16),
@@ -473,8 +540,8 @@ priv fn parse_command(args: Vec<str>) -> Result<Command, str> needs { std.sys.Fs
         words.push(word.clone())
         if words.len() == 1 { words.push("--json") }
     }
-    if words.is_empty() || !(words[0] is "doctor" | "status" | "list" | "pull" | "plan-moe" | "embed") {
-        return .Err("Expected doctor, status, list, pull, plan-moe or embed with --json")
+    if words.is_empty() || !(words[0] is "doctor" | "status" | "list" | "pull" | "plan-moe" | "embed" | "decide") {
+        return .Err("Expected doctor, status, list, pull, plan-moe, embed or decide with --json")
     }
     parse_words(words)
 }
@@ -524,6 +591,7 @@ priv fn parse_words(args: Vec<str>) -> Result<Command, str> needs { std.sys.Fs, 
             }
             .Ok(.Pull(pull))
         }
+        "decide" => .Ok(.Decide(parse_decide(args)?))
         "embed" => {
             let usage = "Usage: hexnpu embed <model> <text> [text...] [--pooling mean|last] [--json]"
             if args[args.len() - 1] == "--pooling" { return .Err("--pooling requires a value (mean or last)") }
@@ -553,6 +621,9 @@ priv const HELP: str = """
       list [model directories...] [--json]
       pull <owner/repo> <filename.gguf> [--dir path] [--json]
       embed <model> <text> [text...] [--pooling mean|last] [--json]
+      decide <model> --state <text|@file> (--noul <q> | --choice <q:a,b,c> | --score <q:1,2,3,4,5>)...
+            [--temp 1.0] [--z-mass fast|sketch|exact] [--scoring auto|single|canonical|seq]
+            [--debiased] [--backend auto|npu|gpu] [--ctx N] [--json]
       diagnose <model> [--ops] [--weight-audit]
       plan-moe <model> [--json]
       plan-safetensors <file|index|directory>

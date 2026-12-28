@@ -1,0 +1,164 @@
+namespace hexnpu_ir
+
+test "decision simplex, shift invariance and entropy monotonicity" (seed: u64) {
+    verify.property(seed: seed, trials: 128, name: "decision softmax") { mut t =>
+        let n = 2 + t.draw<u64>() % 25
+        let logits: Vec<f64> = []
+        let shifted: Vec<f64> = []
+        let shift = t.draw<i16>().to_f64()
+        let scale = if t.draw<bool>() { 1.0 } else { 1024.0 }
+        for _ in 0..n {
+            let x = ((t.draw<u64>() % 20001).to_f64() - 10000.0) / scale
+            logits.push(x)
+            shifted.push(x + shift)
+        }
+        let temp = (1 + t.draw<u64>() % 1024).to_f64() / 128.0
+        let .Ok(a) = try calibrate_candidate_logits(logits, temp) else { return false }
+        let .Ok(b) = try calibrate_candidate_logits(shifted, temp) else { return false }
+        let .Ok(hot) = try calibrate_candidate_logits(logits, temp * 2.0) else { return false }
+        let sum = 0.0
+        for i in 0..n {
+            let p = a.0[i]
+            if !std.f64.is_finite(p) || p < 0.0 || p > 1.0 || std.f64.abs(p - b.0[i]) > 1.0e-9 { return false }
+            sum += p
+        }
+        std.f64.abs(sum - 1.0) <= 1.0e-9 && a.1 == b.1 && std.f64.is_finite(a.4) &&
+            std.f64.abs(a.3 - b.3) <= 1.0e-9 && std.f64.abs(a.4 - b.4) <= 1.0e-9 && a.4 <= hot.4 + 1.0e-12
+    }
+    let r = calibrate_candidate_logits([-10000.0, 10000.0, 10000.0], 1.0)?
+    assert r.1 == 1 && r.2 == 0.5 && r.3 == 0.0 && r.0[0] == 0.0
+    assert calibrate_candidate_logits([1.0], 1.0)?.3 == 0.0
+}
+
+test "decision calibration rejects non-finite logits before normalization" {
+    assert try { calibrate_candidate_logits([std.f64.NAN], 1.0)? } is .Err(.NonFiniteLogit)
+    assert try { calibrate_candidate_logits([std.f64.INFINITY, std.f64.INFINITY], 1.0)? } is .Err(.NonFiniteLogit)
+    assert try { calibrate_candidate_logits([std.f64.NEG_INFINITY, 0.0], 1.0)? } is .Err(.NonFiniteLogit)
+    assert try { calibrate_candidate_logits([std.f64.NEG_INFINITY, std.f64.NEG_INFINITY], 1.0)? } is .Err(.NonFiniteLogit)
+}
+
+test "decision z mass is shift invariant and counts overlapping tokens once" (seed: u64) {
+    verify.property(seed: seed, trials: 96, name: "decision mass") { mut t =>
+        let x = t.draw<i16>().to_f32()
+        let y = t.draw<i16>().to_f32()
+        let shift = t.draw<i16>().to_f32()
+        let temp = (1 + t.draw<u64>() % 1000).to_f64()
+        let bg = [LogitPair { id: 2, logit: y }, LogitPair { id: 1, logit: x }]
+        let .Ok(a) = try compute_z_mass([1, 1], [x, x], bg, temp) else { return false }
+        let .Ok(b) = try compute_z_mass([1], [x + shift], [LogitPair { id: 2, logit: y + shift }], temp) else { return false }
+        let .Ok(stats) = try calibrate_candidate_logits([x.to_f64(), y.to_f64()], temp) else { return false }
+        a.1 == .Some(2) && a.0 >= 0.0 && a.0 <= 1.0 && std.f64.abs(a.0 - b.0) <= 1.0e-9 &&
+            std.f64.abs(a.0 - stats.0[0]) <= 1.0e-9
+    }
+    let bg = [LogitPair { id: 0, logit: 0.0 }, LogitPair { id: 1, logit: 0.0 }]
+    assert compute_z_mass([1], [0.0], bg, 1.0)? == (0.5, .Some(0))
+    assert compute_z_mass([0, 1], [0.0, 0.0], bg, 1.0)? == (1.0, .None)
+    assert compute_z_mass([1], [0.0], [bg[0], bg[1], bg[0]], 1.0)? == (0.5, .Some(0))
+    assert try { compute_z_mass([1], [0.0], bg, 0.0)? } is .Err(.InvalidTemperature)
+    let mutant = verify.check(seed: seed, name: "overlap") { mut t =>
+        let x = t.draw<i8>().to_f32()
+        let bg = [LogitPair { id: 7, logit: x }, LogitPair { id: 8, logit: x }]
+        let .Ok(correct) = try compute_z_mass([7], [x], bg, 1.0) else { return false }
+        // Mutant adds the candidate again when it occurs in the background.
+        let z = std.f64.exp(x.to_f64())
+        let total = z
+        for p in bg { total += std.f64.exp(p.logit.to_f64()) }
+        std.f64.abs(correct.0 - z / total) < 1.0e-9
+    }
+    verify.breaks("double_count_candidate", mutant, verify.BreakOptions {}).assert_caught()
+}
+
+test "decision variant ownership, scale, policy and nonfinite inputs fail closed" {
+    let p = CalibrationPolicy {}
+    for labels in [Vec.new<str>(), ["x"], ["x", "  "]] {
+        assert try { decision_kind_labels(.Choice { options: labels.clone() })? } is .Err(.EmptyOptions)
+    }
+    assert try { decision_kind_labels(.Choice { options: ["YES", " yes "] })? } is .Err(.DuplicateOption)
+    assert try { decision_kind_labels(.Choice { options: Vec.filled(27, "a") })? } is .Err(.TooManyOptions)
+    assert try { decision_kind_labels(.Score { levels: ["1", "2"], values: [1.0] })? } is .Err(.InvalidScale)
+    assert try { decision_kind_labels(.Score { levels: ["x", "X"], values: [1.0, 2.0] })? } is .Err(.DuplicateOption)
+    assert try { build_decision_result(.Noul, [1.0], p, .None, .None)? } is .Err(.InvalidScale)
+    for x in [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY] {
+        assert try { build_decision_result(.Noul, [0.0, x], p, .None, .None)? } is .Err(.NonFiniteLogit)
+        assert try { decision_kind_labels(.Score { levels: ["1", "2"], values: [1.0, x] })? } is .Err(.InvalidScale)
+        assert try { fold_variant_groups([[(1, x.to_f32())]])? } is .Err(.NonFiniteLogit)
+    }
+    for x in [-1.0f64, std.f64.NAN, std.f64.INFINITY] {
+        assert try { validate_calibration_policy(CalibrationPolicy { temperature: x })? } is .Err(.InvalidTemperature)
+        assert try { validate_calibration_policy(CalibrationPolicy { length_norm_alpha: x })? } is .Err(.InvalidAlpha)
+        assert try { validate_calibration_policy(CalibrationPolicy { min_z_mass_warn: x })? } is .Err(.InvalidScale)
+    }
+    assert try { validate_calibration_policy(CalibrationPolicy { temperature: 0.0 })? } is .Err(.InvalidTemperature)
+    assert try { validate_calibration_policy(CalibrationPolicy { min_z_mass_warn: 1.1 })? } is .Err(.InvalidScale)
+    assert try { fold_variant_groups([[(1, 1.0)], [(1, 2.0)]])? } is .Err(.VariantCollision)
+    let (folded, ids, rows) = fold_variant_groups([[(1, 10000.0), (1, 10000.0), (2, 10000.0)], [(3, 0.0)]])?
+    assert ids.len() == 3 && rows.len() == 3 && folded[0] == 10000.0 + std.f64.ln(2.0)
+    assert option_surface_forms("Yes") == ["Yes", " Yes", "yes", " yes"]
+    assert option_surface_forms("critical") == ["critical", " critical", "Critical", " Critical"]
+    assert option_surface_forms("1").len() == 2
+    assert try { decision_kind_labels(.Choice { options: ["Σ", "ς"] })? } is .Err(.DuplicateOption)
+    let kind = DecisionKind.Score { levels: ["a", "b"], values: [1.0, 5.0] }
+    let r = combine_debiased_probs(kind, [0.1, 0.9], [0.4, 0.6], p, .Some(0.1), .Some("other"))?
+    assert r.winner_label == "b" && r.expected_score == .Some(4.0) && r.low_z_mass && r.margin == 0.5
+    assert r.confidence == 0.75 && r.probs[0] == 0.25 && r.entropy_nats > 0.0
+}
+
+@derive(std.Eq, std.Hash, std.Show)
+priv struct DecisionKv {
+    active: Vec<u32>,
+    last: Vec<u32>,
+    valid_reuse: bool = true,
+    depth: u32,
+}
+
+@derive(Copy)
+priv struct DecisionKvModel { ring_kv: bool, stale: bool }
+
+impl verify.Named<u32> for DecisionKvModel {
+    fn action_name(_m: DecisionKvModel, n: u32) -> str { "prefill $n" }
+}
+
+impl verify.Model<DecisionKv, u32> for DecisionKvModel {
+    fn init(_m: DecisionKvModel, mut out: Vec<DecisionKv>) {
+        out.push(DecisionKv { active: [], last: [], depth: 0 })
+    }
+    fn actions(_m: DecisionKvModel, s: DecisionKv, mut out: Vec<u32>) {
+        if s.depth < 3 { for n in 1..=4u32 { out.push(n) } }
+    }
+    fn step(m: DecisionKvModel, s: DecisionKv, n: u32) -> Option<DecisionKv> {
+        let prompt: Vec<u32> = [40, 41, 42]
+        for i in 0..n { prompt.push(n + i) }
+        let (reuse, active) = decision_kv_transition(s.active, prompt, m.ring_kv)
+        // Distinct questions share exactly three tokens. A repeated question
+        // still needs its final row to produce the hidden state for scoring.
+        let expected = if m.ring_kv || s.last.is_empty() { 0u64 }
+            else if s.last == prompt { prompt.len() - 1 } else { 3u64 }
+        let valid_reuse = reuse <= s.active.len() && reuse < prompt.len() && reuse == expected
+        if m.stale {
+            for i in active.len()..s.active.len() { active.push(s.active[i]) }
+        }
+        .Some(DecisionKv { active, last: prompt, valid_reuse, depth: s.depth + 1 })
+    }
+    fn check(_m: DecisionKvModel, s: DecisionKv, mut broken: Vec<verify.FailureId>) {
+        if !s.valid_reuse {
+            broken.push(verify.FailureId.invariant("decision reuse", .Custom("incorrect prefix length")))
+        }
+        if s.active != s.last {
+            broken.push(verify.FailureId.invariant("decision kv", .Custom("stale tail")))
+        }
+    }
+}
+
+test "decision KV reuses shared prefixes, resets ring KV and drops stale tails" {
+    assert decision_kv_transition([1, 2, 3], [1, 2], false) == (1u64, [1u32, 2])
+    assert decision_kv_transition([1, 2], [1, 2, 3], false) == (2u64, [1u32, 2, 3])
+    for ring_kv in [false, true] {
+        for stale in [false, true] {
+            let model = DecisionKvModel { ring_kv, stale }
+            let proof = verify.spec<DecisionKvModel, DecisionKv, u32>(model)
+                .try_explore(verify.ExploreOptions { name: "decision prefix" }).verdict
+            if stale { verify.breaks("skip_truncate", proof, verify.BreakOptions { op: .Some("decision kv") }).assert_caught() }
+            else { proof.assert_proved() }
+        }
+    }
+}

@@ -233,6 +233,7 @@ priv struct GpuPackJob {
 pub linear struct CompiledGgufGpu {
     pub sess: hexnpu_gpu.AdrenoSession,
     priv kv_name: str,
+    priv ring_kv: bool,
     pub vocab: hexnpu_cdsp.CompiledVocab,
     pub info: hexnpu_gpu.AdrenoSessionInfo,
     pub n_ops: u32,
@@ -662,6 +663,7 @@ pub fn compile_gguf_to_adreno(
     CompiledGgufGpu {
         sess: sess,
         kv_name,
+        ring_kv: ext.sliding_window.any { sw => sw > 0 },
         vocab: vocab,
         info: sinfo,
         n_ops: ir_ops.len().to_u32(),
@@ -775,7 +777,7 @@ pub fn run_live_gpu_gguf(
     let compiled = compile_gguf_to_adreno(gguf_path, opts)?
     let compile_ms = (std.perf.now_ns() - t_c0).to_f64() / 1.0e6
 
-    let CompiledGgufGpu { sess, kv_name, vocab, info: sinfo, n_ops, n_matmuls, mixed_tensors, mixed_saved_bytes } = compiled
+    let CompiledGgufGpu { sess, kv_name, vocab, info: sinfo, n_ops, n_matmuls, mixed_tensors, mixed_saved_bytes, .. } = compiled
     let hdr = vocab.hdr.clone()
     let dim = hdr.dim.to_u64()
     let vocab_size = hdr.vocab_size.to_u64()

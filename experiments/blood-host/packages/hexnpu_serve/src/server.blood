@@ -22,6 +22,7 @@ pub linear struct SseGenFlight {
     pub queued_pos: u64,
     pub stop_after_queue: bool,
     pub done: bool,
+    priv failed: bool = false,
     priv output: ChatOutput,
     pub pending_utf8: Vec<u8>,
     pub emitted_ids: Vec<u32>,
@@ -37,7 +38,7 @@ priv fn sse_flight_close(move fl: SseGenFlight) {
         kv_slot: _, kv_base: _, kv_cap: _, kv_pos: _, batch_slot: _,
         prompt_len: _, max_tokens: _,
         step_idx: _, next_tok: _, last_emitted_tok: _, has_next_tok: _, queued_toks: _, queued_pos: _, stop_after_queue: _,
-        done: _, output: _, pending_utf8: _, emitted_ids: _, grammar_list, sampler: _, step_in: _, step_out: _,
+        done: _, failed: _, output: _, pending_utf8: _, emitted_ids: _, grammar_list, sampler: _, step_in: _, step_out: _,
     } = fl
     grammar_list.drain_with { move gs => hexnpu_tok.grammar_session_close(move gs) }
 }
@@ -85,10 +86,10 @@ priv struct FlightSampler {
 }
 
 priv fn server_pick_token(
-    mut eng: hexnpu_cdsp.ActiveServerEngine, hidden: [f32], mut sampler: FlightSampler,
+    vocab: hexnpu_cdsp.CompiledVocab, mut sk: hexnpu_cdsp.SketchLm, hidden: [f32], mut sampler: FlightSampler,
     mut grammars: Vec<hexnpu_tok.GrammarSession>, tok: hexnpu_tok.BpeTokenizer,
 ) -> Option<u32> needs { std.tasks.Tasks } {
-    let .Some((id, logits)) = sampler.state.pick(mut eng, hidden, mut grammars) else { return .None }
+    let .Some((id, logits)) = sampler.state.pick_vocab(vocab, mut sk, hidden, mut grammars) else { return .None }
     if !logits.is_empty() { sampler.records.push(token_logprob(tok, logits, id, sampler.top_n)) }
     .Some(id)
 }
@@ -105,6 +106,34 @@ priv fn scheduler_mark_prefilled(mut s: BatchScheduler, h: RequestSlot, pos: u32
     }
 }
 
+priv struct ModelSwitchError { message: str }
+
+priv fn prefill_and_pick(
+    mut engines: Vec<ChatEngine>, ids: [u32], reuse: u64, base: u32, mut input: [f32], mut hidden: [f32],
+    mut sampler: FlightSampler, mut grammars: Vec<hexnpu_tok.GrammarSession>, tok: hexnpu_tok.BpeTokenizer,
+) -> Option<u32> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices }
+    fails { hexnpu_cdsp.NpuError } {
+    let engine = engines.pop_linear() catch { NotFound { .. } => fail hexnpu_cdsp.NpuError.StepFailed(-5) }
+    match move engine {
+        .Npu(eng) => {
+            let result = try {
+                hexnpu_cdsp.active_engine_prefill_slot(mut eng, ids, reuse, base, mut input, mut hidden)?
+                server_pick_token(eng.vocab, mut eng.sk, hidden, mut sampler, mut grammars, tok)
+            }
+            engines.push_linear(.Npu(move eng))
+            result?
+        }
+        .Gpu(eng) => {
+            let result = try {
+                prefill_gpu(mut eng, ids, reuse, mut hidden)?
+                server_pick_token(eng.vocab, mut eng.sk, hidden, mut sampler, mut grammars, tok)
+            }
+            engines.push_linear(.Gpu(move eng))
+            result?
+        }
+    }
+}
+
 priv fn server_begin_flight(
     mut rt: ServerRuntime,
     req: ParsedChatReq,
@@ -112,10 +141,14 @@ priv fn server_begin_flight(
     meta: http.RequestMeta,
     tenant: str,
     now_ms: u64,
-) -> SseGenFlight needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError, hexnpu_ir.PrefillError, hexnpu_ir.SchemaError } {
+) -> SseGenFlight needs {
+    std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.Runtime, ChatDevices,
+} fails { ChatOpenError, ModelSwitchError, hexnpu_cdsp.NpuError, hexnpu_ir.PrefillError, hexnpu_ir.SchemaError } {
     if !rt.no_model_switch && !req.req_model.is_empty() && !matches_active_model(req.req_model, rt.model_name) {
         if resolve_selectable_model_in_dirs(rt.model_dirs, req.req_model) is .Some(_) {
-            let _ = server_switch_model(mut rt, req.req_model, now_ms)
+            if server_switch_model(mut rt, req.req_model, now_ms) is .Err(message) {
+                fail ModelSwitchError { message }
+            }
         }
     }
     server_ensure_active(mut rt, now_ms)?
@@ -125,68 +158,47 @@ priv fn server_begin_flight(
     if prompt_ids.len() == 0u64 { fail hexnpu_ir.PrefillError.EmptyPrompt }
     let prompt_len = prompt_ids.len().to_u32()
 
-    let eng = match try { rt.active_eng.pop_linear()? } {
-        .Ok(e) => e
-        .Err(_) => fail hexnpu_ir.PrefillError.PartialFailure { completed: 0, total: prompt_len }
+    let (eff_max_seq, dim, cpu_r, ring_kv) = match rt.active_eng.view_linear()[0] {
+        .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, false)
+        .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv)
     }
-    let eff_max_seq = hexnpu_cdsp.active_engine_max_seq(eng)
     rt.slot_cap = compute_slot_cap(eff_max_seq, rt.max_cc)
-
     let kv_cap = rt.slot_cap
     if prompt_ids.len() >= kv_cap {
-        rt.active_eng.push_linear(move eng)
         fail hexnpu_ir.PrefillError.EmbedOutOfRange { tok_id: prompt_len, vocab_size: kv_cap }
     }
-    let ns = request_namespace(rt, eng.cpu_r, tenant)
+    let gs_list: Vec<hexnpu_tok.GrammarSession> = Vec.new_linear()
+    errdefer gs_list.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+    if req.json_schema is .Some(schema_str) {
+        if rt.gv_list.is_empty() { fail hexnpu_ir.SchemaError.InvalidSchema }
+        gs_list.push_linear(hexnpu_tok.grammar_session_json_schema(rt.gv_list.view_linear()[0], schema_str)?)
+    }
+    // A sliding-window ring may already have overwritten an earlier prefix.
+    if ring_kv { clear_active_kv(mut rt) }
+    let ns = request_namespace(rt, cpu_r, tenant)
     let (batch_slot, reuse_n) = match (try admit_prompt(mut rt, meta.request_id, ns, prompt_ids)) {
         .Ok(h) => h
-        .Err(_) => {
-            rt.active_eng.push_linear(move eng)
-            fail hexnpu_ir.PrefillError.PartialFailure { completed: 0, total: prompt_len }
-        }
+        .Err(_) => fail hexnpu_ir.PrefillError.PartialFailure { completed: 0, total: prompt_len }
     }
     let kv_slot = batch_slot.index.to_u32()
     let kv_base = kv_slot * kv_cap
-
-    let dim = hexnpu_cdsp.active_engine_dim(eng)
     let step_in = Vec.filled<f32>(dim, 0.0)
     let step_out = Vec.filled<f32>(dim, 0.0)
-
-    let pf_res = try { hexnpu_cdsp.active_engine_prefill_slot(mut eng, prompt_ids, reuse_n, kv_base, mut step_in, mut step_out)? }
-    if pf_res is .Err(e) {
-        if rt.max_cc <= 1 { clear_active_kv(mut rt) } else { clear_slot_kv(mut rt, batch_slot.index) }
-        scheduler_release_slot(mut rt.scheduler, batch_slot)
-        rt.active_eng.push_linear(move eng)
-        fail e
-    }
-
     let samp = FlightSampler {
         state: hexnpu_cdsp.RequestSampler.new(req.sampling, req.logprobs && protocol == .OpenAi, prompt_ids),
         top_n: req.top_logprobs, records: [],
     }
-    remember_prompt(mut rt, batch_slot.index, ns, move prompt_ids)
-
-    let gs_list: Vec<hexnpu_tok.GrammarSession> = Vec.new_linear()
-    if req.json_schema is .Some(schema_str) {
-        if rt.gv_list.len() == 0u64 {
-            gs_list.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+    let first = prefill_and_pick(
+        mut rt.active_eng, prompt_ids, reuse_n, kv_base, mut step_in, mut step_out, mut samp, mut gs_list, rt.tok,
+    ) catch {
+        e => {
+            if rt.max_cc <= 1 { clear_active_kv(mut rt) } else { clear_slot_kv(mut rt, batch_slot.index) }
             scheduler_release_slot(mut rt.scheduler, batch_slot)
-            rt.active_eng.push_linear(move eng)
-            fail hexnpu_ir.SchemaError.InvalidSchema
-        }
-        let gvv = rt.gv_list.view_linear()
-        match try { hexnpu_tok.grammar_session_json_schema(gvv[0], schema_str)? } {
-            .Ok(gs) => gs_list.push_linear(move gs)
-            .Err(se) => {
-                gs_list.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
-                scheduler_release_slot(mut rt.scheduler, batch_slot)
-                rt.active_eng.push_linear(move eng)
-                fail se
-            }
+            fail e
         }
     }
-
-    let (first_tok, has_first) = match server_pick_token(mut eng, step_out, mut samp, mut gs_list, rt.tok) {
+    remember_prompt(mut rt, batch_slot.index, ns, move prompt_ids)
+    let (first_tok, has_first) = match first {
         .Some(tid) => (tid, true)
         .None => (0u32, false)
     }
@@ -197,7 +209,6 @@ priv fn server_begin_flight(
         scheduler_release_slot(mut rt.scheduler, batch_slot)
     }
 
-    rt.active_eng.push_linear(move eng)
     rt.next_flight_id += 1u64
 
     SseGenFlight {
@@ -243,7 +254,8 @@ priv fn flight_needs_batched_step(fl: SseGenFlight) -> bool {
 priv fn server_step_multi_seq_wave(mut rt: ServerRuntime, now_ms: u64) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime } {
     if rt.active_flight.len() == 0u64 || rt.active_eng.len() == 0u64 { return false }
     let eng = match try { rt.active_eng.pop_linear()? } {
-        .Ok(e) => e
+        .Ok(.Npu(e)) => e
+        .Ok(.Gpu(g)) => { rt.active_eng.push_linear(.Gpu(move g)); return false }
         .Err(_) => return false
     }
     let dim = hexnpu_cdsp.active_engine_dim(eng)
@@ -263,7 +275,7 @@ priv fn server_step_multi_seq_wave(mut rt: ServerRuntime, now_ms: u64) -> bool n
     if m_u == 0u64 {
         ready_fl.drain_with { move fl => rt.active_flight.push_linear(move fl) }
         keep_fl.drain_with { move fl => rt.active_flight.push_linear(move fl) }
-        rt.active_eng.push_linear(move eng)
+        rt.active_eng.push_linear(.Npu(move eng))
         return false
     }
     rt.last_activity_ms = now_ms
@@ -310,7 +322,7 @@ priv fn server_step_multi_seq_wave(mut rt: ServerRuntime, now_ms: u64) -> bool n
             rt.slot_kv_tokens[slot_idx].push(fl.last_emitted_tok)
             fl.kv_pos += 1u32
             let row_slice = batch_out[idx * dim..(idx + 1u64) * dim]
-            match server_pick_token(mut eng, row_slice, mut fl.sampler, mut fl.grammar_list, rt.tok) {
+            match server_pick_token(eng.vocab, mut eng.sk, row_slice, mut fl.sampler, mut fl.grammar_list, rt.tok) {
                 .Some(nt) => {
                     fl.next_tok = nt
                     fl.has_next_tok = true
@@ -329,7 +341,7 @@ priv fn server_step_multi_seq_wave(mut rt: ServerRuntime, now_ms: u64) -> bool n
         rt.active_flight.push_linear(move fl)
     }
     keep_fl.drain_with { move fl => rt.active_flight.push_linear(move fl) }
-    rt.active_eng.push_linear(move eng)
+    rt.active_eng.push_linear(.Npu(move eng))
     true
 }
 
@@ -405,17 +417,39 @@ priv fn server_advance_flight(
     mut rt: ServerRuntime,
     mut fl: SseGenFlight,
     now_ms: u64,
-) -> (str, bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime } {
+) -> (str, bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } {
     rt.last_activity_ms = now_ms
     if !fl.done && !fl.has_next_tok { server_decode_next(mut rt, mut fl) }
     let (piece, done, _) = server_emit_ready_token(rt.tok, mut fl)
     (piece, done)
 }
 
-priv fn server_decode_next(mut rt: ServerRuntime, mut fl: SseGenFlight) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime } {
+priv fn server_decode_next(mut rt: ServerRuntime, mut fl: SseGenFlight) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } {
     let cur_tok = fl.last_emitted_tok
     let eng = match try { rt.active_eng.pop_linear()? } {
-        .Ok(e) => e
+        .Ok(.Npu(e)) => e
+        .Ok(.Gpu(g)) => {
+            let result = try {
+                hexnpu_cdsp.compiled_vocab_read_emb(g.vocab, cur_tok, mut fl.step_in)?
+                let _ = hexnpu_cdsp.thermal_monitor_step(mut g.monitor, false)
+                ChatDevices.step_gpu(mut g.sess, fl.step_in, mut fl.step_out, fl.kv_pos, 1)?
+                server_pick_token(g.vocab, mut g.sk, fl.step_out, mut fl.sampler, mut fl.grammar_list, rt.tok)
+            }
+            rt.active_eng.push_linear(.Gpu(move g))
+            match result {
+                .Ok(next) => {
+                    rt.active_kv_tokens.push(cur_tok)
+                    fl.kv_pos += 1
+                    if next is .Some(id) { fl.next_tok = id; fl.has_next_tok = true } else { fl.done = true }
+                }
+                .Err(_) => {
+                    clear_active_kv(mut rt)
+                    fl.failed = true
+                    fl.done = true
+                }
+            }
+            return
+        }
         .Err(_) => { fl.done = true; return }
     }
 
@@ -458,7 +492,7 @@ priv fn server_decode_next(mut rt: ServerRuntime, mut fl: SseGenFlight) needs { 
             let r: u64 = 0u64
             let empty_pick = false
             while r < m {
-                match server_pick_token(mut eng, batch_out[r * dim..(r + 1u64) * dim], mut fl.sampler, mut fl.grammar_list, rt.tok) {
+                match server_pick_token(eng.vocab, mut eng.sk, batch_out[r * dim..(r + 1u64) * dim], mut fl.sampler, mut fl.grammar_list, rt.tok) {
                     .Some(tr) => {
                         if !hexnpu_cdsp.record_target(mut target_toks, draft, rt.tok.stop_ids, tr) { break }
                     }
@@ -509,7 +543,7 @@ priv fn server_decode_next(mut rt: ServerRuntime, mut fl: SseGenFlight) needs { 
             clear_active_kv(mut rt)
             fl.done = true
         }
-        rt.active_eng.push_linear(move eng)
+        rt.active_eng.push_linear(.Npu(move eng))
         return
     }
 
@@ -520,7 +554,7 @@ priv fn server_decode_next(mut rt: ServerRuntime, mut fl: SseGenFlight) needs { 
     if step.is_ok() {
         rt.active_kv_tokens.push(cur_tok)
         fl.kv_pos += 1
-        match server_pick_token(mut eng, fl.step_out, mut fl.sampler, mut fl.grammar_list, rt.tok) {
+        match server_pick_token(eng.vocab, mut eng.sk, fl.step_out, mut fl.sampler, mut fl.grammar_list, rt.tok) {
             .Some(nt) => { fl.next_tok = nt; fl.has_next_tok = true }
             .None => { fl.has_next_tok = false; fl.done = true }
         }
@@ -528,15 +562,19 @@ priv fn server_decode_next(mut rt: ServerRuntime, mut fl: SseGenFlight) needs { 
         clear_active_kv(mut rt)
         fl.done = true
     }
-    rt.active_eng.push_linear(move eng)
+    rt.active_eng.push_linear(.Npu(move eng))
 }
 
 pub struct HttpOptions {
+    pub backend: TargetBackend = .Npu,
     pub host: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST,
     pub api_key: str = "",
     pub alias: str = "",
     pub no_model_switch: bool = false,
 }
+
+@derive(Copy)
+pub enum HttpStartError { Signals, Bind }
 
 pub fn run_http_server(
     gguf_path: str,
@@ -551,37 +589,36 @@ pub fn run_http_server(
     prefix_cache: bool = true,
     move options: HttpOptions = HttpOptions {},
 ) needs {
-    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, hexnpu_cdsp.Runtime,
-} fails { hexnpu_cdsp.NpuError } {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, hexnpu_cdsp.Runtime, ChatDevices,
+} fails { hexnpu_cdsp.NpuError, ChatOpenError, HttpStartError } {
     // Block shutdown signals before the pool and FastRPC start their threads.
     let signals = std.sys.Signals.open([.Int, .Term]) catch {
-        std.sys.IoError { .. } => fail hexnpu_cdsp.NpuError.ServeFailed
+        std.sys.IoError { .. } => fail HttpStartError.Signals
     }
     defer { let _ = try signals.close() }
-    let HttpOptions { host, api_key, alias, no_model_switch } = options
+    let HttpOptions { host, api_key, alias, no_model_switch, backend } = options
     let rt = prepare_runtime(
         gguf_path, asr_gguf_path, asr_policy, compile_opts, idle_ms, spec_mode, spec_k, max_cc_req, prefix_cache,
-        alias, no_model_switch,
+        alias, no_model_switch, backend,
     )?
     let now_ms = rt.last_activity_ms
-    let eff_cc = rt.max_cc
-    // Pre-warm CDSP session (LLM or ASR) on startup so first request is instant!
-    let warm_ok = try {
+    // Publish only after the requested model has a working engine.
+    try {
         if rt.has_llm {
             server_ensure_active(mut rt, now_ms)?
         } else {
             server_ensure_asr_active(mut rt, "", now_ms)?
         }
-        true
     } catch {
         e => {
             server_runtime_close(move rt)
             fail e
         }
     }
-    let _ = warm_ok
 
-    let tick_interval: u64 = if eff_cc > 1u16 { 4u64 } else { 1000u64 }
+    let eff_cc = rt.max_cc
+    // Auto can switch back to a batched NPU model later.
+    let tick_interval: u64 = if rt.scheduler.capacity() > 1 && rt.requested != .Gpu { 4u64 } else { 1000u64 }
     let cfg = http.ServerConfig {
         addr: host.bits(),
         port,
@@ -597,7 +634,7 @@ pub fn run_http_server(
             rt.state_file = state.clone()
             let rt_s = std.sync.Shared.new_mutex(move rt)
             let auth = if api_key.is_empty() { "off" } else { "on" }
-            server_log("[hexnpu-server] Listening on http://${host.text()}:$bound_port (auth=$auth, locked=$no_model_switch, cc=$eff_cc, idle=$idle_ms ms)\n")
+            server_log("[hexnpu-server] Listening on http://${host.text()}:$bound_port (backend=${record.backend}, auth=$auth, locked=$no_model_switch, cc=$eff_cc, idle=$idle_ms ms)\n")
             let _ = provide {
                 HexEngineHttpExchange(std.sync.Shared.share(rt_s), move api_key, .Some(handle.share())),
                 IdleReleaseTicker(std.sync.Shared.share(rt_s), handle.share()),
@@ -621,7 +658,7 @@ pub fn run_http_server(
         }
         .Err(_) => {
             server_runtime_close(move rt)
-            fail hexnpu_cdsp.NpuError.OpenFailed { code: -98i32 }
+            fail HttpStartError.Bind
         }
     }
 }

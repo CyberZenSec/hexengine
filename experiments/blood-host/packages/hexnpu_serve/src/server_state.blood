@@ -31,9 +31,17 @@ priv fn read_state(path: str) -> ServerStateRecord needs { std.sys.Fs } fails { 
     std.json.decode_bytes<ServerStateRecord>(bytes)?
 }
 
+priv fn cdsp_active(rt: ServerRuntime) -> bool {
+    !rt.active_asr.is_empty() || (rt.backend == .Npu && !rt.active_eng.is_empty())
+}
+
+priv fn active_backend(rt: ServerRuntime) -> str {
+    if rt.has_llm && rt.active_asr.is_empty() && rt.backend == .Gpu { "gpu" } else { "npu" }
+}
+
 priv fn active_model_info(rt: ServerRuntime) -> (str, str) {
-    if !rt.has_llm || !rt.active_asr.is_empty() { return (model_display_name(rt.asr_gguf_path), "asr-npu") }
-    (model_display_name(rt.gguf_path), "npu")
+    let path = if !rt.has_llm || !rt.active_asr.is_empty() { rt.asr_gguf_path } else { rt.gguf_path }
+    (model_display_name(path), active_backend(rt))
 }
 
 // The bind address can be a wildcard. Give local clients a connectable URL.

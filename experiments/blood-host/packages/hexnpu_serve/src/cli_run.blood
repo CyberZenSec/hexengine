@@ -299,25 +299,42 @@ priv fn run_npu(
         .TestMoe => hexnpu_cdsp.run_live_moe_parity_proof(slot)?
         .BenchSlruMoe => hexnpu_cdsp.run_live_slru_moe_proof(slot, if opts.explicit_model { opts.model.clone() } else { "" })?
         .BenchCc => hexnpu_cdsp.run_live_multi_seq_bench(slot, opts.model, compile, opts.cc, opts.tokens)?
-        .Serve => {
-            let api_key = match read_api_key(a.api_key_file) {
-                .Ok(value) => value
-                .Err(msg) => return cli_error(msg)
-            }
-            let primary = if !opts.explicit_model && !a.asr_model.is_empty() { "" } else { opts.model.clone() }
-            run_http_server(
-                primary, a.asr_model, asr_policy(opts, compile), opts.port, compile, opts.idle_ms,
-                opts.spec.mode, opts.spec.spec_k, opts.cc, a.prefix_cache,
-                HttpOptions { host: opts.host, api_key, alias: a.alias.clone(), no_model_switch: a.no_model_switch },
-            )?
-        }
         .Generate => {
             let effective = if compile.recipe_mode == .Tuned {
                 compile.for_arch(hexnpu_cdsp.gguf_architecture(opts.model))
             } else { compile }
             hexnpu_cdsp.run_live_npu_gguf(slot, opts.model, [], a.prompt, lm_mode(a), opts.spec, effective, opts.tokens)?
         }
-        .EmitAbi | .BenchDyn => return 1
+        .Serve | .EmitAbi | .BenchDyn => return 1
+    }
+    0
+}
+
+priv fn run_serve(
+    opts: RunOptions, compile: hexnpu_cdsp.CompileOptions,
+) -> u8 needs { std.sys.Host, std.tasks.Tasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+    let a = opts.args
+    if !a.safetensors.is_empty() || !a.hex2_cache.is_empty() {
+        return cli_error("serve requires a GGUF model")
+    }
+    let api_key = match read_api_key(a.api_key_file) {
+        .Ok(value) => value
+        .Err(msg) => return cli_error(msg)
+    }
+    let primary = if !opts.explicit_model && !a.asr_model.is_empty() { "" } else { opts.model.clone() }
+    let options = HttpOptions {
+        host: opts.host, api_key, alias: a.alias.clone(), no_model_switch: a.no_model_switch, backend: opts.backend,
+    }
+    provide { LiveChatDevices } {
+        run_http_server(
+            primary, a.asr_model, asr_policy(opts, compile), opts.port, compile, opts.idle_ms,
+            opts.spec.mode, opts.spec.spec_k, opts.cc, a.prefix_cache, move options,
+        )?
+    } catch {
+        HttpStartError.Signals => return cli_error("Cannot register HTTP shutdown signals")
+        HttpStartError.Bind => return cli_error("Cannot bind HTTP server to ${opts.host.text()}:${opts.port}")
+        ChatOpenError { backend, cause } => return backend_error(cause, backend == .Gpu)
+        e => return backend_error(e, false)
     }
     0
 }
@@ -348,14 +365,17 @@ priv fn backend_error(err: hexnpu_cdsp.NpuError, gpu: bool) -> u8 needs { std.sy
         .InvalidHex2(code) => (7, if gpu { "invalid GPU plan/model: $code" } else { "invalid .hex2: $code" })
         .GgufFailed(code) => (8, "gguf load failed: $code")
     }
-    write_line("$message\n")
+    std.sys.Stdio.eprintln(message)
+    if !gpu && npu_unavailable(err) { std.sys.Stdio.eprintln(npu_hint(err)) }
     status
 }
 
 priv fn execute_run(
     move opts: RunOptions,
 ) -> u8 needs { std.sys.Host, std.tasks.Tasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
-    if opts.backend == .Auto { auto_backend(mut opts) }
+    let requested = opts.backend
+    // Serving resolves the original policy on each model open, including reloads.
+    if requested == .Auto && opts.mode != .Serve { auto_backend(mut opts) }
     if !opts.args.serve && !opts.args.diagnose && !opts.args.ops && !opts.args.weight_audit {
         if opts.backend == .EmbeddingCpu {
             if opts.args.prompt.is_empty() { return cli_error("embedding model requires --prompt <text> (or use `hexnpu embed <model> <text>`)") }
@@ -377,11 +397,20 @@ priv fn execute_run(
         .Ok(c) => c
         .Err(msg) => return cli_error(msg)
     }
-    if opts.backend == .Gpu {
-        run_gpu(opts, compile) catch { e => return backend_error(e, true) }
-        return 0
+    if opts.mode == .Serve { return run_serve(opts, compile) }
+    if opts.backend != .Gpu {
+        match try { run_npu(opts, compile)? } {
+            .Ok(status) => return status
+            .Err(err) => {
+                if opts.mode != .Generate || !retry_on_gpu(requested, opts.backend, err) {
+                    return backend_error(err, false)
+                }
+                log_gpu_fallback(err)
+            }
+        }
     }
-    run_npu(opts, compile) catch { e => backend_error(e, false) }
+    run_gpu(opts, compile) catch { e => return backend_error(e, true) }
+    0
 }
 
 priv fn cli_error(

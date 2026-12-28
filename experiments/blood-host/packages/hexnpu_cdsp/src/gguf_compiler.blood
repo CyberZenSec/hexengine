@@ -2154,7 +2154,7 @@ pub fn cdsp_init_session_with_kv_layers(
     let n_arenas = av.len()
     let clean_addrs: Vec<u64> = Vec.with_capacity(n_arenas)
     let clean_lens: Vec<u64> = Vec.with_capacity(n_arenas)
-    let atw = std.bytes.Writer.with_capacity(8u64 + hexnpu_ir.HEX2_MAX_ARENAS * 16u64)
+    let atw = Vec.with_capacity<u8>(8u64 + hexnpu_ir.HEX2_MAX_ARENAS * 16u64)
     atw.push_u32_le(n_arenas.to_u32())
     atw.push_u32_le(0u32)
     let a: u64 = 0u64
@@ -2181,8 +2181,7 @@ pub fn cdsp_init_session_with_kv_layers(
     std.tasks.par_for_chunks_mut(mut dummy_a, 1u64) { idx, _sl =>
         fastrpc_dc_clean(addrs_v[idx], 0u64, lens_v[idx])
     }
-    let at_bytes = atw.into_vec()
-    fastrpc_rpcmem_write(work.addr, hexnpu_ir.HEX2_WORK_ARENA_OFF, at_bytes, at_bytes.len())
+    fastrpc_rpcmem_write(work.addr, hexnpu_ir.HEX2_WORK_ARENA_OFF, atw, atw.len())
 
     let layer_b = hexnpu_ir.kv_layer_bytes(ctx_len, kv_dim, kv_fmt)
     if layer_b == 0u32 || layer_b.to_u64() > hexnpu_ir.HEX2_ARENA_MAX_BYTES {
@@ -2234,7 +2233,7 @@ pub fn cdsp_init_session_with_kv_layers(
     }
 
     let kvv = kv_slabs.view_linear()
-    let ktw = std.bytes.Writer.with_capacity(8u64 + hexnpu_ir.HEX2_MAX_ARENAS * 16u64 + hexnpu_ir.HEX2_MAX_LAYERS * 8u64)
+    let ktw = Vec.with_capacity<u8>(8u64 + hexnpu_ir.HEX2_MAX_ARENAS * 16u64 + hexnpu_ir.HEX2_MAX_LAYERS * 8u64)
     ktw.push_u32_le(n_kv.to_u32())
     ktw.push_u32_le(0u32)
     a = 0u64
@@ -2260,8 +2259,7 @@ pub fn cdsp_init_session_with_kv_layers(
         ktw.push_u32_le(if li_u < n_layers { (li_u % per) * layer_b } else { 0u32 })
         li_u += 1u32
     }
-    let kt_bytes = ktw.into_vec()
-    fastrpc_rpcmem_write(work.addr, hexnpu_ir.HEX2_WORK_KV_TABLE_OFF, kt_bytes, kt_bytes.len())
+    fastrpc_rpcmem_write(work.addr, hexnpu_ir.HEX2_WORK_KV_TABLE_OFF, ktw, ktw.len())
     fastrpc_dc_clean(work.addr, 0u64, hexnpu_ir.HEX2_WORK_IN_OFF)
 
     let info_out: Vec<u32> = [0u32, 0u32, 0u32]

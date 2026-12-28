@@ -71,7 +71,7 @@ int32_t n = h > 0 ? hexengine_generate(h, prompt, prompt_len, 16, 0.0f, out, siz
 if (h > 0) hexengine_close(h);
 ```
 
-Build from source with [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang 20 or newer.
+Build from source with [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and Clang 20 or newer.
 Blood keeps its workspace store in the user cache. The commands below use `.blood/` for build outputs, so a warning about ignoring that directory as a workspace store is expected.
 
 ```sh

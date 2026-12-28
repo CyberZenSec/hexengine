@@ -411,12 +411,12 @@ priv fn compile_moe_gguf_to_hex3(bytes: [u8], ctx_len: u32) -> Result<MoeHex3Pla
     let prefix = std.bytes.Bytes.zeroed(arena_sizes[0])
     prefix.copy_from_slice(0, hexnpu_ir.encode_hex2_header(header), 0, 168)
     prefix.copy_from_slice(header.ext_off.to_u64(), hexnpu_ir.encode_hex2_ext_hdr(ext), 0, 128)
-    let manifest = std.bytes.Writer.with_capacity(manifest_bytes)
+    let manifest = Vec.with_capacity<u8>(manifest_bytes)
     for op in prog.ops { hexnpu_ir.push_vm_inst(mut manifest, hexnpu_ir.lower_npu_op(op)) }
-    prefix.copy_from_slice(manifest_off, manifest.into_vec(), 0, manifest_bytes)
-    let locs = std.bytes.Writer.with_capacity(prog.locations.len() * 24)
+    prefix.copy_from_slice(manifest_off, manifest, 0, manifest_bytes)
+    let locs = Vec.with_capacity<u8>(prog.locations.len() * 24)
     for loc in prog.locations { hexnpu_ir.push_hex2_expert_loc(mut locs, loc) }
-    prefix.copy_from_slice(table, locs.into_vec(), 0, prog.locations.len() * 24)
+    prefix.copy_from_slice(table, locs, 0, prog.locations.len() * 24)
     prefix.copy_from_slice(sram_off, prog.sram, 0, sram_bytes)
     .Ok(MoeHex3Plan { header, ext, proof, arena_sizes, va_bytes, src: bytes, prefix, jobs: prog.jobs })
 }

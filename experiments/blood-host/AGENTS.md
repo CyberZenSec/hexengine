@@ -54,9 +54,10 @@ Everything in `experiments/blood-host/` moves toward these 7 root pillars (no ol
 - **`ActiveCdspSlot`** enforces the Snapdragon hardware law: strictly **one live `linear struct CdspSession`** at a time, with compiler-enforced `serve_stop` → `cdsp_release` → `munmap` → `cdsp_close` → `rpcmem_free` teardown.
 - **`linear struct SoCWorkerPool`** replaces ad-hoc per-token `fork` lists and fixed `step_flags[n_decode]` arrays with a reusable, unbounded streaming pool using `std.sync.Semaphore` + `CachePadded<Atomic<u32>>` + `WaitFlag` + `CancelToken` (zero per-token spawns/mallocs, parked during LM-Head).
 
-### Pillar 6: Single-Source-of-Truth ABI Actually `#include`d Across C / DSP / GPU
-- Shared structs (`Hex2Header`, `Hex2VmInst`, `Hex2Mbox`, `Hex2StepDesc`, `Hex2ArenaEntry`, `Hex2ArenaTable`, `Hex2KvTable`, `Hex2GpuMatmulUniform`) live once in Blood (`src/abi_types.blood`) with `@repr(C) @derive(abi.C)` / `@derive(abi.Wgsl)`.
-- `generated/hex2_blood_abi.h` (0644) is **actually `#include`d** by `c_src/fastrpc_shim.c` (using `offsetof(Hex2Mbox, stop)` / `offsetof(Hex2Mbox, serving)` / `offsetof(Hex2StepDesc, t_total)` instead of magic byte offsets) and is the target header for `dsp/` and `gpu/` (`generated/hex2_blood_abi.wgsl`).
+### Pillar 6: Shared C, DSP and GPU layouts
+- Define shared layouts, including `Hex2SeqTable`, in `packages/hexnpu_ir/src/abi_types.blood`. After a change, rebuild `hexnpu` and run `.blood/hexnpu emit-abi` from `experiments/blood-host/`.
+- This regenerates the repository's `include/hex2_blood_abi.h` and the workspace's `packages/hexnpu_cdsp/generated/hex2_blood_abi.wgsl`. The native CLI test compares the C header byte for byte.
+- `include/hex2_format.h` includes the generated header for the host and DSP. C11 assertions check the size and every field offset of the volatile mailbox and the 128-byte-aligned MoE route.
 - `@derive(bind.Pack)` handles Blood-native binary snapshots, sketch cache headers, and IPC framing.
 
 ### Pillar 7: `ResidentState` vs Hot-Reloadable `StepPolicy` + Async `cpu0–5` `pkg/grammar`
@@ -77,14 +78,15 @@ Blood targets ARM64 (`aarch64-linux-gnu`) with NEON (`sdot`, `udot`, `swizzle`/`
 
 ---
 
-## 4. Workflow, Verification & Hardware Safety (Blood `0.0.25`)
+## 4. Workflow, Verification & Hardware Safety (Blood `0.0.26`)
 
 1. **No FastRPC staging needed:** `fastrpc_dyn.blood` loads `libcdsprpc.so` dynamically at runtime (no `LD_LIBRARY_PATH` or staged SDK headers required).
 2. **Inner loop & proofs:**
    - Pure/VM proofs: `blood test --engine vm packages/hexnpu_ir packages/hexnpu_tok`
-   - Full native suite + contracts + `pkg/verify`: `blood test`
+   - Use `BLOOD_TEST_VM=1 blood test` to run pure tests in the VM and host tests, including the ABI file comparison, natively.
+   - Run `blood test` and `blood test --guard` for the full native suite. Guard pages and filesystem access require native execution.
    - Sanitizers on Linux ARM64: `blood test --ubsan packages/hexnpu_ir packages/hexnpu_cdsp packages/hexnpu_cabi packages/hexnpu_serve` and `blood test --asan packages/hexnpu_ir packages/hexnpu_cdsp packages/hexnpu_cabi packages/hexnpu_serve`
-3. **Finish gate:** `blood check` + `blood lint packages/` (`0` findings) + `blood build packages/hexnpu_serve/src/hexnpu.blood --release --opt 3 --lto thin -o .blood/hexnpu` + `packages/hexnpu_cabi` cdylib check.
+3. Run `blood check`, `blood lint packages/` and `blood lint --dead --entry hexnpu_serve.main packages/`. Expect zero findings and zero dead definitions. Build the CLI with `blood build packages/hexnpu_serve/src/hexnpu.blood --release --opt 3 --lto thin -o .blood/hexnpu` and smoke-test the `packages/hexnpu_cabi` cdylib.
 4. **Hardware safety (Snapdragon X2 Elite):**
    - NEVER `kill -9` a live CDSP process; NEVER `rmmod fastrpc`; strictly ONE CDSP session at a time (`ActiveCdspSlot`).
    - Always restore `powerprofilesctl set power-saver` via shell `trap` after `performance` benchmarks.

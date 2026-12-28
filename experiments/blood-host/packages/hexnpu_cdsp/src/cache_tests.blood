@@ -195,7 +195,7 @@ test "verify: M4c HxmfV2 costream binary cache save/load round-trip + P0-3/P0-5 
         }
 
         // P0-3: Huge u64 overflow in s_len/m_len rejected cleanly WITHOUT trapping!
-        let ovf = std.bytes.Writer.with_capacity(88u64)
+        let ovf = Vec.with_capacity<u8>(88u64)
         ovf.push_u32_le(COSTREAM_BIN_MAGIC)
         ovf.push_u32_le(COSTREAM_BIN_VERSION)
         ovf.push_u64_le(1u64); ovf.push_u64_le(dim); ovf.push_u64_le(512u64); ovf.push_u64_le(cpu_r)
@@ -203,7 +203,7 @@ test "verify: M4c HxmfV2 costream binary cache save/load round-trip + P0-3/P0-5 
         ovf.push_u64_le(0u64); ovf.push_u64_le(0xFFFFFFFFFFFFFFF0u64); ovf.push_u64_le(0x8000000000000000u64); ovf.push_u64_le(0u64)
         ovf.push_u64_le(0u64)
         let ovf_path = "${td.path()}/costream_ovf.bin"
-        let wr_ovf = try { std.sys.Fs.write(ovf_path, ovf.into_vec())?; true } catch { std.sys.IoError { .. } => false }
+        let wr_ovf = try { std.sys.Fs.write(ovf_path, ovf)?; true } catch { std.sys.IoError { .. } => false }
         assert wr_ovf
         assert costream_load_bin(ovf_path, 1u64, visits, dim, 512u64, cpu_r, 0u64) is .None
 

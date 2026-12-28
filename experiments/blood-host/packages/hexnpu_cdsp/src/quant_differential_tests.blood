@@ -40,7 +40,7 @@ test "verify: differential proof - Zero-Copy 2-bit FWHT sketch matches Exact Two
         let k4 = dim / 4u64
         let n_rb = vocab / 16u64
         let b8_bytes: Vec<u8> = Vec.with_capacity(n_rb * k4 * 64u64)
-        let s8_w = std.bytes.Writer.with_capacity(vocab * 4u64)
+        let s8_bytes = Vec.with_capacity<u8>(vocab * 4u64)
         let i: u64 = 0u64
         let st: u64 = 0x123456789ABCDEFu64
         while i < n_rb * k4 * 64u64 {
@@ -52,10 +52,9 @@ test "verify: differential proof - Zero-Copy 2-bit FWHT sketch matches Exact Two
         }
         i = 0u64
         while i < vocab {
-            s8_w.push_u32_le(std.f32.to_bits(0.01f32 + (i % 7u64).to_f32() * 0.002f32))
+            s8_bytes.push_u32_le(std.f32.to_bits(0.01f32 + (i % 7u64).to_f32() * 0.002f32))
             i += 1u64
         }
-        let s8_bytes = s8_w.into_vec()
 
         let sk = sketch_lm_build_zerocopy(b8_bytes, s8_bytes, dim, vocab, 64u64)
         let q0: Vec<i8> = Vec.with_capacity(dim)

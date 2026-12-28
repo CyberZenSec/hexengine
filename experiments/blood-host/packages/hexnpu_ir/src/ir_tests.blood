@@ -5,7 +5,7 @@ namespace hexnpu_ir
 //   - Proves ZERO FFI/FS/Net dependencies for ABI, Typed IR, and Domain Errors!
 // ============================================================================
 
-test "verify: abi.C & abi.Wgsl layout assertions match dsp/hex2_format.h byte-for-byte" {
+test "C and WGSL generators declare the expected shared layouts" {
     let c_hdr = generate_c11_abi_header()
     let wgsl_hdr = generate_wgsl_abi_header()
     assert c_hdr.contains("typedef struct Hex2Mbox")
@@ -17,6 +17,8 @@ test "verify: abi.C & abi.Wgsl layout assertions match dsp/hex2_format.h byte-fo
     assert c_hdr.contains("typedef struct Hex2MoeRoute")
     assert c_hdr.contains("sizeof(Hex2Mbox) == 256")
     assert c_hdr.contains("sizeof(Hex2StepDesc) == 112")
+    assert c_hdr.contains("sizeof(Hex2SeqTable) == 512")
+    assert c_hdr.contains("offsetof(Hex2SeqTable, kv_pos) == 256")
     assert c_hdr.contains("sizeof(Hex2VmInst) == 40")
     assert c_hdr.contains("sizeof(Hex2Header) == 168")
     assert c_hdr.contains("sizeof(Hex2ExtHdr) == 128")

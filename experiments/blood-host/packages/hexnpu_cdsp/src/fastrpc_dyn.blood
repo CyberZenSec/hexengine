@@ -49,7 +49,7 @@ priv const RPCMEM_DEFAULT_FLAGS: u32 = 1u32
 priv const FASTRPC_MAP_FD_DELAYED: i32 = 3i32
 priv const INT32_MAX_U64: u64 = 2147483647u64
 
-// Hex2Mbox offsets (match generated/hex2_blood_abi.h & hexnpu_ir.Hex2Mbox)
+// Hex2Mbox offsets match hexnpu_ir.Hex2Mbox in include/hex2_blood_abi.h.
 priv const MBOX_OFF_STOP: u64 = 4u64
 priv const MBOX_OFF_SERVING: u64 = 140u64
 

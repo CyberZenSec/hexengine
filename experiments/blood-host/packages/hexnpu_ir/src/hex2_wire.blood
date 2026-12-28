@@ -4,7 +4,7 @@ namespace hexnpu_ir
 // No native struct padding or variable-width integers go on the wire.
 
 pub fn encode_hex2_header(h: Hex2Header) -> Vec<u8> {
-    let w = std.bytes.Writer.with_capacity(168)
+    let w = Vec.with_capacity<u8>(168)
     w.push_u32_le(h.magic)
     w.push_u32_le(h.version)
     w.push_u32_le(h.n_layers)
@@ -38,7 +38,7 @@ pub fn encode_hex2_header(h: Hex2Header) -> Vec<u8> {
     w.push_u32_le(h.pf_n_instructions)
     w.push_u32_le(h.runtime_flags)
     w.push_u32_le(h.ext_off)
-    w.into_vec()
+    w
 }
 
 pub fn parse_hex2_header(src: [u8]) -> Option<Hex2Header> {
@@ -62,7 +62,7 @@ pub fn parse_hex2_header(src: [u8]) -> Option<Hex2Header> {
 }
 
 pub fn encode_hex2_ext_hdr(ext: Hex2ExtHdr) -> Vec<u8> {
-    let w = std.bytes.Writer.with_capacity(128)
+    let w = Vec.with_capacity<u8>(128)
     w.push_u32_le(ext.magic)
     w.push_u32_le(ext.size)
     w.push_u32_le(ext.n_experts)
@@ -91,7 +91,7 @@ pub fn encode_hex2_ext_hdr(ext: Hex2ExtHdr) -> Vec<u8> {
     w.push_u32_le(ext.cross_kv_heads)
     w.push_u32_le(std.f32.to_bits(ext.enc_rope_theta))
     for word in ext.pad { w.push_u32_le(word) }
-    w.into_vec()
+    w
 }
 
 pub fn parse_hex2_ext_hdr(src: [u8]) -> Option<Hex2ExtHdr> {
@@ -114,7 +114,7 @@ pub fn parse_hex2_ext_hdr(src: [u8]) -> Option<Hex2ExtHdr> {
     })
 }
 
-pub fn push_hex2_expert_loc(mut w: std.bytes.Writer, loc: Hex2ExpertLoc) {
+pub fn push_hex2_expert_loc(mut w: Vec<u8>, loc: Hex2ExpertLoc) {
     w.push_u32_le(loc.gate_arena)
     w.push_u32_le(loc.gate_off)
     w.push_u32_le(loc.up_arena)
@@ -123,7 +123,7 @@ pub fn push_hex2_expert_loc(mut w: std.bytes.Writer, loc: Hex2ExpertLoc) {
     w.push_u32_le(loc.down_off)
 }
 
-pub fn push_vm_inst(mut w: std.bytes.Writer, ins: Hex2VmInst) {
+pub fn push_vm_inst(mut w: Vec<u8>, ins: Hex2VmInst) {
     w.push_u16_le(ins.op)
     w.push_u16_le(ins.layer)
     w.push_u16_le(ins.fmt)
@@ -139,10 +139,10 @@ pub fn push_vm_inst(mut w: std.bytes.Writer, ins: Hex2VmInst) {
 
 /// Keep the optional prefill program immediately after decode in the same manifest.
 pub fn encode_vm_insts(decode: [Hex2VmInst], prefill: [Hex2VmInst]) -> Vec<u8> {
-    let w = std.bytes.Writer.with_capacity((decode.len() + prefill.len()) * 40)
+    let w = Vec.with_capacity<u8>((decode.len() + prefill.len()) * 40)
     for ins in decode { push_vm_inst(mut w, ins) }
     for ins in prefill { push_vm_inst(mut w, ins) }
-    w.into_vec()
+    w
 }
 
 pub fn parse_hex2_vm_insts(src: [u8], n_insts: u32) -> Option<Vec<Hex2VmInst>> {

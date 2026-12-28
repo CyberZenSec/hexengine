@@ -75,6 +75,97 @@ _Static_assert(offsetof(Hex2Header, pf_n_instructions) == 156, "Hex2Header.pf_n_
 _Static_assert(offsetof(Hex2Header, runtime_flags) == 160, "Hex2Header.runtime_flags: offset");
 _Static_assert(offsetof(Hex2Header, ext_off) == 164, "Hex2Header.ext_off: offset");
 
+typedef struct Hex2ExtHdr {
+    uint32_t magic;
+    uint32_t size;
+    uint32_t n_experts;
+    uint32_t n_experts_used;
+    uint32_t expert_ffn_dim;
+    uint32_t moe_table_off;
+    uint32_t n_moe_layers;
+    uint32_t moe_flags;
+    uint32_t enc_layers;
+    uint32_t enc_dim;
+    uint32_t enc_ffn_dim;
+    uint32_t enc_heads;
+    uint32_t enc_head_dim;
+    uint32_t enc_max_seq;
+    uint32_t enc_n_inst;
+    uint32_t enc_conv_kernel;
+    float enc_ln_eps;
+    uint32_t vocab_bias_off;
+    uint32_t vocab_pos_off;
+    uint32_t vocab_emb_norm_w_off;
+    uint32_t vocab_emb_norm_b_off;
+    uint32_t sliding_window;
+    float post_norm_eps;
+    float output_multiplier;
+    float final_logit_softcap;
+    uint32_t cross_kv_heads;
+    float enc_rope_theta;
+    uint32_t pad[5];
+} Hex2ExtHdr;
+_Static_assert(sizeof(Hex2ExtHdr) == 128, "Hex2ExtHdr: size");
+_Static_assert(_Alignof(Hex2ExtHdr) == 4, "Hex2ExtHdr: align");
+_Static_assert(offsetof(Hex2ExtHdr, magic) == 0, "Hex2ExtHdr.magic: offset");
+_Static_assert(offsetof(Hex2ExtHdr, size) == 4, "Hex2ExtHdr.size: offset");
+_Static_assert(offsetof(Hex2ExtHdr, n_experts) == 8, "Hex2ExtHdr.n_experts: offset");
+_Static_assert(offsetof(Hex2ExtHdr, n_experts_used) == 12, "Hex2ExtHdr.n_experts_used: offset");
+_Static_assert(offsetof(Hex2ExtHdr, expert_ffn_dim) == 16, "Hex2ExtHdr.expert_ffn_dim: offset");
+_Static_assert(offsetof(Hex2ExtHdr, moe_table_off) == 20, "Hex2ExtHdr.moe_table_off: offset");
+_Static_assert(offsetof(Hex2ExtHdr, n_moe_layers) == 24, "Hex2ExtHdr.n_moe_layers: offset");
+_Static_assert(offsetof(Hex2ExtHdr, moe_flags) == 28, "Hex2ExtHdr.moe_flags: offset");
+_Static_assert(offsetof(Hex2ExtHdr, enc_layers) == 32, "Hex2ExtHdr.enc_layers: offset");
+_Static_assert(offsetof(Hex2ExtHdr, enc_dim) == 36, "Hex2ExtHdr.enc_dim: offset");
+_Static_assert(offsetof(Hex2ExtHdr, enc_ffn_dim) == 40, "Hex2ExtHdr.enc_ffn_dim: offset");
+_Static_assert(offsetof(Hex2ExtHdr, enc_heads) == 44, "Hex2ExtHdr.enc_heads: offset");
+_Static_assert(offsetof(Hex2ExtHdr, enc_head_dim) == 48, "Hex2ExtHdr.enc_head_dim: offset");
+_Static_assert(offsetof(Hex2ExtHdr, enc_max_seq) == 52, "Hex2ExtHdr.enc_max_seq: offset");
+_Static_assert(offsetof(Hex2ExtHdr, enc_n_inst) == 56, "Hex2ExtHdr.enc_n_inst: offset");
+_Static_assert(offsetof(Hex2ExtHdr, enc_conv_kernel) == 60, "Hex2ExtHdr.enc_conv_kernel: offset");
+_Static_assert(offsetof(Hex2ExtHdr, enc_ln_eps) == 64, "Hex2ExtHdr.enc_ln_eps: offset");
+_Static_assert(offsetof(Hex2ExtHdr, vocab_bias_off) == 68, "Hex2ExtHdr.vocab_bias_off: offset");
+_Static_assert(offsetof(Hex2ExtHdr, vocab_pos_off) == 72, "Hex2ExtHdr.vocab_pos_off: offset");
+_Static_assert(offsetof(Hex2ExtHdr, vocab_emb_norm_w_off) == 76, "Hex2ExtHdr.vocab_emb_norm_w_off: offset");
+_Static_assert(offsetof(Hex2ExtHdr, vocab_emb_norm_b_off) == 80, "Hex2ExtHdr.vocab_emb_norm_b_off: offset");
+_Static_assert(offsetof(Hex2ExtHdr, sliding_window) == 84, "Hex2ExtHdr.sliding_window: offset");
+_Static_assert(offsetof(Hex2ExtHdr, post_norm_eps) == 88, "Hex2ExtHdr.post_norm_eps: offset");
+_Static_assert(offsetof(Hex2ExtHdr, output_multiplier) == 92, "Hex2ExtHdr.output_multiplier: offset");
+_Static_assert(offsetof(Hex2ExtHdr, final_logit_softcap) == 96, "Hex2ExtHdr.final_logit_softcap: offset");
+_Static_assert(offsetof(Hex2ExtHdr, cross_kv_heads) == 100, "Hex2ExtHdr.cross_kv_heads: offset");
+_Static_assert(offsetof(Hex2ExtHdr, enc_rope_theta) == 104, "Hex2ExtHdr.enc_rope_theta: offset");
+_Static_assert(offsetof(Hex2ExtHdr, pad) == 108, "Hex2ExtHdr.pad: offset");
+
+typedef struct Hex2ExpertLoc {
+    uint32_t gate_arena;
+    uint32_t gate_off;
+    uint32_t up_arena;
+    uint32_t up_off;
+    uint32_t down_arena;
+    uint32_t down_off;
+} Hex2ExpertLoc;
+_Static_assert(sizeof(Hex2ExpertLoc) == 24, "Hex2ExpertLoc: size");
+_Static_assert(_Alignof(Hex2ExpertLoc) == 4, "Hex2ExpertLoc: align");
+_Static_assert(offsetof(Hex2ExpertLoc, gate_arena) == 0, "Hex2ExpertLoc.gate_arena: offset");
+_Static_assert(offsetof(Hex2ExpertLoc, gate_off) == 4, "Hex2ExpertLoc.gate_off: offset");
+_Static_assert(offsetof(Hex2ExpertLoc, up_arena) == 8, "Hex2ExpertLoc.up_arena: offset");
+_Static_assert(offsetof(Hex2ExpertLoc, up_off) == 12, "Hex2ExpertLoc.up_off: offset");
+_Static_assert(offsetof(Hex2ExpertLoc, down_arena) == 16, "Hex2ExpertLoc.down_arena: offset");
+_Static_assert(offsetof(Hex2ExpertLoc, down_off) == 20, "Hex2ExpertLoc.down_off: offset");
+
+typedef struct Hex2MoeRoute {
+    uint16_t exp_id[16];
+    float weight[16];
+    uint32_t n_used;
+    uint32_t pad[7];
+} Hex2MoeRoute;
+_Static_assert(sizeof(Hex2MoeRoute) == 128, "Hex2MoeRoute: size");
+_Static_assert(_Alignof(Hex2MoeRoute) == 4, "Hex2MoeRoute: align");
+_Static_assert(offsetof(Hex2MoeRoute, exp_id) == 0, "Hex2MoeRoute.exp_id: offset");
+_Static_assert(offsetof(Hex2MoeRoute, weight) == 32, "Hex2MoeRoute.weight: offset");
+_Static_assert(offsetof(Hex2MoeRoute, n_used) == 96, "Hex2MoeRoute.n_used: offset");
+_Static_assert(offsetof(Hex2MoeRoute, pad) == 100, "Hex2MoeRoute.pad: offset");
+
 typedef struct Hex2VmInst {
     uint16_t op;
     uint16_t layer;
@@ -179,6 +270,46 @@ _Static_assert(offsetof(Hex2StepDesc, t_pf_out) == 88, "Hex2StepDesc.t_pf_out: o
 _Static_assert(offsetof(Hex2StepDesc, enc_len) == 92, "Hex2StepDesc.enc_len: offset");
 _Static_assert(offsetof(Hex2StepDesc, tap_layers) == 96, "Hex2StepDesc.tap_layers: offset");
 _Static_assert(offsetof(Hex2StepDesc, n_taps) == 108, "Hex2StepDesc.n_taps: offset");
+
+typedef struct Hex2SeqTable {
+    uint32_t kv_base[64];
+    uint32_t kv_pos[64];
+} Hex2SeqTable;
+_Static_assert(sizeof(Hex2SeqTable) == 512, "Hex2SeqTable: size");
+_Static_assert(_Alignof(Hex2SeqTable) == 4, "Hex2SeqTable: align");
+_Static_assert(offsetof(Hex2SeqTable, kv_base) == 0, "Hex2SeqTable.kv_base: offset");
+_Static_assert(offsetof(Hex2SeqTable, kv_pos) == 256, "Hex2SeqTable.kv_pos: offset");
+
+typedef struct Hex2OpProfile {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t step_kind;
+    uint32_t m_tokens;
+    uint64_t op_ticks[16];
+    uint32_t op_calls[16];
+    uint64_t fmt_ticks[16];
+    uint64_t fmt_hmx[16];
+    uint64_t fmt_wait[16];
+    uint64_t fmt_bytes[16];
+    uint64_t fmt_macs[16];
+    uint32_t fmt_calls[16];
+    uint32_t pad[28];
+} Hex2OpProfile;
+_Static_assert(sizeof(Hex2OpProfile) == 1024, "Hex2OpProfile: size");
+_Static_assert(_Alignof(Hex2OpProfile) == 8, "Hex2OpProfile: align");
+_Static_assert(offsetof(Hex2OpProfile, magic) == 0, "Hex2OpProfile.magic: offset");
+_Static_assert(offsetof(Hex2OpProfile, version) == 4, "Hex2OpProfile.version: offset");
+_Static_assert(offsetof(Hex2OpProfile, step_kind) == 8, "Hex2OpProfile.step_kind: offset");
+_Static_assert(offsetof(Hex2OpProfile, m_tokens) == 12, "Hex2OpProfile.m_tokens: offset");
+_Static_assert(offsetof(Hex2OpProfile, op_ticks) == 16, "Hex2OpProfile.op_ticks: offset");
+_Static_assert(offsetof(Hex2OpProfile, op_calls) == 144, "Hex2OpProfile.op_calls: offset");
+_Static_assert(offsetof(Hex2OpProfile, fmt_ticks) == 208, "Hex2OpProfile.fmt_ticks: offset");
+_Static_assert(offsetof(Hex2OpProfile, fmt_hmx) == 336, "Hex2OpProfile.fmt_hmx: offset");
+_Static_assert(offsetof(Hex2OpProfile, fmt_wait) == 464, "Hex2OpProfile.fmt_wait: offset");
+_Static_assert(offsetof(Hex2OpProfile, fmt_bytes) == 592, "Hex2OpProfile.fmt_bytes: offset");
+_Static_assert(offsetof(Hex2OpProfile, fmt_macs) == 720, "Hex2OpProfile.fmt_macs: offset");
+_Static_assert(offsetof(Hex2OpProfile, fmt_calls) == 848, "Hex2OpProfile.fmt_calls: offset");
+_Static_assert(offsetof(Hex2OpProfile, pad) == 912, "Hex2OpProfile.pad: offset");
 
 typedef struct Hex2ArenaEntry {
     int32_t fd;

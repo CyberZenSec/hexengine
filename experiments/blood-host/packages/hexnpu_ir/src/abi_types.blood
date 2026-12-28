@@ -398,6 +398,14 @@ pub struct Hex2StepDesc {
     pub n_taps: u32,
 }
 
+// Multi-sequence steps write each row at kv_base[r] + kv_pos[r] and use kv_pos[r] for RoPE.
+@repr(C)
+@derive(abi.C)
+pub struct Hex2SeqTable {
+    pub kv_base: [u32; 64],
+    pub kv_pos: [u32; 64],
+}
+
 // 4b. Hex2OpProfile (exact 1024-byte per-op / per-format roofline profile at HEX2_WORK_OP_PROF_OFF)
 @repr(C)
 @derive(std.Eq, abi.C)
@@ -601,6 +609,7 @@ pub fn generate_c11_abi_header() -> str {
         abi.C.c_decl(Option<Hex2VmInst>.None),
         abi.C.c_decl(Option<Hex2Mbox>.None),
         abi.C.c_decl(Option<Hex2StepDesc>.None),
+        abi.C.c_decl(Option<Hex2SeqTable>.None),
         abi.C.c_decl(Option<Hex2OpProfile>.None),
         abi.C.c_decl(Option<Hex2ArenaEntry>.None),
         abi.C.c_decl(Option<Hex2ArenaTable>.None),

@@ -66,17 +66,34 @@ if [ -f "$src/lib/libhexengine.so" ] && [ -f "$src/include/hexengine.h" ]; then
     install_file lib/libhexengine.so 755
     install_file include/hexengine.h 644
 fi
+soc_id=$(cat /sys/devices/soc0/soc_id 2>/dev/null || true)
 chip=$(cat /sys/devices/soc0/chip_id 2>/dev/null || true)
+machine=$(cat /sys/devices/soc0/machine 2>/dev/null || true)
 base=$skels/libhex2_skel.so
 if [ -f "$skels/libhex2_skel_v79.so" ]; then
     cp "$skels/libhex2_skel_v79.so" "$dest/"
-    case "$chip" in
-        SM8750P|SM8750)
+fi
+if [ -f "$skels/libhex2_skel_v73.so" ]; then
+    cp "$skels/libhex2_skel_v73.so" "$dest/"
+fi
+case "$chip" in
+    SM8750P|SM8750)
+        if [ -f "$skels/libhex2_skel_v79.so" ]; then
             cp "$base" "$dest/libhex2_skel_v81.so"
             base=$skels/libhex2_skel_v79.so
-            ;;
-    esac
-fi
+        fi
+        ;;
+    *)
+        if [ -f "$skels/libhex2_skel_v73.so" ]; then
+            case "$soc_id:$machine" in
+                605:*|635:*|*:*X1E*|*:*X1P*)
+                    cp "$base" "$dest/libhex2_skel_v81.so"
+                    base=$skels/libhex2_skel_v73.so
+                    ;;
+            esac
+        fi
+        ;;
+esac
 cp "$base" "$dest/libhex2_skel.so"
 echo "Installed $PREFIX/bin/hexnpu"
 if [ ! -r /dev/fastrpc-cdsp ] || [ ! -w /dev/fastrpc-cdsp ]; then

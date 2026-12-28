@@ -1,13 +1,22 @@
 namespace hexnpu_cdsp
 
-// Both targets have 8 MiB VTCM. The skel sizes its own HVX pool from QuRT.
+// All supported targets have 8 MiB VTCM. The skel sizes its own HVX pool from QuRT.
 priv fn cdsp_chip_profile() -> hexnpu_ir.ChipProfile needs { std.sys.Fs } {
     let profile = hexnpu_ir.snapdragon_x2_elite_profile()
+    let soc_id = std.sys.Fs.read_text("/sys/devices/soc0/soc_id") ?? ""
     let chip = std.sys.Fs.read_text("/sys/devices/soc0/chip_id") ?? ""
-    if hexnpu_ir.classify_soc_sku("", chip, "") == .Snapdragon8EliteV79 {
-        profile.name = "Snapdragon 8 Elite (${chip.trim()}, Hexagon v79 + Oryon Gen-2)"
-        profile.caps.host_ram_bytes = 11u64 << 30 // Usable RAM on the 12 GiB Pad 3.
-        profile.supports_weight_f8 = false
+    let machine = std.sys.Fs.read_text("/sys/devices/soc0/machine") ?? ""
+    match hexnpu_ir.classify_soc_sku(soc_id, chip, machine) {
+        .Snapdragon8EliteV79 => {
+            profile.name = "Snapdragon 8 Elite (${chip.trim()}, Hexagon v79 + Oryon Gen-2)"
+            profile.caps.host_ram_bytes = 11u64 << 30 // Usable RAM on the 12 GiB Pad 3.
+            profile.supports_weight_f8 = false
+        }
+        .X1EliteV73 => {
+            profile.name = "Snapdragon X (Hexagon v73 + Oryon Gen-1)"
+            profile.supports_weight_f8 = false
+        }
+        _ => {}
     }
     profile
 }

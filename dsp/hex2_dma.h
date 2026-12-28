@@ -14,7 +14,16 @@
 #include <stdint.h>
 #include <string.h>
 
-/* Type-9 2D descriptor with 24-bit fields, used as a single 1-row transfer */
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 75)
+/* 16-byte 1D descriptor (v73 and earlier do not support 24-bit Type-9 2D descriptors) */
+typedef struct {
+    void       *next;
+    uint32_t    control;        /* [23:0] size, [25:24] desc size (0 = 1D), [28] dst bypass, [29] src bypass, [30] order, [31] done */
+    const void *src;
+    void       *dst;
+} __attribute__((aligned(32))) hex2_dma_desc_t;
+#else
+/* Type-9 2D descriptor with 24-bit fields, used as a single 1-row transfer (v75+) */
 typedef struct {
     void       *next;
     uint32_t    control;        /* [23:0] dst stride, [25:24] desc size (1 = 2D), [28] dst bypass, [29] src bypass, [31] done */
@@ -25,6 +34,7 @@ typedef struct {
     uint32_t    stride_rows_hi; /* [7:0] rows[15:8], [31:8] src stride */
     uint32_t    offset;
 } __attribute__((aligned(32))) hex2_dma_desc_t;
+#endif
 
 #define HEX2_DMA_2D          (1U << 24)
 #define HEX2_DMA_BYPASS_BOTH (3U << 28)
@@ -69,6 +79,12 @@ static inline uint32_t hex2_dmaq_push_flags(hex2_dmaq_t *q, void *dst, const voi
         seq = q->head;
         hex2_dma_desc_t *d = &q->desc[seq & (HEX2_DMAQ_CAP - 1U)];
         if (seq >= HEX2_DMAQ_CAP) hex2_dmaq_wait(q, seq - HEX2_DMAQ_CAP); /* slot reuse */
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 75)
+        d->next    = NULL;
+        d->control = n | HEX2_DMA_BYPASS_BOTH | (bytes == n ? extra_flags : 0U);
+        d->src     = src;
+        d->dst     = dst;
+#else
         d->next           = NULL;
         d->control        = n | HEX2_DMA_2D | HEX2_DMA_BYPASS_BOTH | (bytes == n ? extra_flags : 0U);
         d->src            = src;
@@ -77,6 +93,7 @@ static inline uint32_t hex2_dmaq_push_flags(hex2_dmaq_t *q, void *dst, const voi
         d->width_rows_lo  = n | (1U << 24);
         d->stride_rows_hi = n << 8;
         d->offset         = 0U;
+#endif
         __asm__ volatile("release(%0):at" :: "r"(d) : "memory");
         __asm__ volatile("dmlink(%0, %1)" :: "r"(q->tail), "r"(d) : "memory");
         q->tail = d;
@@ -144,6 +161,10 @@ static inline void hex2_pin_max_clocks(void *power_ctx) {
 static inline int hex2_vote_hmx(void *power_ctx, int enable) {
     HAP_power_request_t req;
     memset(&req, 0, sizeof(req));
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 75)
+    req.type = HAP_power_set_HMX;
+    req.hmx.power_up = enable ? TRUE : FALSE;
+#else
     req.type = HAP_power_set_HMX_v2;
     req.hmx_v2.set_power = TRUE;
     req.hmx_v2.power_up = enable ? TRUE : FALSE;
@@ -152,6 +173,7 @@ static inline int hex2_vote_hmx(void *power_ctx, int enable) {
     req.hmx_v2.max_corner = HAP_DCVS_EXP_VCORNER_MAX;
     req.hmx_v2.target_corner = HAP_DCVS_EXP_VCORNER_MAX;
     req.hmx_v2.perf_mode = HAP_CLK_PERF_HIGH;
+#endif
     return HAP_power_set(power_ctx, &req);
 }
 

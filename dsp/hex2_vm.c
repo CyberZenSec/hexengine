@@ -36,6 +36,23 @@
 #define HEX2_PF_RING_SLOTS 2U
 #define HEX2_MOE_MAX_GROUPS (HEX2_GEMV_MAX_M * HEX2_MOE_MAX_TOPK)
 
+static inline void *hex2_hap_mmap(void *addr, size_t len, int prot, int flags, int fd, long offset) {
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ <= 73)
+    if (len > (size_t)0x7FFFFFFFU) return (void *)-1;
+    return HAP_mmap(addr, (int)len, prot, flags, fd, offset);
+#else
+    return HAP_mmap2(addr, len, prot, flags, fd, offset);
+#endif
+}
+
+static inline int hex2_hap_munmap(void *addr, size_t len) {
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ <= 73)
+    return HAP_munmap(addr, (int)len);
+#else
+    return HAP_munmap2(addr, len);
+#endif
+}
+
 _Static_assert(sizeof(hex2_header_t) == 168U, "hex2_header_t ABI size");
 _Static_assert(sizeof(hex2_vm_inst_t) == 40U, "hex2_vm_inst_t ABI size");
 _Static_assert(sizeof(hex2_ext_hdr_t) == 128U, "hex2_ext_hdr_t ABI size");
@@ -256,15 +273,15 @@ static void ctx_cleanup(hex2_ctx_t *ctx) {
     }
     while (ctx->n_slabs) {
         const uint32_t i = --ctx->n_slabs;
-        HAP_munmap2(ctx->slab[i], ctx->slab_bytes[i]);
+        hex2_hap_munmap(ctx->slab[i], ctx->slab_bytes[i]);
     }
     if (ctx->work_map) {
-        HAP_munmap2(ctx->work_map, (size_t)ctx->work_bytes);
+        hex2_hap_munmap(ctx->work_map, (size_t)ctx->work_bytes);
         ctx->work_map = NULL;
     }
     while (ctx->n_arenas) {
         ctx->n_arenas--;
-        HAP_munmap2(ctx->arena_map[ctx->n_arenas], (size_t)ctx->arena_bytes[ctx->n_arenas]);
+        hex2_hap_munmap(ctx->arena_map[ctx->n_arenas], (size_t)ctx->arena_bytes[ctx->n_arenas]);
         ctx->arena_map[ctx->n_arenas] = NULL;
     }
     ctx->mbox = NULL;
@@ -630,7 +647,7 @@ AEEResult hex2_init_session(
     *prefill_caps = 0U;
     if (work_fd < 0 || work_bytes != HEX2_WORK_KV_OFF) return AEE_EBADPARM;
 
-    void *w = HAP_mmap2(NULL, (size_t)work_bytes, HAP_PROT_READ | HAP_PROT_WRITE, 0, work_fd, 0);
+    void *w = hex2_hap_mmap(NULL, (size_t)work_bytes, HAP_PROT_READ | HAP_PROT_WRITE, 0, work_fd, 0);
     if (!w || w == (void *)-1) return AEE_ENOMEMORY;
     ctx->work_map = w;
     ctx->work_bytes = work_bytes;
@@ -644,7 +661,7 @@ AEEResult hex2_init_session(
     dc_inv_range(at, (uint32_t)sizeof(*at));
     if (at->n == 0U || at->n > HEX2_MAX_ARENAS) { ctx_cleanup(ctx); return AEE_EBADPARM; }
     for (uint32_t i = 0U; i < at->n; ++i) {
-        void *m = HAP_mmap2(NULL, (size_t)at->a[i].bytes, HAP_PROT_READ, 0, at->a[i].fd, 0);
+        void *m = hex2_hap_mmap(NULL, (size_t)at->a[i].bytes, HAP_PROT_READ, 0, at->a[i].fd, 0);
         if (!m || m == (void *)-1) { ctx_cleanup(ctx); return AEE_ENOMEMORY; }
         ctx->arena_map[i] = m;
         ctx->arena_bytes[i] = at->a[i].bytes;
@@ -732,7 +749,7 @@ AEEResult hex2_init_session(
     for (uint32_t i = 0; i < kt->slabs.n; ++i) {
         const uint64_t n = kt->slabs.a[i].bytes;
         if (!n || n > HEX2_ARENA_MAX_BYTES || n % kv_full) { ctx_cleanup(ctx); return AEE_EBADPARM; }
-        void *m = HAP_mmap2(NULL, (size_t)n, HAP_PROT_READ | HAP_PROT_WRITE, 0, kt->slabs.a[i].fd, 0);
+        void *m = hex2_hap_mmap(NULL, (size_t)n, HAP_PROT_READ | HAP_PROT_WRITE, 0, kt->slabs.a[i].fd, 0);
         if (!m || m == (void *)-1) { ctx_cleanup(ctx); return AEE_ENOMEMORY; }
         ctx->slab[i] = m;
         ctx->slab_bytes[i] = (uint32_t)n;

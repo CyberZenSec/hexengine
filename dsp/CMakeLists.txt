@@ -38,9 +38,9 @@ set_source_files_properties(hex2_skel.c PROPERTIES
 )
 
 build_idl(hex2.idl hex2_skel)
-if(HEXAGON_ARCH STREQUAL "v79")
-    # The unsigned v79 shell lacks __qf_convert_hf_to_h_rne.
-    target_link_libraries(hex2_skel PRIVATE "${HEXAGON_LIB_DIR}/v79/G0/pic/libgcc.a")
+if(HEXAGON_ARCH STREQUAL "v79" OR HEXAGON_ARCH STREQUAL "v73")
+    # Unsigned v79/v73 shells lack some compiler-rt/libgcc soft-FP helpers (e.g. __qf_convert_hf_to_h_rne).
+    target_link_libraries(hex2_skel PRIVATE "${HEXAGON_LIB_DIR}/${HEXAGON_ARCH}/G0/pic/libgcc.a")
 endif()
 
 install(TARGETS hex2_skel)

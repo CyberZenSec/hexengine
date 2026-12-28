@@ -62,6 +62,10 @@ pub struct Eagle3Drafter {
     pub buf_e: Vec<f32>,
     pub buf_g: Vec<f32>,
     pub buf_cat: Vec<f32>,
+    pub buf_half_cat_0: Vec<f32>,
+    pub buf_half_cat_1: Vec<f32>,
+    pub buf_scores: Vec<f32>,
+    pub buf_lm_cands: Vec<BestTok>,
     pub buf_res: Vec<f32>,
     pub buf_q: Vec<f32>,
     pub buf_k: Vec<f32>,
@@ -135,19 +139,8 @@ priv fn unpack_e3_q4_0(raw: [u8], base_off: u64, rows: u64, cols: u64) -> E3Q4Ma
     let nb = cols / 32u64
     let tot_blocks = hexnpu_ir.sat_mul_u64(rows, nb)
     if base_off > raw.len() || tot_blocks > (raw.len() - base_off) / 18 { fail NpuError.GgufFailed(-64) }
-    let q: Vec<i8> = Vec.with_capacity(tot_blocks * 16u64)
-    let s: Vec<f16> = Vec.with_capacity(tot_blocks)
-    let ib: u64 = 0u64
-    while ib < tot_blocks {
-        let base = base_off + ib * 18u64
-        let lo = raw[base].to_u16()
-        let hi = raw[base + 1u64].to_u16()
-        s.push(std.f16.from_bits(lo | (hi << 8u16)))
-        let j: u64 = 0u64
-        while j < 16u64 { q.push(raw[base + 2u64 + j].to_i8()); j += 1u64 }
-        ib += 1u64
-    }
-    E3Q4Matrix { rows: rows, cols: cols, q: q, s: s }
+    let (q, s) = unpack_q4_0_slice(raw, base_off, tot_blocks)
+    E3Q4Matrix { rows, cols, q, s }
 }
 
 priv fn e3_u32_le(raw: [u8], off: u64) -> u32 {
@@ -167,13 +160,21 @@ priv fn read_e3_f32_vec(raw: [u8], base_off: u64, count: u64) -> Vec<f32> fails 
 
 priv fn load_e3_q4_from_ti(raw: [u8], data_off: u64, opt_ti: Option<gguf.TensorInfo>, exp_rows: u64, exp_cols: u64) -> E3Q4Matrix fails { NpuError } {
     let .Some(ti) = opt_ti else { fail NpuError.GgufFailed { code: -66i32 } }
-    if ti.elem_type != hexnpu_ir.GGML_T_Q4_0 { fail NpuError.GgufFailed { code: -67i32 } }
     let cols = ti.dims[0]
     let rows = ti.dims[1]
     if (exp_cols > 0u64 && cols != exp_cols) || (exp_rows > 0u64 && rows != exp_rows) {
         fail NpuError.GgufFailed { code: -68i32 }
     }
-    unpack_e3_q4_0(raw, hexnpu_ir.sat_add_u64(data_off, ti.offset), rows, cols)?
+    let base = hexnpu_ir.sat_add_u64(data_off, ti.offset)
+    if ti.elem_type == hexnpu_ir.GGML_T_Q4_0 { return unpack_e3_q4_0(raw, base, rows, cols)? }
+    let stride = ggml_tensor_row_bytes(ti.elem_type, cols)
+    if rows == 0 || cols % 32 != 0 || stride == 0 { fail .GgufFailed(-67) }
+    if base > raw.len() || rows > (raw.len() - base) / stride || rows > ti.byte_len / stride {
+        fail .GgufFailed(-64)
+    }
+    // The co-stream bridge already dequantizes rows and packs pairs of Q4_0 nibbles.
+    let CostreamMatrix { q, s, .. } = bridge_costream_slice(raw, base, stride, rows, cols, ti.elem_type, .Q4_0)
+    E3Q4Matrix { rows, cols, q, s }
 }
 
 priv fn load_e3_norm_from_ti(raw: [u8], data_off: u64, opt_ti: Option<gguf.TensorInfo>, dim: u64) -> Vec<f32> fails { NpuError } {
@@ -425,6 +426,10 @@ pub fn eagle3_load_gguf(
         buf_e: make_zero_f32(hidden_size),
         buf_g: make_zero_f32(hidden_size),
         buf_cat: make_zero_f32(hidden_size * 2u64),
+        buf_half_cat_0: make_zero_f32(hidden_size),
+        buf_half_cat_1: make_zero_f32(hidden_size),
+        buf_scores: make_zero_f32(max_seq),
+        buf_lm_cands: Vec.filled((draft_vocab + E3_LM_CHUNK - 1) / E3_LM_CHUNK, BestTok { val: 0.0, id: 0 }),
         buf_res: make_zero_f32(hidden_size),
         buf_q: make_zero_f32(q_dim),
         buf_k: make_zero_f32(kv_dim),
@@ -528,18 +533,16 @@ priv fn e3_matvec_par(m: E3Q4Matrix, x_q: [i8], x_s: [f32], mut dst: [f32], add_
 }
 
 // Parallel 32K draft LM-head argmax returning draft token index `0..draft_vocab`!
-priv fn e3_lm_argmax_par(w_out: E3Q4Matrix, x_q: [i8], x_s: [f32]) -> u32 needs { std.tasks.Tasks } {
+priv const E3_LM_CHUNK: u64 = 512
+
+priv fn e3_lm_argmax_par(w_out: E3Q4Matrix, x_q: [i8], x_s: [f32], mut cands: [BestTok]) -> u32 needs { std.tasks.Tasks } {
     let rows = w_out.rows
     let cols = w_out.cols
     let nb = cols / 32u64
     let rq = nb * 16u64
     let qv = w_out.q.view_of()
     let sv = w_out.s.view_of()
-    let chunk: u64 = 512u64
-    let n_chunks = (rows + chunk - 1u64) / chunk
-    let cands: Vec<BestTok> = Vec.with_capacity(n_chunks)
-    let ci: u64 = 0u64
-    while ci < n_chunks { cands.push(BestTok { val: -1.0e30f32, id: 0u32 }); ci += 1u64 }
+    let chunk = E3_LM_CHUNK
     std.tasks.par_for_chunks_mut(mut cands, 1u64) { cidx, mut sl =>
         let r0 = cidx * chunk
         let r1 = if r0 + chunk < rows { r0 + chunk } else { rows }
@@ -557,7 +560,7 @@ priv fn e3_lm_argmax_par(w_out: E3Q4Matrix, x_q: [i8], x_s: [f32]) -> u32 needs 
     }
     let best_v: f32 = -1.0e30f32
     let best_id: u32 = 0u32
-    ci = 0u64
+    let ci: u64 = 0
     while ci < cands.len() {
         if cands[ci].val > best_v { best_v = cands[ci].val; best_id = cands[ci].id }
         ci += 1u64
@@ -574,8 +577,7 @@ pub fn eagle3_fuse_into_buf_g(mut e3: Eagle3Drafter, h_3x: [f32]) needs { std.ta
     } else {
         blood_quant_q8_0(h_3x, mut e3.xq_fc, mut e3.xs_fc, cols)
     }
-    let empty_res: Vec<f32> = Vec.new()
-    e3_matvec_par(e3.w_fc, e3.xq_fc, e3.xs_fc, mut e3.buf_g, false, empty_res)
+    e3_matvec_par(e3.w_fc, e3.xq_fc, e3.xs_fc, mut e3.buf_g, false, [])
 }
 
 pub fn eagle3_fuse_into_staged_g(mut e3: Eagle3Drafter, h_3x: [f32]) needs { std.tasks.Tasks } {
@@ -586,8 +588,7 @@ pub fn eagle3_fuse_into_staged_g(mut e3: Eagle3Drafter, h_3x: [f32]) needs { std
     } else {
         blood_quant_q8_0(h_3x, mut e3.xq_fc, mut e3.xs_fc, cols)
     }
-    let empty_res: Vec<f32> = Vec.new()
-    e3_matvec_par(e3.w_fc, e3.xq_fc, e3.xs_fc, mut e3.staged_g, false, empty_res)
+    e3_matvec_par(e3.w_fc, e3.xq_fc, e3.xs_fc, mut e3.staged_g, false, [])
 }
 
 // Execute ONE 1-layer EAGLE-3 forward step at `pos` with `(emb_in, g_in)`; returns target token ID when `need_logits == true`!
@@ -606,24 +607,21 @@ priv fn eagle3_step_one(
     let eps = e3.info.rms_eps
 
     // 1. Dual RMSNorm + concat `[norm_e(e), norm_g(g)]`
-    let half_cat_0: Vec<f32> = make_zero_f32(dim)
-    let half_cat_1: Vec<f32> = make_zero_f32(dim)
-    e3_rmsnorm(e3.buf_e, e3.attn_norm, mut half_cat_0, dim, eps)
-    e3_rmsnorm(e3.buf_g, e3.attn_norm_2, mut half_cat_1, dim, eps)
+    e3_rmsnorm(e3.buf_e, e3.attn_norm, mut e3.buf_half_cat_0, dim, eps)
+    e3_rmsnorm(e3.buf_g, e3.attn_norm_2, mut e3.buf_half_cat_1, dim, eps)
     let i: u64 = 0u64
     while i < dim {
-        e3.buf_cat[i] = half_cat_0[i]
-        e3.buf_cat[dim + i] = half_cat_1[i]
-        e3.buf_res[i] = if e3.info.norm_before_residual { half_cat_1[i] } else { e3.buf_g[i] }
+        e3.buf_cat[i] = e3.buf_half_cat_0[i]
+        e3.buf_cat[dim + i] = e3.buf_half_cat_1[i]
+        e3.buf_res[i] = if e3.info.norm_before_residual { e3.buf_half_cat_1[i] } else { e3.buf_g[i] }
         i += 1u64
     }
 
     // 2. Q / K / V projections from `buf_cat` (2 * dim)
     blood_quant_q8_0(e3.buf_cat, mut e3.xq_cat, mut e3.xs_cat, dim * 2u64)
-    let empty_res: Vec<f32> = Vec.new()
-    e3_matvec_par(e3.w_q, e3.xq_cat, e3.xs_cat, mut e3.buf_q, false, empty_res)
-    e3_matvec_par(e3.w_k, e3.xq_cat, e3.xs_cat, mut e3.buf_k, false, empty_res)
-    e3_matvec_par(e3.w_v, e3.xq_cat, e3.xs_cat, mut e3.buf_v, false, empty_res)
+    e3_matvec_par(e3.w_q, e3.xq_cat, e3.xs_cat, mut e3.buf_q, false, [])
+    e3_matvec_par(e3.w_k, e3.xq_cat, e3.xs_cat, mut e3.buf_k, false, [])
+    e3_matvec_par(e3.w_v, e3.xq_cat, e3.xs_cat, mut e3.buf_v, false, [])
 
     // 3. RoPE on K + store KV[pos], then RoPE on Q + causal GQA!
     let half_r = rdim / 2u64
@@ -655,7 +653,6 @@ priv fn eagle3_step_one(
         e3_apply_rope_head(mut e3.buf_q, h * hd, rdim, e3.buf_rope_c, e3.buf_rope_s, e3.info.rope_neox)
         let khead = h / rep
         let kho = khead * hd
-        let scores: Vec<f32> = Vec.with_capacity(span)
         let mx: f32 = -1.0e30f32
         let t: u64 = 0u64
         while t < span {
@@ -664,15 +661,15 @@ priv fn eagle3_step_one(
             let d: u64 = 0u64
             while d < hd { dot += e3.buf_q[h * hd + d] * e3.k_cache[ko + d]; d += 1u64 }
             let sc = dot * scale
-            scores.push(sc)
+            e3.buf_scores[t] = sc
             if sc > mx { mx = sc }
             t += 1u64
         }
         let sum: f32 = 0.0f32
         t = 0u64
         while t < span {
-            let w = std.f32.exp(scores[t] - mx)
-            scores[t] = w
+            let w = std.f32.exp(e3.buf_scores[t] - mx)
+            e3.buf_scores[t] = w
             sum += w
             t += 1u64
         }
@@ -681,7 +678,7 @@ priv fn eagle3_step_one(
         while d < hd { e3.buf_attn[h * hd + d] = 0.0f32; d += 1u64 }
         t = 0u64
         while t < span {
-            let w = scores[t] * inv_s
+            let w = e3.buf_scores[t] * inv_s
             let vo = t * kv_dim + kho
             d = 0u64
             while d < hd { e3.buf_attn[h * hd + d] += w * e3.v_cache[vo + d]; d += 1u64 }
@@ -720,8 +717,16 @@ priv fn eagle3_step_one(
     // 6. Output norm + 32K draft LM-head argmax + `d2t` target token map!
     e3_rmsnorm(e3.buf_hout, e3.output_norm, mut e3.buf_outn, dim, eps)
     blood_quant_q8_0(e3.buf_outn, mut e3.xq_dim, mut e3.xs_dim, dim)
-    let draft_id = e3_lm_argmax_par(e3.w_out, e3.xq_dim, e3.xs_dim).to_u64()
+    let draft_id = e3_lm_argmax_par(e3.w_out, e3.xq_dim, e3.xs_dim, mut e3.buf_lm_cands).to_u64()
     if draft_id < e3.d2t.len() { e3.d2t[draft_id] } else { 0u32 }
+}
+
+pub fn eagle3_reset_state(mut e3: Eagle3Drafter) {
+    e3.kv_len = 0
+    e3.last_propose_pos = 0
+    e3.last_propose_k = 0
+    e3.has_staged_g = false
+    e3.has_pending_propose = false
 }
 
 // Prefill `n` pairs `(toks[i], h_3x[i])` into EAGLE-3 KV cache starting at `pos0`!

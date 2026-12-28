@@ -1,0 +1,13 @@
+namespace hexnpu_ir
+
+test "dispatch nonempty waves on capacity, all ready, or 250 us" {
+    assert should_dispatch_wave(0, 1, 0, std.u64.MAX) == .WaitMore
+    assert should_dispatch_wave(1, 2, 2, 0) == .WaitMore
+    assert should_dispatch_wave(1, 2, 2, 249) == .WaitMore
+    assert should_dispatch_wave(1, 2, 2, 250) == .RunWaveNow
+    assert should_dispatch_wave(1, 1, 8, 0) == .RunWaveNow
+    assert should_dispatch_wave(2, 2, 8, 0) == .RunWaveNow
+    assert should_dispatch_wave(2, 3, 2, 0) == .RunWaveNow
+    assert should_dispatch_wave(3, 4, 2, 0) == .RunWaveNow
+    assert should_dispatch_wave(1, 2, 0, 0) == .RunWaveNow
+}

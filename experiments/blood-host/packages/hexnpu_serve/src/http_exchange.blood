@@ -94,34 +94,35 @@ priv fn server_routes() -> Vec<(http.Method, str, u32)> {
     ]
 }
 
-priv fn pull_chat(mut rt: ServerRuntime, fid: u64, now_ms: u64) -> (str, http.PullStep)
+priv fn pull_chat(mut rt: ServerRuntime, fid: u64, now_ns: u64) -> (str, http.PullStep, bool)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } {
-    let others: Vec<SseGenFlight> = Vec.new_linear()
-    while try { rt.active_flight.pop_linear()? } is .Ok(fl) {
-        if fl.flight_id != fid { others.push_linear(move fl); continue }
-        others.drain_with { move o => rt.active_flight.push_linear(move o) }
-        let batched = rt.max_cc > 1
-        let (piece, fin, ready) = if batched {
-            server_emit_ready_token(rt.tok, mut fl)
-        } else {
-            server_advance_flight(mut rt, mut fl, now_ms)
-        }
-        if fl.terminal.is_failed() {
-            scheduler_release_slot(mut rt.scheduler, fl.batch_slot)
-            sse_flight_close(move fl)
-            return ("", http.PullStep.Abort)
-        }
-        let chunk = if ready { flight_chunk(mut fl, piece, fin) } else { "" }
-        if fin {
-            scheduler_release_slot(mut rt.scheduler, fl.batch_slot)
-            sse_flight_close(move fl)
-            return (chunk, http.PullStep.Done)
-        }
-        rt.active_flight.push_linear(move fl)
-        return (chunk, if batched { http.PullStep.Wait } else { http.PullStep.More })
+    let index = rt.active_flight.find_index { fl => fl.flight_id == fid }
+    let .Some(i) = index else { return ("", .Done, false) }
+    let .Some(fl) = rt.active_flight.try_remove(i) else { return ("", .Done, false) }
+    let now_ms = now_ns / 1_000_000
+    let batched = rt.max_cc > 1
+    let (piece, fin, ready) = if batched {
+        server_emit_ready_token(rt.tok, mut fl)
+    } else {
+        server_advance_flight(mut rt, mut fl, now_ms)
     }
-    others.drain_with { move o => rt.active_flight.push_linear(move o) }
-    ("", http.PullStep.Done)
+    let failed = fl.terminal.is_failed()
+    let chunk = if ready && !failed { flight_chunk(mut fl, piece, fin) } else { "" }
+    if fin || failed {
+        scheduler_release_slot(mut rt.scheduler, fl.batch_slot)
+        sse_flight_close(move fl)
+        rt.last_activity_ms = now_ms
+        let woke = dispatch_ready_wave(mut rt, now_ns)
+        return (chunk, if failed { .Abort } else { .Done }, woke)
+    }
+    // A repeated pull of a parked stream must not restart its wait budget.
+    if batched && ready && waiting_for_wave(fl) { fl.wait_since_ns = now_ns }
+    rt.active_flight.push_linear(move fl)
+    let woke = dispatch_ready_wave(mut rt, now_ns)
+    let more = !batched || rt.active_flight.any { f =>
+        f.flight_id == fid && (f.has_next_tok || f.terminal.is_done())
+    }
+    (chunk, if more { .More } else { .Wait }, woke)
 }
 
 priv fn sync_chat_reply(mut rt: ServerRuntime, move fl: SseGenFlight, now_ms: u64) -> http.Response
@@ -395,35 +396,31 @@ pub layer HexEngineHttpExchange(
     }
 
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
-        let now_ms = std.sys.Clock.now() / 1000000u64
-        let fid = flight.raw()
-        let (chunk_str, step) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
-            pull_chat(mut rt, fid, now_ms)
+        let (chunk, step, woke) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+            pull_chat(mut rt, flight.raw(), std.sys.Clock.now())
         }
-        out.push_str(chunk_str)
-        // Flush the frame before the next decode. The in-memory exchange
-        // has no reactor to wake and can pull the next token synchronously.
-        if step is .More && wake_h is .Some(h) {
+        out.push_str(chunk)
+        // Flush this frame before another decode. Wake siblings even if this
+        // particular flight just finished or aborted.
+        if wake_h is .Some(h) && (woke || step == .More) {
             h.wake()
-            return .Wait
+            if step == .More { return .Wait }
         }
         step
     }
 
-    // P0-1: Only tear down the flight owned by the closing connection/request (preserving sibling `--cc N` streams!).
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        std.sync.Shared.with_mutex(rt_s) { mut rt =>
-            let keep: Vec<SseGenFlight> = Vec.new_linear()
-            while try { rt.active_flight.pop_linear()? } is .Ok(fl) {
-                if flight_matches_request(fl.request_id, fl.conn_id, meta.request_id, meta.conn_id) {
-                    let bslot = fl.batch_slot
-                    sse_flight_close(move fl)
-                    scheduler_release_slot(mut rt.scheduler, bslot)
-                } else {
-                    keep.push_linear(move fl)
-                }
+        let woke = std.sync.Shared.with_mutex(rt_s) { mut rt =>
+            let index = rt.active_flight.find_index { fl =>
+                flight_matches_request(fl.request_id, fl.conn_id, meta.request_id, meta.conn_id)
             }
-            keep.drain_with { move k => rt.active_flight.push_linear(move k) }
+            if index is .Some(i) && rt.active_flight.try_remove(i) is .Some(fl) {
+                scheduler_release_slot(mut rt.scheduler, fl.batch_slot)
+                sse_flight_close(move fl)
+                rt.last_activity_ms = std.sys.Clock.now() / 1_000_000
+            }
+            dispatch_ready_wave(mut rt, std.sys.Clock.now())
         }
+        if woke && wake_h is .Some(h) { h.wake() }
     }
 }

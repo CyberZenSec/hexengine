@@ -113,3 +113,48 @@ test "verify: Sparse MoE IR (RouterTopK + ExpertFfn) round-trip and pure verifie
     ]
     assert verify_npu_ir(oob_ef, caps, arenas, 4096u64, 128u32, 256u32) is .Err(IrError.DmaRangeOutOfBounds { .. })
 }
+
+test "active accelerator ignores unrelated heat and guards CPU emergencies" {
+    let domains: [ThermalDomain; 2] = [.Npu, .Gpu]
+    for domain in domains {
+        let th = thermal_thresholds_for_domain(domain)
+        let r = ThermalReading { cpu_c: 90, npu_c: 64, gpu_c: 64 }
+        for cpu in 90..96 {
+            r.cpu_c = cpu.to_i32()
+            let cool = thermal_eval_domain(r, th, domain)
+            assert cool.state == .Cool && cool.sleep_ms == 0
+        }
+        r.cpu_c = 96
+        assert thermal_eval_domain(r, th, domain).state == .Guard
+        r.cpu_c = 93
+        assert thermal_eval_hysteresis_domain(.Guard, r, th, domain).state == .Guard
+        r.cpu_c = 92
+        r.gpu_c = 63
+        assert thermal_eval_hysteresis_domain(.Guard, r, th, domain).state == .Cool
+
+        let last = 0u32
+        for i in 0..5 {
+            r.npu_c = if domain == .Npu { 70 + i.to_i32() } else { 99 }
+            r.gpu_c = if domain == .Gpu { 64 + i.to_i32() } else { 99 }
+            let dec = thermal_eval_domain(r, th, domain)
+            assert dec.sleep_ms >= last
+            if i >= 3 { assert dec.state == .Guard }
+            else if i > 0 || domain == .Npu { assert dec.state == .Surf }
+            last = dec.sleep_ms
+        }
+        if domain == .Npu { r.npu_c = 69 } else { r.gpu_c = 64 }
+        assert thermal_eval_hysteresis_domain(.Guard, r, th, domain).state == .Guard
+        if domain == .Npu { r.npu_c = 68 } else { r.gpu_c = 63 }
+        assert thermal_eval_hysteresis_domain(.Guard, r, th, domain).state == .Cool
+    }
+    let th = thermal_thresholds_for_domain(.NpuCoStream)
+    let r = ThermalReading { cpu_c: 86, npu_c: 64, gpu_c: 99 }
+    assert thermal_eval_domain(r, th, .NpuCoStream).state == .Surf
+    assert thermal_eval_hysteresis_domain(.Guard, r, th, .NpuCoStream).state == .Guard
+    r.cpu_c = 85
+    assert thermal_eval_hysteresis_domain(.Guard, r, th, .NpuCoStream).state == .Cool
+    r.cpu_c = 92
+    assert thermal_eval_domain(r, th, .NpuCoStream).state == .Guard
+    r.cpu_c = 96
+    assert thermal_eval_domain(r, th, .NpuCoStream).state == .Guard
+}

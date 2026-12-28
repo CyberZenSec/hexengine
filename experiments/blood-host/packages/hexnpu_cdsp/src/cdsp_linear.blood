@@ -179,16 +179,13 @@ pub fn cdsp_step_post_with_taps(
 
     // Write step descriptor (112 bytes, zeroed then m, kv_len, flags, and optional tap_layers[3] + n_taps at offset 96..112)
     fastrpc_rpcmem_zero(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, 112u64)
-    let hdr_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let hdr_b: [u8; 12] = [0; 12]
     put_u32_le(mut hdr_b, 0u64, m)
     put_u32_le(mut hdr_b, 4u64, pos0 + m)
     put_u32_le(mut hdr_b, 8u64, flags)
     fastrpc_rpcmem_write(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, hdr_b, 12u64)
     if n_taps > 0u32 {
-        let tap_b: Vec<u8> = [
-            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-        ]
+        let tap_b: [u8; 16] = [0; 16]
         put_u32_le(mut tap_b, 0u64, tap_layers[0])
         put_u32_le(mut tap_b, 4u64, tap_layers[1])
         put_u32_le(mut tap_b, 8u64, tap_layers[2])
@@ -260,7 +257,8 @@ pub fn cdsp_step_post_multi_seq(
     }
 
     // Write hex2_seq_table_t (512 B: kv_base[64] then kv_pos[64]) at HEX2_WORK_SEQ_OFF (128)
-    let seq_buf = Vec.filled<u8>(hexnpu_ir.HEX2_WORK_SEQ_BYTES, 0u8)
+    let seq_buf: [u8; 512] = [0; 512]
+    assert seq_buf.len() == hexnpu_ir.HEX2_WORK_SEQ_BYTES
     r = 0u64
     while r < m_u {
         put_u32_le(mut seq_buf, r * 4u64, seq_base[r])
@@ -272,7 +270,7 @@ pub fn cdsp_step_post_multi_seq(
 
     // Write step descriptor (112 B)
     fastrpc_rpcmem_zero(work_addr, hexnpu_ir.HEX2_WORK_STEP_OFF, 112u64)
-    let hdr_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let hdr_b: [u8; 12] = [0; 12]
     put_u32_le(mut hdr_b, 0u64, m)
     put_u32_le(mut hdr_b, 4u64, max_end.to_u32())
     put_u32_le(mut hdr_b, 8u64, full_flags)
@@ -306,26 +304,17 @@ pub fn cdsp_read_taps_from_work(work_addr: u64, m: u32, dim: u64, n_taps: u32, m
         fail NpuError.StepFailed { code: -9i32 }
     }
     fastrpc_dc_inval(work_addr, hexnpu_ir.HEX2_WORK_TAP_OFF, total_f32 * 4u64)
-    // DSP writes plane-major `[3][m][dim]`; read each plane and interleave into row-major `[m][3 * dim]` for EAGLE-3 `fc`!
-    let tmp: Vec<f32> = Vec.with_capacity(total_f32)
-    let z: u64 = 0u64
-    while z < total_f32 { tmp.push(0.0f32); z += 1u64 }
-    fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_TAP_OFF, mut tmp, total_f32)
-    let r: u64 = 0u64
-    while r < m.to_u64() {
-        let dst_row = r * (3u64 * dim)
-        let tp: u64 = 0u64
-        while tp < 3u64 {
-            let src_off = tp * plane_f32 + r * dim
-            let dst_off = dst_row + tp * dim
-            let d: u64 = 0u64
-            while d < dim {
-                out_h3x[dst_off + d] = tmp[src_off + d]
-                d += 1u64
-            }
-            tp += 1u64
+    // A single row is already contiguous in both layouts.
+    if m == 1 {
+        fastrpc_rpcmem_read_f32(work_addr, hexnpu_ir.HEX2_WORK_TAP_OFF, mut out_h3x, total_f32)
+        return
+    }
+    for r in 0..m.to_u64() {
+        for tp in 0..3 {
+            let src = hexnpu_ir.HEX2_WORK_TAP_OFF + (tp * plane_f32 + r * dim) * 4
+            let dst = (r * 3 + tp) * dim
+            fastrpc_rpcmem_read_f32(work_addr, src, mut out_h3x[dst..dst + dim], dim)
         }
-        r += 1u64
     }
 }
 

@@ -38,8 +38,11 @@ pub linear struct SseGenFlight {
     pub emitted_ids: Vec<u32>,
     pub grammar_list: Vec<hexnpu_tok.GrammarSession>, // 0 or 1 linear GrammarSession!
     priv sampler: FlightSampler,
-    pub step_in: Vec<f32>,
-    pub step_out: Vec<f32>,
+    pub wait_since_ns: u64 = 0,
+    pub batch_in: Vec<f32>,
+    pub batch_out: Vec<f32>,
+    pub batch_taps: Vec<f32> = [],
+    priv targets: Vec<u32> = [],
 }
 
 priv fn sse_flight_close(move fl: SseGenFlight) {
@@ -89,7 +92,8 @@ priv fn scheduler_mark_prefilled(mut s: BatchScheduler, h: RequestSlot, pos: u32
 priv struct ModelSwitchError { message: str }
 
 priv fn prefill_and_pick(
-    mut engines: Vec<ChatEngine>, ids: [u32], reuse: u64, base: u32, mut input: [f32], mut hidden: [f32],
+    mut engines: Vec<ChatEngine>, mut eagle: Option<hexnpu_cdsp.Eagle3Drafter>,
+    ids: [u32], reuse: u64, base: u32, mut input: [f32], mut hidden: [f32],
     mut sampler: FlightSampler, mut grammars: Vec<hexnpu_tok.GrammarSession>, tok: hexnpu_tok.BpeTokenizer,
 ) -> Option<u32> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices }
     fails { hexnpu_cdsp.NpuError } {
@@ -97,7 +101,13 @@ priv fn prefill_and_pick(
     match move engine {
         .Npu(eng) => {
             let result = try {
-                hexnpu_cdsp.active_engine_prefill_slot(mut eng, ids, reuse, base, mut input, mut hidden)?
+                if eagle.take() is .Some(e3) {
+                    let prefill = try { hexnpu_cdsp.active_engine_prefill_with_taps(mut eng, ids, reuse, mut e3, mut hidden)? }
+                    eagle = .Some(move e3)
+                    prefill?
+                } else {
+                    hexnpu_cdsp.active_engine_prefill_slot(mut eng, ids, reuse, base, mut input, mut hidden)?
+                }
                 server_pick_token(eng.vocab, mut eng.sk, hidden, mut sampler, mut grammars, tok)
             }
             engines.push_linear(.Npu(move eng))
@@ -166,16 +176,25 @@ priv fn server_begin_flight(
     }
     let kv_slot = batch_slot.index.to_u32()
     let kv_base = kv_slot * kv_cap
-    let step_in = Vec.filled<f32>(dim, 0.0)
-    let step_out = Vec.filled<f32>(dim, 0.0)
+    let rows = match rt.active_eng.view_linear()[0] {
+        .Npu(eng) if rt.eagle3.is_some() => hexnpu_cdsp.active_engine_max_tap_m(eng)
+        .Npu(eng) if (rt.max_cc == 1 || !req.stream) && (rt.spec_mode == .Suffix64 || !gs_list.is_empty()) =>
+            hexnpu_cdsp.active_engine_max_verify_m(eng).to_u64()
+        _ => 1u64
+    }
+    if rows == 0 { fail hexnpu_cdsp.NpuError.StepFailed(-9) }
+    let batch_in = Vec.filled(rows * dim, 0.0f32)
+    let batch_out = Vec.filled(rows * dim, 0.0f32)
     let samp = FlightSampler {
         state: hexnpu_cdsp.RequestSampler.new(req.sampling, req.logprobs && protocol == .OpenAi, prompt_ids),
         top_n: req.top_logprobs, records: [],
     }
     let first = prefill_and_pick(
-        mut rt.active_eng, prompt_ids, reuse_n, kv_base, mut step_in, mut step_out, mut samp, mut gs_list, rt.tok,
+        mut rt.active_eng, mut rt.eagle3, prompt_ids, reuse_n, kv_base,
+        mut batch_in[..dim], mut batch_out[..dim], mut samp, mut gs_list, rt.tok,
     )?
     if first.is_none() && gs_list.is_empty() { fail hexnpu_cdsp.NpuError.StepFailed(-41) }
+    prompt_ids.reserve(std.num.min(req.max_tokens, kv_cap - prompt_len).to_u64())
     remember_prompt(mut rt, batch_slot.index, ns, move prompt_ids)
     let first_tok = first ?? 0u32
     if first.is_some() { scheduler_mark_prefilled(mut rt.scheduler, batch_slot, prompt_len, first_tok) }
@@ -206,8 +225,9 @@ priv fn server_begin_flight(
         emitted_ids: Vec.with_capacity(std.num.min(req.max_tokens.to_u64(), 4096u64)),
         grammar_list: gs_list,
         sampler: samp,
-        step_in: step_in,
-        step_out: step_out,
+        batch_in, batch_out,
+        batch_taps: if rt.eagle3.is_some() { Vec.filled(rows * 3 * dim, 0.0f32) } else { [] },
+        targets: Vec.with_capacity(rows),
     }
 }
 
@@ -225,94 +245,90 @@ priv fn flight_boundary(fl: SseGenFlight) -> FlightTerminal {
     limit
 }
 
-/// True live continuous batching (`--cc N`): executes ONE `HEX2_STEP_MULTI_SEQ` HMX step
-/// across all active flights waiting (`!has_next_tok`) for their next token, populating
-/// each flight's `next_tok` and returning `true` when any flight should be woken!
-priv fn server_step_multi_seq_wave(mut rt: ServerRuntime, now_ms: u64) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime } {
-    let engines = rt.active_eng.view_linear()
-    let max_m = if engines.len() > 0 && engines[0] is .Npu(e) {
-        hexnpu_cdsp.active_engine_max_cc_m(e).to_u64()
-    } else { 0u64 }
-    let woke = false
-    let ready_fl: Vec<SseGenFlight> = Vec.new_linear()
-    let keep_fl: Vec<SseGenFlight> = Vec.new_linear()
-    while try { rt.active_flight.pop_linear()? } is .Ok(fl) {
-        if fl.terminal == .Running && !fl.has_next_tok {
-            fl.terminal = flight_boundary(fl)
-            if fl.terminal.is_done() { woke = true }
-            else if max_m == 0 { fl.terminal = .BackendFailed; woke = true }
-            else if ready_fl.len() < max_m {
-                ready_fl.push_linear(move fl)
-                continue
-            }
+priv fn waiting_for_wave(fl: SseGenFlight) -> bool {
+    fl.terminal == .Running && !fl.has_next_tok
+}
+
+priv fn dispatch_ready_wave(mut rt: ServerRuntime, now_ns: u64) -> bool needs { std.tasks.Tasks, hexnpu_cdsp.Runtime } {
+    if rt.max_cc <= 1 { return false }
+    let active: u64 = 0
+    let ready: u64 = 0
+    let oldest = now_ns
+    for fl in rt.active_flight.view_linear() {
+        if fl.terminal != .Running { continue }
+        active += 1
+        if !fl.has_next_tok {
+            ready += 1
+            oldest = std.num.min(oldest, fl.wait_since_ns)
         }
-        keep_fl.push_linear(move fl)
     }
-    defer keep_fl.drain_with { move fl => rt.active_flight.push_linear(move fl) }
-    let m_u = ready_fl.len()
-    if m_u == 0 {
-        ready_fl.drain_with { move fl => rt.active_flight.push_linear(move fl) }
-        return woke
+    if active == 0 { return false }
+    let trigger = hexnpu_ir.should_dispatch_wave(ready, active, rt.wave_base.len(), (now_ns - oldest) / 1000)
+    trigger == .RunWaveNow && server_step_multi_seq_wave(mut rt, now_ns / 1_000_000)
+}
+
+// Move only the selected flights into the reusable wave list. Swapping
+// from the tail avoids shifting every other linear flight on removal.
+priv fn server_step_multi_seq_wave(mut rt: ServerRuntime, now_ms: u64) -> bool needs { std.tasks.Tasks, hexnpu_cdsp.Runtime } {
+    let max_m = rt.wave_base.len()
+    let woke = false
+    let i: u64 = 0
+    while i < rt.active_flight.len() {
+        if !waiting_for_wave(rt.active_flight.view_linear()[i]) { i += 1; continue }
+        let .Ok(fl) = try { rt.active_flight.swap_remove(i)? } else { break }
+        fl.terminal = flight_boundary(fl)
+        if fl.terminal.is_done() || max_m == 0 {
+            if !fl.terminal.is_done() { fl.terminal = .BackendFailed }
+            woke = true
+            rt.active_flight.push_linear(move fl)
+        } else {
+            let row = rt.wave_flights.len()
+            rt.wave_base[row] = fl.kv_base
+            rt.wave_pos[row] = fl.kv_pos
+            rt.wave_flights.push_linear(move fl)
+            if rt.wave_flights.len() == max_m { break }
+        }
     }
-    let engine: Option<hexnpu_cdsp.ActiveServerEngine> = match try { rt.active_eng.pop_linear()? } {
-        .Ok(.Npu(e)) => .Some(move e)
-        .Ok(.Gpu(g)) => { rt.active_eng.push_linear(.Gpu(move g)); .None }
-        .Err(_) => .None
+    let m = rt.wave_flights.len()
+    if m == 0 { return woke }
+    let engine: Option<hexnpu_cdsp.ActiveServerEngine> = match rt.active_eng.try_pop() {
+        .Some(.Npu(eng)) => .Some(move eng)
+        .Some(.Gpu(g)) => { rt.active_eng.push_linear(.Gpu(move g)); .None }
+        .None => .None
     }
+    rt.last_activity_ms = now_ms
     let .Some(eng) = move engine else {
-        ready_fl.drain_with { move fl => fl.terminal = .BackendFailed; rt.active_flight.push_linear(move fl) }
+        while rt.wave_flights.try_pop() is .Some(fl) {
+            fl.terminal = .BackendFailed
+            clear_slot_kv(mut rt, fl.kv_slot.to_u64())
+            rt.active_flight.push_linear(move fl)
+        }
         return true
     }
     let dim = hexnpu_cdsp.active_engine_dim(eng)
-    rt.last_activity_ms = now_ms
-
-    let batch_in = Vec.filled<f32>(m_u * dim, 0.0f32)
-    let batch_out = Vec.filled<f32>(m_u * dim, 0.0f32)
-    let seq_base: Vec<u32> = Vec.with_capacity(m_u)
-    let seq_pos: Vec<u32> = Vec.with_capacity(m_u)
-    let ordered: Vec<SseGenFlight> = Vec.new_linear()
-    let emb_ok = true
-    let r: u64 = 0u64
-    ready_fl.drain_with { move fl =>
-        if emb_ok {
-            let rd = try { hexnpu_cdsp.active_engine_read_emb(eng, fl.last_emitted_tok, mut fl.step_in)? }
-            if rd is .Ok(_) {
-                let d: u64 = 0u64
-                while d < dim { batch_in[r * dim + d] = fl.step_in[d]; d += 1u64 }
-                seq_base.push(fl.kv_base)
-                seq_pos.push(fl.kv_pos)
-                r += 1u64
-            } else {
-                emb_ok = false
-            }
+    let step = try {
+        let wave = rt.wave_flights.view_linear()
+        for r in 0..m {
+            hexnpu_cdsp.active_engine_read_emb(eng, wave[r].last_emitted_tok, mut rt.wave_in[r * dim..(r + 1) * dim])?
         }
-        ordered.push_linear(move fl)
+        hexnpu_cdsp.active_engine_step_multi_seq(mut eng, rt.wave_in[..m * dim],
+            rt.wave_base[..m], rt.wave_pos[..m], mut rt.wave_out[..m * dim])?
     }
-
-    let step_ok = if emb_ok && r == m_u {
-        try { hexnpu_cdsp.active_engine_step_multi_seq(mut eng, batch_in, seq_base, seq_pos, mut batch_out)? } is .Ok(_)
-    } else {
-        false
+    if step.is_ok() {
+        rt.batched_steps += 1
+        rt.batched_rows += m
     }
-
-    if step_ok {
-        rt.batched_steps += 1u64
-        rt.batched_rows += m_u
-    }
-
-    // `drain_with` visits elements in index order `0..m_u-1`, matching `batch_out` rows directly!
-    let idx: u64 = 0u64
-    ordered.drain_with { move fl =>
-        let slot_idx = fl.kv_slot.to_u64()
-        if step_ok {
-            rt.slot_kv_tokens[slot_idx].push(fl.last_emitted_tok)
-            fl.kv_pos += 1u32
-            let row_slice = batch_out[idx * dim..(idx + 1u64) * dim]
-            let next = server_pick_token(eng.vocab, mut eng.sk, row_slice, mut fl.sampler, mut fl.grammar_list, rt.tok)
+    while rt.wave_flights.try_pop() is .Some(fl) {
+        let idx = rt.wave_flights.len()
+        let slot = fl.kv_slot.to_u64()
+        if step.is_ok() {
+            rt.slot_kv_tokens[slot].push(fl.last_emitted_tok)
+            fl.kv_pos += 1
+            let row = rt.wave_out[idx * dim..(idx + 1) * dim]
+            let next = server_pick_token(eng.vocab, mut eng.sk, row, mut fl.sampler, mut fl.grammar_list, rt.tok)
             flight_pick(mut fl, next)
         } else { fl.terminal = .BackendFailed }
-        if fl.terminal.is_failed() { clear_slot_kv(mut rt, slot_idx) }
-        idx += 1u64
+        if fl.terminal.is_failed() { clear_slot_kv(mut rt, slot) }
         rt.active_flight.push_linear(move fl)
     }
     rt.active_eng.push_linear(.Npu(move eng))
@@ -326,7 +342,7 @@ priv fn flight_grammar_done(fl: SseGenFlight) -> bool {
 }
 
 priv fn flight_pick(mut fl: SseGenFlight, next: Option<u32>) {
-    if next is .Some(id) { fl.next_tok = id; fl.has_next_tok = true }
+    if next is .Some(id) { fl.next_tok = id; fl.has_next_tok = true; fl.wait_since_ns = 0 }
     else if fl.grammar_list.is_empty() { fl.terminal = .BackendFailed }
     else { fl.terminal = .GrammarDone }
 }
@@ -339,7 +355,7 @@ priv fn flight_next_action(mut fl: SseGenFlight) -> SseQueueAction {
 }
 
 // Emit the ready token before starting another decode. A batched flight
-// gets its next token from the ticker, a single flight from its next pull.
+// joins a wave immediately, a single flight decodes on its next pull.
 priv fn server_emit_ready_token(tok: hexnpu_tok.BpeTokenizer, mut fl: SseGenFlight) -> (str, bool, bool) {
     if fl.terminal.is_failed() { return ("", true, true) }
     if !fl.has_next_tok {
@@ -361,6 +377,7 @@ priv fn server_emit_ready_token(tok: hexnpu_tok.BpeTokenizer, mut fl: SseGenFlig
             fl.next_tok = fl.queued_toks[fl.queued_pos]
             fl.queued_pos += 1
             fl.has_next_tok = true
+            fl.wait_since_ns = 0
         }
         .StopNow => return (flight_end(mut fl, piece), true, true)
         .StepNpu => ()
@@ -372,7 +389,7 @@ priv fn server_emit_ready_token(tok: hexnpu_tok.BpeTokenizer, mut fl: SseGenFlig
 // must use its physical base while keeping positions relative to the prompt.
 priv fn step_slot(
     mut eng: hexnpu_cdsp.ActiveServerEngine, base: u32, pos: u32, rows: u64, input: [f32], mut output: [f32],
-) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
+) needs { hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     if base == 0 {
         hexnpu_cdsp.active_engine_step_batch(mut eng, input, rows.to_u32(), pos, mut output)?
         return
@@ -411,10 +428,10 @@ priv fn server_decode_next(mut rt: ServerRuntime, mut fl: SseGenFlight) needs { 
         .Ok(.Npu(e)) => e
         .Ok(.Gpu(g)) => {
             let result = try {
-                hexnpu_cdsp.compiled_vocab_read_emb(g.vocab, cur_tok, mut fl.step_in)?
+                hexnpu_cdsp.compiled_vocab_read_emb(g.vocab, cur_tok, mut fl.batch_in)?
                 let _ = hexnpu_cdsp.thermal_monitor_step(mut g.monitor, false)
-                ChatDevices.step_gpu(mut g.sess, fl.step_in, mut fl.step_out, fl.kv_pos, 1)?
-                server_pick_token(g.vocab, mut g.sk, fl.step_out, mut fl.sampler, mut fl.grammar_list, rt.tok)
+                ChatDevices.step_gpu(mut g.sess, fl.batch_in, mut fl.batch_out, fl.kv_pos, 1)?
+                server_pick_token(g.vocab, mut g.sk, fl.batch_out, mut fl.sampler, mut fl.grammar_list, rt.tok)
             }
             rt.active_eng.push_linear(.Gpu(move g))
             match result {
@@ -430,108 +447,107 @@ priv fn server_decode_next(mut rt: ServerRuntime, mut fl: SseGenFlight) needs { 
         .Err(_) => { fl.terminal = .BackendFailed; return }
     }
 
-    // Try M4a StepBatch(1 + K): Priority 1 = Forced-Grammar Multi-Token Skip, Priority 2 = Suffix64!
-    let dim = hexnpu_cdsp.active_engine_dim(eng)
-    let pos = fl.kv_pos
-    let max_vm = hexnpu_cdsp.active_engine_max_verify_m(eng).to_u64()
-    let rem_toks = (fl.max_tokens - fl.step_idx).to_u64()
-    let rem_ctx = (fl.kv_cap - pos).to_u64()
-    let max_k = hexnpu_cdsp.draft_limit(rt.spec_k, max_vm, rem_toks, rem_ctx)
-
-    let draft: Vec<u32> = Vec.new()
-    if max_k > 0u64 && fl.grammar_list.len() > 0u64 {
-        let gv = fl.grammar_list.view_linear()
-        draft = hexnpu_tok.grammar_propose_forced_tokens(gv[0], max_k)
-    }
-    let forced = !draft.is_empty()
-    if !forced && max_k > 0u64 && rt.spec_mode == hexnpu_ir.SpecMode.Suffix64 && fl.sampler.state.can_draft() {
-        let hist: Vec<u32> = Vec.with_capacity(rt.active_kv_tokens.len() + 1u64)
-        let hi: u64 = 0u64
-        while hi < rt.active_kv_tokens.len() { hist.push(rt.active_kv_tokens[hi]); hi += 1u64 }
-        hist.push(cur_tok)
-        draft = hexnpu_ir.suffix64_propose(hexnpu_ir.default_suffix64_config(), hist, max_k)
-    }
-
-    if draft.len() > 0u64 {
-        let k = draft.len()
-        let m = 1u64 + k
-        let batch_in = Vec.filled<f32>(m * dim, 0.0)
-        let batch_out = Vec.filled<f32>(m * dim, 0.0)
-        let step = try {
-            hexnpu_cdsp.active_engine_read_emb(eng, cur_tok, mut batch_in[0..dim])?
-            for j in 0..k {
-                hexnpu_cdsp.active_engine_read_emb(eng, draft[j], mut batch_in[(j + 1) * dim..(j + 2) * dim])?
-            }
-            step_slot(mut eng, fl.kv_base, pos, m, batch_in, mut batch_out)?
-        }
-        if step.is_ok() {
-            let target_toks: Vec<u32> = Vec.with_capacity(m)
-            let r: u64 = 0u64
-            let empty_pick = false
-            while r < m {
-                match server_pick_token(eng.vocab, mut eng.sk, batch_out[r * dim..(r + 1u64) * dim], mut fl.sampler, mut fl.grammar_list, rt.tok) {
-                    .Some(tr) => {
-                        if !hexnpu_cdsp.record_target(mut target_toks, draft, rt.tok.stop_ids, tr) { break }
-                    }
-                    .None => {
-                        empty_pick = true
-                        break
-                    }
-                }
-                r += 1u64
-            }
-            if !empty_pick {
-                let st_tmp = hexnpu_ir.spec_stats_new()
-                let vres_opt = try {
-                    hexnpu_cdsp.commit_draft(
-                        draft, target_toks, rt.tok.stop_ids.view_of(), pos, rem_toks.to_u32(), fl.kv_cap, forced, mut st_tmp,
-                    )?
-                }
-                record_spec_stats(mut rt, st_tmp)
-                match move vres_opt {
-                    .Ok(vr) => {
-                        rt.active_kv_tokens.push(cur_tok)
-                        for i in 0..vr.n_accepted { rt.active_kv_tokens.push(draft[i]) }
-                        fl.kv_pos = vr.new_kv_len
-                        fl.terminal = match vr.stop {
-                            .None => .Running
-                            .StopToken => .StopToken
-                            .MaxTokens => .MaxTokens
-                            .MaxSeq => .KvCapReached
-                        }
-                        fl.queued_toks = vr.emitted
-                        fl.queued_pos = 0
-                        if !fl.queued_toks.is_empty() {
-                            fl.next_tok = fl.queued_toks[0]
-                            fl.has_next_tok = true
-                            fl.queued_pos = 1
-                        }
-                    }
-                    .Err(_) => fl.terminal = .BackendFailed
-                }
-            } else {
-                flight_pick(mut fl, .None)
-                if fl.terminal == .GrammarDone { rt.active_kv_tokens.push(cur_tok) }
-            }
-        } else { fl.terminal = .BackendFailed }
-        rt.active_eng.push_linear(.Npu(move eng))
-        return
-    }
-
-    let step = try {
-        hexnpu_cdsp.active_engine_read_emb(eng, cur_tok, mut fl.step_in)?
-        step_slot(mut eng, fl.kv_base, pos, 1, fl.step_in, mut fl.step_out)?
-    }
-    if step.is_ok() {
-        rt.active_kv_tokens.push(cur_tok)
-        fl.kv_pos += 1
-        let next = server_pick_token(eng.vocab, mut eng.sk, fl.step_out, mut fl.sampler, mut fl.grammar_list, rt.tok)
-        flight_pick(mut fl, next)
-    } else { fl.terminal = .BackendFailed }
+    if (try decode_npu(mut rt, mut fl, mut eng)) is .Err(_) { fl.terminal = .BackendFailed }
     rt.active_eng.push_linear(.Npu(move eng))
 }
 
+priv fn decode_npu(
+    mut rt: ServerRuntime, mut fl: SseGenFlight, mut eng: hexnpu_cdsp.ActiveServerEngine,
+) needs { std.tasks.Tasks, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
+    let dim = hexnpu_cdsp.active_engine_dim(eng)
+    let cur_tok = fl.last_emitted_tok
+    let pos = fl.kv_pos
+    let tapped = rt.max_cc <= 1 && fl.kv_base == 0 && rt.eagle3.is_some()
+    let depth = if tapped && rt.spec_k == 0 { 5u64 } else { rt.spec_k }
+    let remaining = fl.max_tokens - fl.step_idx
+    let max_k = hexnpu_cdsp.draft_limit(depth, fl.batch_in.len() / dim, remaining.to_u64(), (fl.kv_cap - pos).to_u64())
+    let draft: Vec<u32> = []
+    if max_k > 0 && !fl.grammar_list.is_empty() {
+        draft = hexnpu_tok.grammar_propose_forced_tokens(fl.grammar_list.view_linear()[0], max_k)
+    }
+    let forced = !draft.is_empty()
+    if !forced && max_k > 0 && fl.sampler.state.can_draft() {
+        if tapped && rt.eagle3.take() is .Some(e3) {
+            let result = try { hexnpu_cdsp.active_engine_eagle3_propose(eng, mut e3, cur_tok, max_k)? }
+            rt.eagle3 = .Some(move e3)
+            draft = result?
+        } else if rt.spec_mode == .Suffix64 {
+            rt.active_kv_tokens.push(cur_tok)
+            draft = hexnpu_ir.suffix64_propose(hexnpu_ir.default_suffix64_config(), rt.active_kv_tokens, max_k)
+            let _ = rt.active_kv_tokens.pop() ?? 0
+        }
+    }
+
+    let m = 1 + draft.len()
+    for i in 0..m {
+        let tok = if i == 0 { cur_tok } else { draft[i - 1] }
+        hexnpu_cdsp.active_engine_read_emb(eng, tok, mut fl.batch_in[i * dim..(i + 1) * dim])?
+    }
+    if tapped && rt.eagle3 is .Some(e3) {
+        hexnpu_cdsp.active_engine_step_batch_with_taps(mut eng, fl.batch_in[..m * dim], m.to_u32(), pos,
+            e3.info.tap_layers, mut fl.batch_out[..m * dim], mut fl.batch_taps)?
+    } else {
+        step_slot(mut eng, fl.kv_base, pos, m, fl.batch_in[..m * dim], mut fl.batch_out[..m * dim])?
+        if m == 1 {
+            rt.active_kv_tokens.push(cur_tok)
+            fl.kv_pos += 1
+            let next = server_pick_token(eng.vocab, mut eng.sk, fl.batch_out[..dim], mut fl.sampler, mut fl.grammar_list, rt.tok)
+            flight_pick(mut fl, next)
+            return
+        }
+    }
+
+    fl.targets.clear()
+    for r in 0..m {
+        let row = fl.batch_out[r * dim..(r + 1) * dim]
+        let next = server_pick_token(eng.vocab, mut eng.sk, row, mut fl.sampler, mut fl.grammar_list, rt.tok)
+        let .Some(id) = next else {
+            if fl.grammar_list.is_empty() { fail hexnpu_cdsp.NpuError.StepFailed(-41) }
+            // No legal continuation. Commit the already matched rows and their taps.
+            fl.terminal = .GrammarDone
+            remaining = r.to_u32()
+            for _ in r..m { fl.targets.push(0) }
+            break
+        }
+        if !hexnpu_cdsp.record_target(mut fl.targets, draft, rt.tok.stop_ids, id) { break }
+    }
+    let stats = hexnpu_ir.spec_stats_new()
+    let vr = hexnpu_cdsp.commit_draft(draft, fl.targets, rt.tok.stop_ids, pos, remaining, fl.kv_cap, forced, mut stats)?
+    record_spec_stats(mut rt, stats)
+    if tapped && rt.eagle3.take() is .Some(e3) {
+        let sync = try {
+            if e3.has_pending_propose {
+                hexnpu_cdsp.active_engine_eagle3_accept_hidden(eng, mut e3, vr.emitted, fl.batch_taps, vr.n_accepted)?
+            } else {
+                hexnpu_cdsp.active_engine_eagle3_sync_unproposed_step(eng, mut e3, cur_tok, vr.emitted, fl.batch_taps, vr.n_accepted)?
+            }
+        }
+        rt.eagle3 = .Some(move e3)
+        sync?
+    }
+    // Only inputs enter KV. The bonus token becomes an input after SSE drains the queue.
+    rt.active_kv_tokens.push(cur_tok)
+    for i in 0..vr.n_accepted { rt.active_kv_tokens.push(vr.emitted[i]) }
+    fl.kv_pos = vr.new_kv_len
+    if fl.terminal == .Running {
+        fl.terminal = match vr.stop {
+            .None => .Running
+            .StopToken => .StopToken
+            .MaxTokens => .MaxTokens
+            .MaxSeq => .KvCapReached
+        }
+    }
+    fl.queued_toks = vr.emitted
+    fl.queued_pos = 0
+    if !fl.queued_toks.is_empty() {
+        let id = fl.queued_toks[0]
+        flight_pick(mut fl, .Some(id))
+        fl.queued_pos = 1
+    }
+}
+
 pub struct HttpOptions {
+    pub eagle3_path: str = "",
     pub backend: TargetBackend = .Npu,
     pub host: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST,
     pub api_key: str = "",
@@ -562,10 +578,10 @@ pub fn run_http_server(
         std.sys.IoError { .. } => fail HttpStartError.Signals
     }
     defer { let _ = try signals.close() }
-    let HttpOptions { host, api_key, alias, no_model_switch, backend } = options
+    let HttpOptions { host, api_key, alias, no_model_switch, backend, eagle3_path } = options
     let rt = prepare_runtime(
         gguf_path, asr_gguf_path, asr_policy, compile_opts, idle_ms, spec_mode, spec_k, max_cc_req, prefix_cache,
-        alias, no_model_switch, backend,
+        alias, no_model_switch, backend, eagle3_path,
     )?
     let now_ms = rt.last_activity_ms
     // Publish only after the requested model has a working engine.
@@ -583,7 +599,7 @@ pub fn run_http_server(
     }
 
     let eff_cc = rt.max_cc
-    // Auto can switch back to a batched NPU model later.
+    // The ticker handles idle release and stalled partial waves.
     let tick_interval: u64 = if rt.scheduler.capacity() > 1 && rt.requested != .Gpu { 4u64 } else { 1000u64 }
     let cfg = http.ServerConfig {
         addr: host.bits(),

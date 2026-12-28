@@ -323,6 +323,7 @@ priv fn run_serve(
     }
     let primary = if !opts.explicit_model && !a.asr_model.is_empty() { "" } else { opts.model.clone() }
     let options = HttpOptions {
+        eagle3_path: opts.spec.eagle3_path.clone(),
         host: opts.host, api_key, alias: a.alias.clone(), no_model_switch: a.no_model_switch, backend: opts.backend,
     }
     provide { LiveChatDevices } {

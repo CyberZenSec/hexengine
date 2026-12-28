@@ -1182,7 +1182,7 @@ pub fn active_asr_run_enc_dec_ex(
     }
 
     // 2. Thermal monitor + CDSP Encoder (`HEX2_STEP_ENCODE` [| `HEX2_STEP_PROFILE`])!
-    let mon = thermal_monitor_init(8u32)
+    let mon = thermal_monitor_init_domain(8u32, .Npu)
     let _ = thermal_monitor_step(mut mon, true)
 
     let t_enc0 = std.perf.now_ns()

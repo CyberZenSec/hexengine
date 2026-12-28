@@ -14,6 +14,7 @@ pub struct ThermalZoneEntry {
 }
 
 pub struct ThermalMonitor {
+    pub domain: hexnpu_ir.ThermalDomain,
     pub zones: Vec<ThermalZoneEntry>,
     pub thresholds: hexnpu_ir.ThermalThresholds,
     pub state: hexnpu_ir.ThermalState,
@@ -29,6 +30,12 @@ pub struct ThermalMonitor {
 }
 
 pub fn thermal_monitor_init_dir(sysfs_dir: str, poll_every: u32) -> ThermalMonitor needs { std.sys.Fs } {
+    thermal_monitor_init_dir_domain(sysfs_dir, poll_every, .NpuCoStream)
+}
+
+pub fn thermal_monitor_init_dir_domain(
+    sysfs_dir: str, poll_every: u32, domain: hexnpu_ir.ThermalDomain,
+) -> ThermalMonitor needs { std.sys.Fs } {
     let zones: Vec<ThermalZoneEntry> = Vec.new()
     let entries = try { std.sys.Fs.list(sysfs_dir)? } catch { std.sys.IoError { .. } => Vec.new() }
     let i: u64 = 0u64
@@ -48,7 +55,8 @@ pub fn thermal_monitor_init_dir(sysfs_dir: str, poll_every: u32) -> ThermalMonit
     }
     ThermalMonitor {
         zones: zones,
-        thresholds: hexnpu_ir.default_thermal_thresholds(),
+        domain,
+        thresholds: hexnpu_ir.thermal_thresholds_for_domain(domain),
         state: hexnpu_ir.ThermalState.Cool,
         poll_every: if poll_every == 0u32 { 1u32 } else { poll_every },
         step_counter: 0u32,
@@ -63,7 +71,11 @@ pub fn thermal_monitor_init_dir(sysfs_dir: str, poll_every: u32) -> ThermalMonit
 }
 
 pub fn thermal_monitor_init(poll_every: u32) -> ThermalMonitor needs { std.sys.Fs } {
-    thermal_monitor_init_dir("/sys/class/thermal", poll_every)
+    thermal_monitor_init_domain(poll_every, .NpuCoStream)
+}
+
+pub fn thermal_monitor_init_domain(poll_every: u32, domain: hexnpu_ir.ThermalDomain) -> ThermalMonitor needs { std.sys.Fs } {
+    thermal_monitor_init_dir_domain("/sys/class/thermal", poll_every, domain)
 }
 
 pub fn thermal_monitor_poll(mut mon: ThermalMonitor) -> hexnpu_ir.ThermalReading needs { std.sys.Fs } {
@@ -100,7 +112,7 @@ pub fn thermal_monitor_step(mut mon: ThermalMonitor, force_poll: bool) -> hexnpu
         return hexnpu_ir.ThermalDecision { state: hexnpu_ir.ThermalState.Cool, sleep_ms: 0u32, worker_cap: 0u32 }
     }
     let r = thermal_monitor_poll(mut mon)
-    let dec = hexnpu_ir.thermal_eval_hysteresis(mon.state, r, mon.thresholds)
+    let dec = hexnpu_ir.thermal_eval_hysteresis_domain(mon.state, r, mon.thresholds, mon.domain)
     mon.state = dec.state
     if dec.state == hexnpu_ir.ThermalState.Surf {
         mon.surf_events += 1u64
@@ -116,8 +128,9 @@ pub fn thermal_monitor_step(mut mon: ThermalMonitor, force_poll: bool) -> hexnpu
 
 // A co-stream chunk can keep the same CPU cores busy for hundreds of
 // milliseconds. Leave headroom for the next chunk on the hottest core.
-priv fn prefill_monitor() -> ThermalMonitor needs { std.sys.Fs } {
-    let mon = thermal_monitor_init(1)
+priv fn prefill_monitor(costream: bool) -> ThermalMonitor needs { std.sys.Fs } {
+    if !costream { return thermal_monitor_init_domain(1, .Npu) }
+    let mon = thermal_monitor_init_domain(1, .NpuCoStream)
     mon.thresholds.cpu_surf_c = 70
     mon.thresholds.cpu_guard_c = 73
     mon.thresholds.cpu_resume_c = 69

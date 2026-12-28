@@ -311,13 +311,8 @@ pub fn preflight_estimate(caps: HwCaps, spec: ModelSpec, ctx_len: u32, kv_bits: 
     ModelFit.Unsafe { reason: FitFailure.CdspVaOverflow { need: pure_dsp_va, limit: caps.cdsp_va_budget } }
 }
 
-pub const HMX_AUTO_COSTREAM_MIN_TILES_BYTES: u64 = 2000000000u64
-
-// Policy-aware Pre-Flight Estimator:
-//   - Preserves `preflight_estimate` behavior for non-HMX and small (< 2 GiB) models (e.g. Llama-1B stays PureNpu).
-//   - For large HMX-native models (`tiles_bytes >= 2 GiB`, e.g. Qwen3-8B) when `!cpu_r_explicit`,
-//     automatically chooses CoStream with ~21% FFN rounded to 256 (`R = 2560` on Qwen3-8B's 12288 FFN)
-//     so Oryon CPU takes ~15 ms in parallel (cool <74 C, zero sync_wait) while keeping `pf_full = true`!
+// The selected quantization policy is already reflected in spec.tiles_bytes.
+// Only split the FFN when the full model and context do not fit.
 pub fn preflight_estimate_for_quant_policy(
     caps: HwCaps,
     spec: ModelSpec,
@@ -326,32 +321,5 @@ pub fn preflight_estimate_for_quant_policy(
     qp: QuantPolicy,
     cpu_r_explicit: bool,
 ) -> ModelFit {
-    let base_fit = preflight_estimate(caps, spec, ctx_len, kv_bits)
-    if !qp.use_hmx || spec.tiles_bytes < HMX_AUTO_COSTREAM_MIN_TILES_BYTES || cpu_r_explicit {
-        return base_fit
-    }
-    match base_fit {
-        ModelFit.PureNpu { kv_bytes, vtcm_peak, .. } => {
-            let cpu_r_raw = (spec.ffn_dim.to_u64() * 21u64) / 100u64
-            let cpu_r = ((cpu_r_raw / 256u64) * 256u64).to_u32()
-            if cpu_r > 0u32 && cpu_r < spec.ffn_dim {
-                let cpu_bytes = (spec.tiles_bytes * 75u64 * cpu_r.to_u64()) / (100u64 * spec.ffn_dim.to_u64())
-                let dsp_tiles = if spec.tiles_bytes > cpu_bytes { spec.tiles_bytes - cpu_bytes } else { 0u64 }
-                let dsp_va = dsp_tiles + spec.sram_bytes + kv_bytes + HEX2_WORK_KV_OFF
-                let arenas = ((dsp_tiles + spec.sram_bytes + caps.arena_max_bytes - 1u64) / caps.arena_max_bytes).to_u32()
-                if dsp_va <= caps.cdsp_va_budget && arenas <= caps.max_arenas {
-                    return ModelFit.CoStream {
-                        cpu_r: cpu_r,
-                        dsp_bytes: dsp_tiles + spec.sram_bytes,
-                        cpu_bytes: cpu_bytes,
-                        arenas: arenas,
-                        kv_bytes: kv_bytes,
-                        vtcm_peak: vtcm_peak,
-                    }
-                }
-            }
-            base_fit
-        }
-        _ => base_fit
-    }
+    preflight_estimate(caps, spec, ctx_len, kv_bits)
 }

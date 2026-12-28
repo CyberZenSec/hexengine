@@ -1043,7 +1043,126 @@ priv fn ready_flight(req: ParsedChatReq, slot: RequestSlot, conn: http.ConnId, p
         queued_toks: [], queued_pos: 0, terminal: .Running, output: ChatOutput.new(req),
         pending_utf8: [], emitted_ids: [], grammar_list: Vec.new_linear(),
         sampler: FlightSampler { state: hexnpu_cdsp.RequestSampler.new(req.sampling, false, []), top_n: 0, records: [] },
-        step_in: [], step_out: [],
+        batch_in: [], batch_out: [],
+    }
+}
+
+test "ready SSE siblings dispatch with zero virtual delay on pull, finish or disconnect" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test, TestServerRuntime } {
+        let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hi"}],"stream":true}"#, .OpenAi) else { assert false; return }
+        for event in ["pull", "finish", "disconnect", "timeout"] {
+            let rt = test_runtime(2)?
+            rt.tok = flight_tokenizer()
+            // Observe the actual row submission without a device. A missing
+            // engine terminates the selected flights after their positions are recorded.
+            rt.wave_base = [0, 0]
+            rt.wave_pos = [0, 0]
+            let a = http.RequestMeta { request_id: 1, conn_id: http.ConnId { slot: 1, gen: 1 } }
+            let b = http.RequestMeta { request_id: 2, conn_id: http.ConnId { slot: 2, gen: 1 } }
+            for meta in [a, b] {
+                let slot = rt.scheduler.admit(meta.request_id) catch { e => { server_runtime_close(move rt); fail e } }
+                let fl = ready_flight(req, slot, meta.conn_id, .OpenAi)
+                if meta.request_id == 1 || event != "finish" { fl.max_tokens = 3 }
+                rt.active_flight.push_linear(move fl)
+            }
+            let state = Shared.new_mutex(move rt)
+            defer drop_server_runtime_shared(move state)
+            provide { HexEngineHttpExchange(state.share(), "", .None) } {
+                std.sys.Clock.Test.advance(std.time.millis(10))
+                let out = std.bytes.Bytes.new()
+                let start = std.sys.Clock.now()
+                assert http.Exchange.pull(a, http.FlightId.new(1), mut out) == .Wait
+                std.sys.Clock.Test.advance(std.time.nanos(249_000))
+                assert http.Exchange.pull(a, http.FlightId.new(1), mut out) == .Wait
+                Shared.with_mutex(state) { r =>
+                    assert r.wave_pos == [0, 0]
+                    assert r.active_flight.any { f => f.flight_id == 1 && f.wait_since_ns == start }
+                }
+                if event == "disconnect" {
+                    http.Exchange.on_close(b, .PeerClosed)
+                } else if event == "timeout" {
+                    std.sys.Clock.Test.advance(std.time.nanos(1000))
+                    assert http.Exchange.pull(a, http.FlightId.new(1), mut out) == .More
+                } else {
+                    let step = http.Exchange.pull(b, http.FlightId.new(2), mut out)
+                    assert step == (if event == "finish" { http.PullStep.Done } else { .More })
+                }
+                let last = Shared.with_mutex(state) { r =>
+                    assert r.wave_pos[0] == 1 && r.wave_pos[1] == (if event == "pull" { 1u32 } else { 0 })
+                    assert r.wave_flights.is_empty()
+                    r.last_activity_ms
+                }
+                let wave_delay_ms = last - start / 1_000_000
+                assert wave_delay_ms == 0
+                std.sys.Clock.Test.advance(std.time.millis(5999))
+                assert !should_release_idle_cdsp(.IdleActive, last, std.sys.Clock.now() / 1_000_000, 6000)
+                std.sys.Clock.Test.advance(std.time.millis(1))
+                assert should_release_idle_cdsp(.IdleActive, last, std.sys.Clock.now() / 1_000_000, 6000)
+            }
+        }
+    }
+}
+
+// Without a tick interval the reactor calls on_tick after each poll. Advance
+// only virtual time and check each tick's wake count before the next poll.
+priv layer PartialWavePoll(move handle: http.ServerHandle, start_ns: u64):
+    std.sys.Poll needs { std.sys.Poll, std.sys.Clock, std.sys.Clock.TestControl } {
+    defer http.ServerHandle.release(move handle)
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let elapsed = std.sys.Clock.now() - start_ns
+        if elapsed == 0 {
+            std.sys.Clock.Test.advance(std.time.nanos(100_000))
+        } else if elapsed == 100_000 {
+            assert std.sys.test_poll_wake_signals(p) == 0
+            std.sys.Clock.Test.advance(std.time.nanos(150_000))
+        } else {
+            assert elapsed == 250_000 && std.sys.test_poll_wake_signals(p) == 1
+            handle.shutdown()
+        }
+        std.sys.Poll.wait(mut p, mut out, .Some(0))?
+    }
+    ..
+}
+
+test "ticker wakes a parked SSE stream at 250 us when its sibling never pulls" {
+    provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Poll.Test, TestServerRuntime,
+              std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.sim.SimNet } {
+        let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hi"}],"stream":true}"#, .OpenAi) else { assert false; return }
+        let rt = test_runtime(2)?
+        rt.tok = flight_tokenizer()
+        rt.wave_base = [0, 0]
+        rt.wave_pos = [0, 0]
+        let a = http.RequestMeta { request_id: 1, conn_id: http.ConnId { slot: 1, gen: 1 } }
+        let b = http.RequestMeta { request_id: 2, conn_id: http.ConnId { slot: 2, gen: 1 } }
+        for meta in [a, b] {
+            let slot = rt.scheduler.admit(meta.request_id) catch { e => { server_runtime_close(move rt); fail e } }
+            let fl = ready_flight(req, slot, meta.conn_id, .OpenAi)
+            fl.max_tokens = 3
+            rt.active_flight.push_linear(move fl)
+        }
+        let state = Shared.new_mutex(move rt)
+        defer drop_server_runtime_shared(move state)
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        let start = std.sys.Clock.now()
+        provide { HexEngineHttpExchange(state.share(), "", .Some(handle.share())), IdleReleaseTicker(state.share(), handle.share()),
+                  http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, PartialWavePoll(move handle, start) } {
+            let out = std.bytes.Bytes.new()
+            assert http.Exchange.pull(a, http.FlightId.new(1), mut out) == .Wait
+            Shared.with_mutex(state) { r =>
+                assert r.wave_pos == [0, 0] && r.active_flight.len() == 2
+                assert r.active_flight.any { f => f.flight_id == 1 && waiting_for_wave(f) && f.wait_since_ns == start }
+                assert r.active_flight.any { f => f.flight_id == 2 && f.terminal == .Running && f.has_next_tok }
+            }
+            server.run()?
+            Shared.with_mutex(state) { r =>
+                // With no engine, only the submitted row reaches BackendFailed.
+                assert r.wave_pos == [1, 0] && r.wave_flights.is_empty()
+                assert r.last_activity_ms == start / 1_000_000
+                assert r.active_flight.any { f => f.flight_id == 1 && f.terminal == .BackendFailed }
+                assert r.active_flight.any { f => f.flight_id == 2 && f.terminal == .Running && f.has_next_tok }
+            }
+        }
     }
 }
 
@@ -1095,13 +1214,16 @@ priv fn probe_flight(cc: u16, event: FlightTerminal, stream: bool, empty_pick: b
         rt.active_flight.push_linear(move fl)
         if cc > 1 && !empty_pick {
             let buffered = event == .StopToken
-            if !buffered { assert pull_chat(mut rt, 1, 0).1 is .Wait }
-            assert server_step_multi_seq_wave(mut rt, 0) == !buffered
+            if !buffered {
+                let (_, step, woke) = pull_chat(mut rt, 1, 0)
+                assert step == .More && woke
+            }
+            assert !server_step_multi_seq_wave(mut rt, 0)
             let after = rt.active_flight.view_linear()
             if buffered { assert after[0].has_next_tok && after[0].next_tok == 0 }
             else { assert after[0].terminal == event }
         }
-        let (out, step) = pull_chat(mut rt, 1, 0)
+        let (out, step, _) = pull_chat(mut rt, 1, 0)
         if event.is_failed() { assert step is .Abort && out.is_empty() }
         else { assert step is .Done && out.contains("[DONE]") && out.contains(finish_field(event)) }
         assert rt.active_flight.is_empty()

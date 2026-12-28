@@ -16,6 +16,7 @@ pub struct SoCWaveControl {
     priv wave_done: std.sync.Semaphore,
     pub epoch: std.sync.CachePadded<std.sync.Atomic<u32>>,
     pub batch_m: std.sync.CachePadded<std.sync.Atomic<u32>>,
+    priv helper_limit: std.sync.Atomic<u32>,
     pub active_helpers: std.sync.CachePadded<std.sync.Atomic<u32>>,
     pub workers_done: std.sync.CachePadded<std.sync.Atomic<u32>>,
     priv worker_exited: Vec<std.sync.Atomic<u32>>,
@@ -39,6 +40,7 @@ pub fn soc_wave_control_new(n_helpers: u64) -> SoCWaveControl {
         wave_done: std.sync.Semaphore.new(0),
         epoch: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
         batch_m: std.sync.CachePadded { value: std.sync.Atomic.new(1u32) },
+        helper_limit: std.sync.Atomic.new(n_helpers.to_u32()),
         active_helpers: std.sync.CachePadded { value: std.sync.Atomic.new(n_helpers.to_u32()) },
         workers_done: std.sync.CachePadded { value: std.sync.Atomic.new(0u32) },
         worker_exited: exited,
@@ -51,7 +53,7 @@ pub fn soc_wave_control_new(n_helpers: u64) -> SoCWaveControl {
 pub fn soc_wave_close(move ctrl: SoCWaveControl) {
     let SoCWaveControl {
         worker_sems: _, rows_done: _, wave_done: _, epoch: _, batch_m: _,
-        active_helpers: _, workers_done: _, worker_exited: _, exited_workers: _, shutdown, n_helpers: _,
+        helper_limit: _, active_helpers: _, workers_done: _, worker_exited: _, exited_workers: _, shutdown, n_helpers: _,
     } = ctrl
     std.sync.WaitFlag.close(move shutdown)
 }
@@ -88,7 +90,8 @@ priv fn wave_helpers(available: u64, m: u32) -> u64 {
 }
 
 pub fn soc_wave_wake_batch(ctrl: SoCWaveControl, m: u32) -> u32 {
-    let wake_n = wave_helpers(ctrl.n_helpers, m)
+    let available = std.num.min(ctrl.n_helpers, ctrl.helper_limit.load(.Relaxed).to_u64())
+    let wake_n = wave_helpers(available, m)
     ctrl.batch_m.value.store(m, std.sync.Ordering.Release)
     ctrl.active_helpers.value.store(wake_n.to_u32(), std.sync.Ordering.Release)
     ctrl.workers_done.value.store(0u32, std.sync.Ordering.Release)
@@ -404,4 +407,98 @@ pub fn soc_pool_shutdown_and_close(move pool: SoCWorkerPool, move ctrl: SoCWaveC
     let SoCWorkerPool { n_helpers: _ } = pool
     soc_wave_shutdown(ctrl)
     soc_wave_close(move ctrl)
+}
+
+// Dedicated helpers outlive the HTTP request that first uses the engine.
+priv linear struct WorkerRefs {
+    shared: std.sync.Shared<CostreamShared>,
+    wave: std.sync.Shared<SoCWaveControl>,
+}
+
+priv linear struct ServerWorkers {
+    refs: WorkerRefs,
+    threads: Vec<std.sys.Thread<()>>,
+}
+
+priv fn release_worker_refs(move refs: WorkerRefs) {
+    let WorkerRefs { shared, wave } = refs
+    std.sync.Shared.release(move shared)
+    std.sync.Shared.release_with(move wave) { move ctrl => soc_wave_close(move ctrl) }
+}
+
+priv fn server_workers_close(move workers: ServerWorkers) {
+    let ServerWorkers { refs, threads } = workers
+    refs.wave.with { ctrl => soc_wave_shutdown(ctrl) }
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+    release_worker_refs(move refs)
+}
+
+priv fn server_workers_open(move shared: CostreamShared, n: u64) -> ServerWorkers needs { std.sys.Threads } fails { NpuError } {
+    let refs = WorkerRefs {
+        shared: std.sync.Shared.new(move shared),
+        wave: std.sync.Shared.new(soc_wave_control_new(n)),
+    }
+    let workers = ServerWorkers { refs, threads: Vec.with_capacity(n) }
+    for id in 0..n {
+        let handles = WorkerRefs { shared: workers.refs.shared.share(), wave: workers.refs.wave.share() }
+        let result = std.sys.Thread.spawn((id, move handles)) { move arg =>
+            let (idx, refs) = arg
+            let cancel = std.tasks.CancelSource.new()
+            refs.shared.with { sh =>
+                refs.wave.with { ctrl => soc_worker_loop(idx, sh, ctrl, cancel) }
+            }
+            std.tasks.CancelSource.close(move cancel)
+            release_worker_refs(move refs)
+        }
+        match move result {
+            .Ok(thread) => workers.threads.push_linear(move thread)
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, .. } = err
+                let (_, unused) = arg
+                release_worker_refs(move unused)
+                server_workers_close(move workers)
+                fail .ServeFailed
+            }
+        }
+    }
+    workers
+}
+
+// Only the engine owner publishes waves. A bounded prefill cannot change
+// how many helpers participate in the following decode, even on failure.
+priv fn with_server_workers(
+    workers: ServerWorkers, limit: u64, mut sess: CdspSession, mut cm: CostreamMain,
+    run: (CostreamShared, SoCWaveControl, mut CdspSession, mut CostreamMain) -> Result<(), NpuError>,
+) fails { NpuError } {
+    let result = workers.refs.shared.with { sh =>
+        workers.refs.wave.with { ctrl =>
+            ctrl.helper_limit.store(std.num.min(limit, ctrl.n_helpers).to_u32(), .Relaxed)
+            run(sh, ctrl, mut sess, mut cm)
+        }
+    }
+    if result is .Err(e) { fail e }
+}
+
+test "persistent workers reuse a bounded wave and release spawn failures" {
+    provide { std.sys.Threads.Live } {
+        let BloodCostream { shared, .. } = costream_empty()
+        let workers = server_workers_open(move shared, 3)?
+        workers.refs.wave.with { ctrl =>
+            for limit in [1u32, 3, 2, 3] {
+                ctrl.helper_limit.store(limit, .Relaxed)
+                let _ = soc_wave_wake_batch(ctrl, 2)
+                soc_wave_wait_done(ctrl)
+                assert ctrl.workers_done.value.load(.Acquire) == limit
+                assert ctrl.exited_workers.value.load(.Acquire) == 0
+            }
+        }
+        server_workers_close(move workers)
+    }
+    provide { std.sys.Threads.Denied } {
+        let BloodCostream { shared, .. } = costream_empty()
+        match try { server_workers_open(move shared, 3)? } {
+            .Err(e) => assert e is .ServeFailed
+            .Ok(workers) => { server_workers_close(move workers); assert false }
+        }
+    }
 }

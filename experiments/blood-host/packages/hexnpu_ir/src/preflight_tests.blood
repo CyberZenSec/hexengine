@@ -279,7 +279,7 @@ test "verify: M5a-2 HMX N2X/SC + FWHT128 IR verification & Qwen3-8B A1/A2 prefli
 
     // 5. Preflight proof: Qwen3-8B Q4_K_M (36L, D=4096, FFN=12288, Q=4096, KV=1024, 18 Q6_K ffn_down)
     //    Verify all 6 policy modes (Standard > LegacyMixed > HmxA1 > HmxA1Mixed > HmxScUp > HmxScFull),
-    //    exact Qwen3-8B byte sizes, pf_full = true (with <= 16 arena limit), and smart Auto-CoStream R=2560!
+    //    exact Qwen3-8B byte sizes, pf_full = true (with <= 16 arena limit), and context-dependent CPU fallback.
     let sram_8b: u64 = 2424832u64
     let kv_8b_q8 = estimate_kv_bytes(36u32, 1024u32, 1024u32, 8u32)
     let tiles_base = estimate_dense_model_tiles_bytes(36u32, 4096u32, 12288u32, 4096u32, 1024u32, TileFmt.Q4_K, TileFmt.Q6_K, 18u32, HxmfPolicyMode.Standard)
@@ -319,30 +319,15 @@ test "verify: M5a-2 HMX N2X/SC + FWHT128 IR verification & Qwen3-8B A1/A2 prefli
     let spec_sc_up = ModelSpec { tiles_bytes: tiles_sc_up, ..spec_a1 }
     let spec_sc_full = ModelSpec { tiles_bytes: tiles_sc_full, ..spec_a1 }
 
-    // Pure `preflight_estimate` remains unchanged (PureNpu since <= 3.71 GiB)
-    assert preflight_estimate(caps, spec_a1, 1024u32, 8u32) is ModelFit.PureNpu { .. }
-    assert preflight_estimate(caps, spec_a1m, 1024u32, 8u32) is ModelFit.PureNpu { .. }
-    assert preflight_estimate(caps, spec_sc_up, 1024u32, 8u32) is ModelFit.PureNpu { .. }
-
-    // Policy-aware Auto-CoStream: large HMX models (>= 2 GiB, !cpu_r_explicit) auto-choose CoStream R=2560!
-    match preflight_estimate_for_policy(caps, spec_a1, 1024u32, 8u32, HxmfPolicyMode.HmxA1, false) {
-        ModelFit.CoStream { cpu_r, .. } => assert cpu_r == 2560u32
-        _ => assert false
-    }
-    match preflight_estimate_for_policy(caps, spec_a1m, 1024u32, 8u32, HxmfPolicyMode.HmxA1Mixed, false) {
-        ModelFit.CoStream { cpu_r, .. } => assert cpu_r == 2560u32
-        _ => assert false
-    }
-    match preflight_estimate_for_policy(caps, spec_sc_up, 1024u32, 8u32, HxmfPolicyMode.HmxScUp, false) {
-        ModelFit.CoStream { cpu_r, .. } => assert cpu_r == 2560u32
-        _ => assert false
-    }
-    match preflight_estimate_for_policy(caps, spec_sc_full, 1024u32, 8u32, HxmfPolicyMode.HmxScFull, false) {
-        ModelFit.CoStream { cpu_r, .. } => assert cpu_r == 2560u32
-        _ => assert false
-    }
-    // Explicit `costream=0` (`cpu_r_explicit = true`) forces PureNpu!
-    assert preflight_estimate_for_policy(caps, spec_a1m, 1024u32, 8u32, HxmfPolicyMode.HmxA1Mixed, true) is ModelFit.PureNpu { .. }
+    assert preflight_estimate_for_policy(caps, spec_a1, 1024, 8, .HmxA1, false) is .PureNpu { .. }
+    assert preflight_estimate_for_policy(caps, spec_a1m, 1024, 8, .HmxA1Mixed, false) is .PureNpu { .. }
+    assert preflight_estimate_for_policy(caps, spec_sc_up, 1024, 8, .HmxScUp, false) is .PureNpu { .. }
+    assert preflight_estimate_for_policy(caps, spec_sc_full, 1024, 8, .HmxScFull, false) is .PureNpu { .. }
+    assert preflight_estimate_for_policy(caps, spec_a1m, 1024, 8, .HmxA1Mixed, true) is .PureNpu { .. }
+    assert tiles_a1 + sram_8b + estimate_kv_bytes(36, 8192, 1024, 8) + HEX2_WORK_KV_OFF > caps.cdsp_va_budget
+    let fit = preflight_estimate_for_policy(caps, spec_a1, 8192, 8, .HmxA1, false)
+    let .CoStream { cpu_r, dsp_bytes, kv_bytes, .. } = fit else { assert false; return }
+    assert cpu_r > 0 && dsp_bytes + kv_bytes + HEX2_WORK_KV_OFF <= caps.cdsp_va_budget
     // Small HMX model (Llama-1B < 2 GiB) stays PureNpu even when `!cpu_r_explicit`!
     let spec_1b = ModelSpec {
         n_layers: 16u32, dim: 2048u32, ffn_dim: 8192u32,

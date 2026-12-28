@@ -256,7 +256,7 @@ pub fn run_live_moe_parity_proof(
     }}
 
     // 6. Execute M=1 decode AND M=4 batch through `ThermalWrap(LivePureNpuBackend)` and compare vs FP32 reference!
-    let therm_s = std.sync.Shared.new_mutex(thermal_monitor_init(1u32))
+    let therm_s = std.sync.Shared.new_mutex(thermal_monitor_init_domain(1u32, .Npu))
     let sess_m = std.sync.Mutex.new(move sess)
     let x4: Vec<f32> = Vec.with_capacity(4u64 * dim)
     i = 0u64

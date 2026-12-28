@@ -68,7 +68,7 @@ test "prefill pauses hot CPU chunks, bounds sustained overheating and resumes af
         std.sys.Fs.make_dir_all(zone)?
         std.sys.write_text("$zone/type", "cpu-2-1-0-thermal")?
         std.sys.write_text("$zone/temp", "55000")?
-        let mon = prefill_monitor()
+        let mon = prefill_monitor(true)
         let start = std.sys.Clock.now()
         prefill_check_temperature(mut mon)?
         assert std.sys.Clock.now() == start
@@ -82,5 +82,35 @@ test "prefill pauses hot CPU chunks, bounds sustained overheating and resumes af
         prefill_check_temperature(mut mon)?
         assert mon.state == .Cool && mon.total_backoff_ms == 15100
         assert std.sys.Clock.now() - start == mon.total_backoff_ms * 1_000_000
+    }
+}
+
+test "ThermalWrap ignores CPU spikes on pure NPU and GPU until the active unit heats up" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let root = "/sys/class/thermal"
+        let cpu = "$root/thermal_zone0"
+        let unit = "$root/thermal_zone1"
+        std.sys.Fs.make_dir_all(cpu)?
+        std.sys.Fs.make_dir_all(unit)?
+        std.sys.write_text("$cpu/type", "cpu-1-thermal")?
+        std.sys.write_text("$cpu/temp", "90000")?
+        let domains: [hexnpu_ir.ThermalDomain; 2] = [.Npu, .Gpu]
+        for domain in domains {
+            std.sys.write_text("$unit/type", if domain == .Npu { "nsphvx-0" } else { "gpuss-0" })?
+            std.sys.write_text("$unit/temp", "64000")?
+            let mon = std.sync.Shared.new_mutex(thermal_monitor_init_domain(1, domain))
+            let out_h = Vec.filled(4, 0.0f32)
+            let input = Vec.filled(4, 1.0f32)
+            provide { MockComputeBackend(4) } {
+                provide { ThermalWrap(move mon, true) } {
+                    let t = std.sys.Clock.now()
+                    let _ = ComputeBackend.decode_step(input, 0, mut out_h)?
+                    assert std.sys.Clock.now() == t
+                    std.sys.write_text("$unit/temp", if domain == .Npu { "73000" } else { "67000" })?
+                    let _ = ComputeBackend.decode_step(input, 1, mut out_h)?
+                    assert std.sys.Clock.now() - t == 250_000_000
+                }
+            }
+        }
     }
 }

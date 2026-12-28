@@ -1,0 +1,17 @@
+namespace hexnpu_ir
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WaveTrigger {
+    WaitMore,
+    RunWaveNow,
+}
+
+pub fn should_dispatch_wave(ready: u64, active: u64, max_m: u64, oldest_wait_us: u64) -> WaveTrigger
+    requires active > 0
+{
+    if ready > 0 && (ready >= max_m || ready >= active || oldest_wait_us >= 250) {
+        .RunWaveNow
+    } else {
+        .WaitMore
+    }
+}

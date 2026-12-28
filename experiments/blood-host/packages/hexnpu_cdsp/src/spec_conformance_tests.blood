@@ -202,3 +202,85 @@ test "verify: speculative model rejects a missing KV position" {
         op: .Some("VerifyAccept"), kind: .Some(.Custom("kv_len_desync")),
     }).assert_caught()
 }
+
+test "EAGLE-3 converts GGUF rows to split Q4_0 codes and scales with bounds checks" {
+    for ty in [hexnpu_ir.GGML_T_Q8_0, hexnpu_ir.GGML_T_F16, hexnpu_ir.GGML_T_Q4_K,
+        hexnpu_ir.GGML_T_Q5_K, hexnpu_ir.GGML_T_Q5_0, hexnpu_ir.GGML_T_Q3_K,
+        hexnpu_ir.GGML_T_IQ4_NL, hexnpu_ir.GGML_T_IQ4_XS] {
+        let stride = ggml_tensor_row_bytes(ty, 256)
+        let raw = Vec.filled(2 * stride + 4, 0u8)
+        let ti = gguf.TensorInfo {
+            name: gguf.Span { offset: 0, len: 0 }, n_dims: 2, elem_type: ty,
+            dims: [256, 2, 1, 1], offset: 3, byte_len: 2 * stride,
+        }
+        // Row one starts with 1.0 in half precision (Q8 scale or F16 value).
+        raw[stride + 5] = 0x3c
+        if ty == hexnpu_ir.GGML_T_Q8_0 { raw[stride + 6] = 1 }
+        let m = load_e3_q4_from_ti(raw, 1, .Some(ti.clone()), 2, 256)?
+        assert m.q.len() == 256 && m.s.len() == 16 && m.s[0].to_f32() == 0.0f32
+        if ty == hexnpu_ir.GGML_T_Q8_0 || ty == hexnpu_ir.GGML_T_F16 {
+            assert m.q[128].to_u8() == 0x8f && m.s[8].to_f32() > 0.14f32
+        }
+        assert (try load_e3_q4_from_ti(raw, 2, .Some(ti), 2, 256)) is .Err(.GgufFailed(-64))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_draft_step(mut e3: Eagle3Drafter, pos: u64) -> u32 needs { std.tasks.Tasks } {
+    eagle3_step_one(mut e3, pos, true)
+}
+
+test "EAGLE-3 reuses forward and argmax buffers and resets staged KV" {
+    provide { std.sys.Host, CdspHw, std.tasks.PoolTasks } {
+        let w = std.bytes.Bytes.new()
+        let data = std.bytes.Bytes.new()
+        w.push_str("GGUF")
+        w.push_u32_le(3)
+        w.push_u64_le(14)
+        w.push_u64_le(3)
+        for key in ["embedding_length", "feed_forward_length", "attention.head_count"] {
+            moe_test_string(mut w, "eagle3.$key")
+            w.push_u32_le(4)
+            w.push_u32_le(if key == "attention.head_count" { 2 } else { 128 })
+        }
+        moe_test_tensor(mut w, mut data, "fc", [384, 128], hexnpu_ir.GGML_T_Q8_0, 0)
+        for name in ["attn_q", "attn_k", "attn_v"] {
+            moe_test_tensor(mut w, mut data, "blk.0.$name", [256, 128], hexnpu_ir.GGML_T_Q4_K, 0)
+        }
+        for name in ["attn_output", "ffn_gate", "ffn_up", "ffn_down"] {
+            moe_test_tensor(mut w, mut data, "blk.0.$name", [128, 128], hexnpu_ir.GGML_T_IQ4_NL, 0)
+        }
+        for name in ["blk.0.attn_norm", "blk.0.attn_norm_2", "blk.0.ffn_norm", "output_norm"] {
+            moe_test_tensor(mut w, mut data, name, [128], hexnpu_ir.GGML_T_F16, 0)
+        }
+        moe_test_tensor(mut w, mut data, "output", [128, 1024], hexnpu_ir.GGML_T_Q4_0, 0)
+        moe_test_string(mut w, "d2t")
+        w.push_u32_le(1)
+        w.push_u64_le(1024)
+        w.push_u32_le(26)
+        w.push_u64_le(data.len())
+        for i in 0..1024 { data.push_u32_le(i.to_u32() + 1) }
+        w.resize(align_up_u64(w.len(), 32), 0)
+        w.push_bytes(data.view_of())
+        let dir = std.r#test.TempDir.with_prefix("draft_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "draft.gguf")
+        std.sys.Fs.write(path, w.into_vec())?
+        let e3 = eagle3_load_gguf(path, 128, 2048, 16, false, 8)?
+        assert check_draft_step(mut e3, 0) == 1
+        assert check_draft_step(mut e3, 7) == 1
+        provide { MockEmbed(128) } {
+            let taps = Vec.filled(3 * 384, 0.0f32)
+            eagle3_stage_last_tap(mut e3, taps[..384], 1)
+            let draft = eagle3_propose(mut e3, 1, 3)?
+            eagle3_accept_hidden(mut e3, draft, taps, 1)?
+            assert e3.kv_len == 3 && !e3.has_pending_propose
+            eagle3_sync_unproposed_step(mut e3, 2, [], taps, 0)?
+            assert e3.kv_len == 4 && e3.has_staged_g
+            let _ = eagle3_propose(mut e3, 1, 2)?
+        }
+        eagle3_reset_state(mut e3)
+        assert e3.kv_len == 0 && e3.last_propose_pos == 0 && e3.last_propose_k == 0
+        assert !e3.has_staged_g && !e3.has_pending_propose
+    }
+}

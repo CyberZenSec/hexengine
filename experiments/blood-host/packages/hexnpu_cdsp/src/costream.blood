@@ -1255,16 +1255,15 @@ pub fn cs_expected_matrix_lens(wtype: u32, nrows: u64, k_cols: u64) -> Option<(u
 }
 
 priv fn cs_write_matrix(fd: std.os.Fd, mat: CostreamMatrix, mut h_list: Vec<u64>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let hdr = std.bytes.Writer.with_capacity(40u64)
+    let hdr = Vec.with_capacity<u8>(40u64)
     hdr.push_u32_le(mat.wtype)
     hdr.push_u32_le(0u32)
     hdr.push_u64_le(mat.row_stride)
     hdr.push_u64_le(mat.q.len())
     hdr.push_u64_le(mat.s.len())
     hdr.push_u64_le(mat.m.len())
-    let hb = hdr.into_vec()
-    h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(hb.view_of()))
-    std.sys.Fs.write_all(fd, hb.view_of())?
+    h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(hdr))
+    std.sys.Fs.write_all(fd, hdr)?
     let written: u64 = 40u64
 
     let q_len = mat.q.len()
@@ -1284,40 +1283,37 @@ priv fn cs_write_matrix(fd: std.os.Fd, mat: CostreamMatrix, mut h_list: Vec<u64>
         }
     }
     if mat.s.len() > 0u64 {
-        let sw = std.bytes.Writer.with_capacity(mat.s.len() * 2u64)
+        let sw = Vec.with_capacity<u8>(mat.s.len() * 2u64)
         let i: u64 = 0u64
         while i < mat.s.len() { sw.push_u16_le(std.f16.to_bits(mat.s[i])); i += 1u64 }
-        let sb = sw.into_vec()
-        h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(sb.view_of()))
-        std.sys.Fs.write_all(fd, sb.view_of())?
-        written += sb.len()
+        h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(sw))
+        std.sys.Fs.write_all(fd, sw)?
+        written += sw.len()
     }
     if mat.m.len() > 0u64 {
-        let mw = std.bytes.Writer.with_capacity(mat.m.len() * 2u64)
+        let mw = Vec.with_capacity<u8>(mat.m.len() * 2u64)
         let i: u64 = 0u64
         while i < mat.m.len() { mw.push_u16_le(std.f16.to_bits(mat.m[i])); i += 1u64 }
-        let mb = mw.into_vec()
-        h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(mb.view_of()))
-        std.sys.Fs.write_all(fd, mb.view_of())?
-        written += mb.len()
+        h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(mw))
+        std.sys.Fs.write_all(fd, mw)?
+        written += mw.len()
     }
     written
 }
 
 pub fn costream_save_bin(sh: CostreamShared, path: str) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
-    let hdr = std.bytes.Writer.with_capacity(40u64)
+    let hdr = Vec.with_capacity<u8>(40u64)
     hdr.push_u32_le(COSTREAM_BIN_MAGIC)
     hdr.push_u32_le(COSTREAM_BIN_VERSION)
     hdr.push_u64_le(sh.layers.len())
     hdr.push_u64_le(sh.dim)
     hdr.push_u64_le(sh.ffn_dim)
     hdr.push_u64_le(sh.cpu_r)
-    let hb = hdr.into_vec()
     let h_list: Vec<u64> = Vec.with_capacity(sh.layers.len() * 12u64 + 2u64)
-    h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(hb.view_of()))
+    h_list.push(hexnpu_ir.hxmf_hash_chunk_u64(hdr))
     let wr_res = try {
-        std.sys.Fs.write_all(fd, hb.view_of())?
+        std.sys.Fs.write_all(fd, hdr)?
         let total: u64 = 40u64
         let l: u64 = 0u64
         while l < sh.layers.len() {
@@ -1327,10 +1323,9 @@ pub fn costream_save_bin(sh: CostreamShared, path: str) -> (u64, u64) needs { st
             l += 1u64
         }
         let checksum = hexnpu_ir.hxmf_combine_chunk_hashes(h_list.view_of())
-        let tw = std.bytes.Writer.with_capacity(8u64)
+        let tw = Vec.with_capacity<u8>(8u64)
         tw.push_u64_le(checksum)
-        let tb = tw.into_vec()
-        std.sys.Fs.write_all(fd, tb.view_of())?
+        std.sys.Fs.write_all(fd, tw)?
         (total + 8u64, checksum)
     }
     std.sys.Fs.close_quiet(move fd)

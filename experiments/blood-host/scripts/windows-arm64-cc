@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux cross-build with Blood 0.0.25 and Zig's Windows ARM64 UCRT.
+# Linux cross-build with the workspace Blood toolchain and Zig's Windows ARM64 UCRT.
 # Blood requires a clang* driver name for ThinLTO. Use the sibling symlink.
 # BLOOD_CC="$PWD/scripts/clang-windows-arm64" blood build hexnpu_serve.main --target windows-arm64 --release --opt 3 --lto thin -o .blood/hexnpu.exe
 set -euo pipefail

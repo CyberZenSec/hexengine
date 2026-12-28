@@ -63,12 +63,12 @@ test "HEX2 instruction matches all 40 legacy bytes" {
 }
 
 test "HEX3 expert location matches all 24 legacy bytes" {
-    let w = std.bytes.Writer.with_capacity(24)
+    let w = Vec.with_capacity<u8>(24)
     push_hex2_expert_loc(mut w, Hex2ExpertLoc {
         gate_arena: 0x03020100, gate_off: 0x07060504, up_arena: 0x0b0a0908,
         up_off: 0x0f0e0d0c, down_arena: 0x13121110, down_off: 0x17161514,
     })
-    assert_wire(w.into_vec(), 24, b"")
+    assert_wire(w, 24, b"")
 }
 
 test "SRAM keeps float bits and zeroes only the alignment gap" {

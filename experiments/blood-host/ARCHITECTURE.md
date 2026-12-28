@@ -16,7 +16,7 @@
 
 ## 2. Six-Package Capability Firewall (`workspace.blood`)
 
-Blood `0.0.25` enforces strict capability isolation across 6 workspace members:
+Blood enforces strict capability isolation across the six workspace members.
 
 | Package | Capabilities | Responsibility |
 |---|---|---|

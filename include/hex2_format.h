@@ -2,6 +2,7 @@
 #define HEX2_FORMAT_H
 
 #include <stdint.h>
+#include "hex2_blood_abi.h"
 
 /*
  * HexEngine v2 - .hex2 model binary (version 3).
@@ -174,40 +175,9 @@ typedef enum {
 /* Prefill (HMX) steps keep X, Q, K, V, OUT as FP32 rows; XNORM exists only as FP16 HMX activation tiles
  * (RMSNorm output or the SwiGLU result), and gate/up write FP16 tiles consumed by SWIGLU. */
 
-typedef struct {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t n_layers;
-    uint32_t dim;
-    uint32_t ffn_dim;
-    uint32_t n_heads;
-    uint32_t n_kv_heads;
-    uint32_t head_dim;
-    uint32_t vocab_size;
-    uint32_t max_seq;
-    float    rms_eps;
-    float    rope_theta;
-
-    uint64_t manifest_off, manifest_bytes;
-    uint64_t sram_off,     sram_bytes;
-    uint64_t tiles_off,    tiles_bytes;
-    uint64_t vocab_off,    vocab_bytes;
-
-    uint32_t n_instructions;
-    uint32_t rope_dim;                  /* rotated dims per head (<= head_dim) */
-    uint32_t sram_rope_freq_off;        /* FP32 inv_freq[rope_dim/2] in SEG_SRAM */
-    uint32_t vocab_scales_off;          /* FP32[vocab_rows] within SEG_VOCAB */
-    uint64_t vocab_emb_off;             /* FP16[vocab_size x dim] within SEG_VOCAB */
-    uint32_t vocab_rows;                /* LM-head rows (vocab_size padded to 64; pad rows are zero) */
-    int32_t  bos_id;
-    int32_t  eos_id;
-    int32_t  eot_id;                    /* second stop token (-1 if none) */
-    uint32_t max_k;                     /* largest matmul K (activation quant buffer width) */
-    uint32_t pf_n_instructions;         /* DSP image only: prefill program right after the main manifest (0: none,
-                                           prefill steps run the main program); 0 in .hex2 files */
-    uint32_t runtime_flags;             /* v0.2 = 0 -> Q8_0 KV, dense decoder */
-    uint32_t ext_off;                   /* v0.2 = 0 -> no ext header */
-} hex2_header_t;
+/* The optional prefill program follows the decode manifest in DSP images.
+ * In files, pf_n_instructions is zero and vocab_rows includes LM head padding to 64 rows. */
+typedef Hex2Header hex2_header_t;
 
 /* Header runtime_flags (bits [1:0]: KV cache format; bit 2: ASR; bit 4: MoE; bit 5: stream SEG_SRAM) */
 #define HEX2_KV_Q8_0         0U
@@ -222,49 +192,14 @@ typedef struct {
 #define HEX2_EXT_OFF_STD    192U        /* standard 64-B aligned offset right after 168-B header */
 #define HEX2_MOE_MAX_TOPK   16U
 
-typedef struct {
-    uint32_t magic;            /* HEX2_EXT_MAGIC ("HEX3") */
-    uint32_t size;             /* sizeof(hex2_ext_hdr_t) == 128 */
-    /* Track B: Sparse MoE */
-    uint32_t n_experts;
-    uint32_t n_experts_used;
-    uint32_t expert_ffn_dim;
-    uint32_t moe_table_off;    /* byte offset of hex2_expert_loc_t[n_moe_layers * n_experts] in arena 0 / file */
-    uint32_t n_moe_layers;
-    uint32_t moe_flags;
-    /* Track C: Encoder / ASR (zero-initialized for MoE-only models) */
-    uint32_t enc_layers;
-    uint32_t enc_dim;
-    uint32_t enc_ffn_dim;
-    uint32_t enc_heads;
-    uint32_t enc_head_dim;
-    uint32_t enc_max_seq;
-    uint32_t enc_n_inst;
-    uint32_t enc_conv_kernel;
-    float    enc_ln_eps;
-    /* Host SEG_VOCAB extensions for ASR decoder (0 when absent) */
-    uint32_t vocab_bias_off;       /* FP32[vocab_rows] head.bias in SEG_VOCAB */
-    uint32_t vocab_pos_off;        /* FP32[max_seq x dim] dec.embed.pos_enc in SEG_VOCAB */
-    uint32_t vocab_emb_norm_w_off; /* FP32[dim] dec.embed.norm.weight in SEG_VOCAB */
-    uint32_t vocab_emb_norm_b_off; /* FP32[dim] dec.embed.norm.bias in SEG_VOCAB */
-    /* Generic hybrid-SWA / sandwich-norm / logit-cap decoder extensions (0 when unused) */
-    uint32_t sliding_window;       /* SWA window size for layers with HEX2_ATT_SWA */
-    float    post_norm_eps;        /* epsilon for HEX2_NORM_POST_EPS (0 -> hdr->rms_eps) */
-    float    output_multiplier;    /* pre-softcap logit multiplier (0 -> 1.0) */
-    float    final_logit_softcap;  /* T * tanh(z / T) softcap (0 -> disabled) */
-    uint32_t cross_kv_heads;       /* bytes 100..103: 0 -> hdr->n_kv_heads (v1 compat); 8 for cohere_v2 */
-    float    enc_rope_theta;       /* bytes 104..107: 0.0f -> 10000.0f */
-    uint32_t _pad[5];              /* bytes 108..127 */
-} hex2_ext_hdr_t;
+/* moe_table_off points to n_moe_layers * n_experts locations in arena 0.
+ * Zero cross_kv_heads inherits n_kv_heads and zero enc_rope_theta selects 10000. */
+typedef Hex2ExtHdr hex2_ext_hdr_t;
 
 /* Per-(moe_layer, expert) tile location (24 B).
  * In .hex2 files: 64-bit SEG_TILES offset split as ((uint64_t)*_arena << 32) | *_off.
  * In DSP images (arena 0): *_arena is the DSP arena index and *_off is the arena-relative byte offset. */
-typedef struct {
-    uint32_t gate_arena, gate_off;
-    uint32_t up_arena,   up_off;
-    uint32_t down_arena, down_off;
-} hex2_expert_loc_t;
+typedef Hex2ExpertLoc hex2_expert_loc_t;
 
 /* Compact per-token MoE routing result (100 B payload, padded to 128 B stride in DDR). */
 typedef struct {
@@ -279,19 +214,9 @@ static inline uint32_t hex2_exp_route_off(uint32_t m, uint32_t n) {
     return (m * n * 4U + 127U) & ~127U;
 }
 
-typedef struct {
-    uint16_t op;            /* hex2_vm_op_t */
-    uint16_t layer;
-    uint16_t fmt;           /* MATMUL: hex2_wfmt_t */
-    uint16_t flags;         /* HEX2_MM_* / HEX2_ATT_* / RMSNORM bit0 */
-    uint32_t n;
-    uint32_t k;
-    uint64_t w_off;         /* MATMUL: SEG_TILES offset of the first tile (tiles are contiguous) */
-    uint32_t tile_bytes;    /* MATMUL: bytes per 32-row tile */
-    uint32_t aux0;          /* SEG_SRAM offset: RMSNORM gamma / MATMUL bias / ATTENTION q_norm gamma */
-    uint32_t aux1;          /* SEG_SRAM offset: ATTENTION k_norm gamma; MATMUL (prefill program): first input column */
-    uint32_t arena;         /* MATMUL (DSP image): weight arena holding the tiles; 0 in .hex2 files */
-} hex2_vm_inst_t;
+/* aux0 holds the SRAM offset of the norm gamma, matmul bias or attention Q gamma.
+ * aux1 holds the attention K gamma offset or the first input column for prefill matmuls. */
+typedef Hex2VmInst hex2_vm_inst_t;
 
 /*
  * Workspace dma-buf layout (host <-> DSP). The buffer is cached on both sides; rpcmem is IO-coherent
@@ -330,16 +255,8 @@ typedef struct {
     uint32_t _pad1[28];
 } hex2_mbox_t;
 
-typedef struct {
-    uint32_t n;                 /* arenas; arena 0 starts with the image header */
-    uint32_t _pad;
-    struct { int32_t fd; uint32_t _pad; uint64_t bytes; } a[HEX2_MAX_ARENAS];
-} hex2_arena_table_t;
-
-typedef struct {
-    hex2_arena_table_t slabs;
-    uint32_t arena[HEX2_MAX_LAYERS], off[HEX2_MAX_LAYERS];
-} hex2_kv_table_t;
+typedef Hex2ArenaTable hex2_arena_table_t;
+typedef Hex2KvTable hex2_kv_table_t;
 
 /* KV split planes in one layer (or one DMA window), each starting on a page:
  *   Q8_0: kq [rows x dim],     ks [rows x dim/16], vq [rows x dim],     vs [rows x dim/16] (1.0625 B/elem)
@@ -391,10 +308,8 @@ static inline hex2_kv_t hex2_kv_view(void *base, uint32_t rows, uint32_t dim) {
 
 #define HEX2_MAX_SEQ_BATCH   64U
 
-typedef struct {
-    uint32_t kv_base[HEX2_MAX_SEQ_BATCH]; /* physical KV start row in [0..max_seq) for row r */
-    uint32_t kv_pos[HEX2_MAX_SEQ_BATCH];  /* logical RoPE & relative KV offset for row r (writes kv_base[r]+kv_pos[r]) */
-} hex2_seq_table_t;
+/* A row uses kv_pos for RoPE and writes to physical row kv_base + kv_pos. */
+typedef Hex2SeqTable hex2_seq_table_t;
 
 #define HEX2_OP_PROF_MAGIC          0x504F3248U /* "H2OP" */
 #define HEX2_OP_PROF_OPS            16U         /* [0..11]=hex2_vm_op_t, 12=QUANT, 13=PF_OUT, 14=SYNC_WAIT, 15=OTHER */
@@ -404,49 +319,50 @@ typedef struct {
 #define HEX2_OP_PROF_SLOT_SYNC_WAIT 14U
 #define HEX2_OP_PROF_SLOT_OTHER     15U
 
-typedef struct {
-    uint32_t magic;                          /* HEX2_OP_PROF_MAGIC */
-    uint32_t version;                        /* 1U */
-    uint32_t step_kind;                      /* 0=decode, 1=prefill, 2=encode */
-    uint32_t m_tokens;                       /* M or enc_len */
-    uint64_t op_ticks[HEX2_OP_PROF_OPS];     /* 128 B */
-    uint32_t op_calls[HEX2_OP_PROF_OPS];     /*  64 B */
-    uint64_t fmt_ticks[HEX2_OP_PROF_FMTS];   /* 128 B: total MATMUL wall ticks */
-    uint64_t fmt_hmx[HEX2_OP_PROF_FMTS];     /* 128 B: HMX issue ticks */
-    uint64_t fmt_wait[HEX2_OP_PROF_FMTS];    /* 128 B: DMA wait ticks */
-    uint64_t fmt_bytes[HEX2_OP_PROF_FMTS];   /* 128 B: exact weight bytes streamed */
-    uint64_t fmt_macs[HEX2_OP_PROF_FMTS];    /* 128 B: exact M_mm * N * K */
-    uint32_t fmt_calls[HEX2_OP_PROF_FMTS];   /*  64 B */
-    uint32_t _pad[28];                       /* 112 B -> exact 1024 B (8 x 128B cachelines) */
-} hex2_op_profile_t;
+/* step_kind selects decode (0), prefill (1) or encode (2). fmt_macs counts M * N * K. */
+typedef Hex2OpProfile hex2_op_profile_t;
 
-typedef struct {
-    uint32_t m;                          /* tokens in this step, positions kv_len - m .. kv_len - 1 */
-    uint32_t kv_len;                     /* valid KV positions including this step's tokens */
-    uint32_t flags;
-    uint32_t dump_pc;
-    /* DSP -> host telemetry (QTimer ticks, 19.2 MHz) */
-    uint32_t t_norm, t_quant, t_mat, t_attn, t_swiglu;
-    uint32_t t_mat_wait;                 /* matmul time spent waiting for weight DMA */
-    uint32_t t_mat_hvx;                  /* matmul time in HVX GEMV jobs */
-    uint32_t t_first;                    /* first weight chunk wait (not overlapped) */
-    uint64_t weight_bytes;               /* weight bytes streamed this step */
-    uint32_t n_chunks;
-    uint32_t layers_executed;
-    uint32_t t_dma_idle;                 /* time the weight stream had nothing in flight while HVX jobs ran */
-    uint32_t t_sync_wait;                /* CPU_ADD time waiting for the CPU partial sums */
-    uint32_t t_sync_job;                 /* CPU_EXPORT + CPU_ADD HVX copy/add time */
-    uint32_t n_sync;                     /* CPU_EXPORT + CPU_ADD instructions executed */
-    uint32_t t_total;                    /* whole step on the DSP */
-    /* prefill (HMX) steps: t_quant = activation packing, t_mat_hvx = VM waiting for dequant jobs */
-    uint32_t t_hmx;                      /* HMX issue time (VM thread) */
-    uint32_t t_pf_out;                   /* FP16 C -> FP32 row conversion */
-    uint32_t enc_len;                    /* Track C ASR: encoder sequence length (frames in cross_kv) */
-    uint32_t tap_layers[3];              /* 0-indexed layer IDs whose input SLOT_X is tapped (when HEX2_STEP_TAP_HIDDEN) */
-    uint32_t n_taps;                     /* number of valid entries in tap_layers (0..3) */
-} hex2_step_desc_t;
+/* A step covers positions [kv_len - m, kv_len). DSP telemetry uses 19.2 MHz QTimer ticks.
+ * For HMX prefill, t_quant measures activation packing and t_mat_hvx waits for dequantization. */
+typedef Hex2StepDesc hex2_step_desc_t;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+/* C adds volatile mailbox access and aligns each route to a cache line. */
+_Static_assert(sizeof(hex2_mbox_t) == sizeof(Hex2Mbox), "hex2_mbox_t size");
+_Static_assert(_Alignof(hex2_mbox_t) == _Alignof(Hex2Mbox), "hex2_mbox_t alignment");
+_Static_assert(offsetof(hex2_mbox_t, go_seq) == offsetof(Hex2Mbox, go_seq), "hex2_mbox_t.go_seq");
+_Static_assert(offsetof(hex2_mbox_t, stop) == offsetof(Hex2Mbox, stop), "hex2_mbox_t.stop");
+_Static_assert(offsetof(hex2_mbox_t, cpu_evt) == offsetof(Hex2Mbox, cpu_evt), "hex2_mbox_t.cpu_evt");
+_Static_assert(offsetof(hex2_mbox_t, _pad0) == offsetof(Hex2Mbox, pad0), "hex2_mbox_t._pad0");
+_Static_assert(offsetof(hex2_mbox_t, done_seq) == offsetof(Hex2Mbox, done_seq), "hex2_mbox_t.done_seq");
+_Static_assert(offsetof(hex2_mbox_t, status) == offsetof(Hex2Mbox, status), "hex2_mbox_t.status");
+_Static_assert(offsetof(hex2_mbox_t, dsp_evt) == offsetof(Hex2Mbox, dsp_evt), "hex2_mbox_t.dsp_evt");
+_Static_assert(offsetof(hex2_mbox_t, serving) == offsetof(Hex2Mbox, serving), "hex2_mbox_t.serving");
+_Static_assert(offsetof(hex2_mbox_t, _pad1) == offsetof(Hex2Mbox, pad1), "hex2_mbox_t._pad1");
+
+_Static_assert(_Alignof(hex2_moe_route_t) == 128, "hex2_moe_route_t alignment");
+_Static_assert(sizeof(hex2_moe_route_t) == sizeof(Hex2MoeRoute), "hex2_moe_route_t size");
+_Static_assert(offsetof(hex2_moe_route_t, exp_id) == offsetof(Hex2MoeRoute, exp_id), "hex2_moe_route_t.exp_id");
+_Static_assert(offsetof(hex2_moe_route_t, weight) == offsetof(Hex2MoeRoute, weight), "hex2_moe_route_t.weight");
+_Static_assert(offsetof(hex2_moe_route_t, n_used) == offsetof(Hex2MoeRoute, n_used), "hex2_moe_route_t.n_used");
+_Static_assert(offsetof(hex2_moe_route_t, _pad) == offsetof(Hex2MoeRoute, pad), "hex2_moe_route_t._pad");
+
+#define HEX2_FIELD_COUNT(type, field) (sizeof(((type *)0)->field) / sizeof(((type *)0)->field[0]))
+_Static_assert(HEX2_MAX_ARENAS == HEX2_FIELD_COUNT(hex2_arena_table_t, a), "hex2_arena_table_t.a length");
+_Static_assert(HEX2_MAX_LAYERS == HEX2_FIELD_COUNT(hex2_kv_table_t, arena), "hex2_kv_table_t.arena length");
+_Static_assert(HEX2_MAX_LAYERS == HEX2_FIELD_COUNT(hex2_kv_table_t, off), "hex2_kv_table_t.off length");
+_Static_assert(HEX2_MAX_SEQ_BATCH == HEX2_FIELD_COUNT(hex2_seq_table_t, kv_base), "hex2_seq_table_t.kv_base length");
+_Static_assert(HEX2_MAX_SEQ_BATCH == HEX2_FIELD_COUNT(hex2_seq_table_t, kv_pos), "hex2_seq_table_t.kv_pos length");
+_Static_assert(HEX2_OP_PROF_OPS == HEX2_FIELD_COUNT(hex2_op_profile_t, op_ticks), "hex2_op_profile_t.op_ticks length");
+_Static_assert(HEX2_OP_PROF_OPS == HEX2_FIELD_COUNT(hex2_op_profile_t, op_calls), "hex2_op_profile_t.op_calls length");
+_Static_assert(HEX2_OP_PROF_FMTS == HEX2_FIELD_COUNT(hex2_op_profile_t, fmt_ticks), "hex2_op_profile_t.fmt_ticks length");
+_Static_assert(HEX2_OP_PROF_FMTS == HEX2_FIELD_COUNT(hex2_op_profile_t, fmt_calls), "hex2_op_profile_t.fmt_calls length");
+_Static_assert(HEX2_MOE_MAX_TOPK == HEX2_FIELD_COUNT(hex2_moe_route_t, exp_id), "hex2_moe_route_t.exp_id length");
+_Static_assert(HEX2_MOE_MAX_TOPK == HEX2_FIELD_COUNT(hex2_moe_route_t, weight), "hex2_moe_route_t.weight length");
+_Static_assert(HEX2_MOE_MAX_TOPK == HEX2_FIELD_COUNT(Hex2MoeRoute, exp_id), "Hex2MoeRoute.exp_id length");
+_Static_assert(HEX2_MOE_MAX_TOPK == HEX2_FIELD_COUNT(Hex2MoeRoute, weight), "Hex2MoeRoute.weight length");
+#undef HEX2_FIELD_COUNT
+
 _Static_assert(HEX2_WORK_KV_TABLE_OFF + sizeof(hex2_kv_table_t) <= HEX2_WORK_TAP_OFF,
                "hex2_kv_table_t overlaps HEX2_WORK_TAP_OFF");
 _Static_assert(HEX2_WORK_TAP_OFF + HEX2_WORK_TAP_BYTES == HEX2_WORK_IN_OFF,

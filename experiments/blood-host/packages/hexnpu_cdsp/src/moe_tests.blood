@@ -19,11 +19,10 @@ test "verify: HEX3 ext header (128 B) and ExpertLoc (24 B) binary encoding" {
     // n_experts = 8 at offset 8, n_experts_used = 2 at offset 12
     assert bytes[8] == 8u8 && bytes[12] == 2u8
 
-    let w = std.bytes.Writer.with_capacity(24u64)
-    hexnpu_ir.push_hex2_expert_loc(mut w, hexnpu_ir.Hex2ExpertLoc {
+    let loc_bytes = Vec.with_capacity<u8>(24u64)
+    hexnpu_ir.push_hex2_expert_loc(mut loc_bytes, hexnpu_ir.Hex2ExpertLoc {
         gate_arena: 1u32, gate_off: 256u32, up_arena: 1u32, up_off: 512u32, down_arena: 2u32, down_off: 1024u32,
     })
-    let loc_bytes = w.into_vec()
     assert loc_bytes.len() == 24u64 && loc_bytes[0] == 1u8 && loc_bytes[16] == 2u8
 }
 

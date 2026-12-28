@@ -1686,7 +1686,7 @@ pub fn sketch_lm_topk_from_gguf(
 
 pub fn sketch_lm_serialize_raw(sk: SketchLm) -> Vec<u8> {
     let total = 24u64 + sk.codes.len() + sk.alpha.len() * 4u64 + sk.s8p.len() * 4u64
-    let w = std.bytes.Writer.with_capacity(total)
+    let w = Vec.with_capacity<u8>(total)
     w.push_u64_le(sk.codes.len())
     w.push_u64_le(sk.alpha.len())
     w.push_u64_le(sk.s8p.len())
@@ -1701,7 +1701,7 @@ pub fn sketch_lm_serialize_raw(sk: SketchLm) -> Vec<u8> {
         w.push_u32_le(std.f32.to_bits(sk.s8p[i]))
         i += 1u64
     }
-    w.into_vec()
+    w
 }
 
 @inline @overflow(wrap)

@@ -48,9 +48,9 @@ pub fn resolve_hxmf_cache_root() -> str needs { std.sys.Env } {
     ""
 }
 
-priv fn hxmf_skel_build_id(dir: str) -> u64 needs { std.sys.Fs } {
+priv fn hxmf_skel_build_id(dir: str, skel_name: str) -> u64 needs { std.sys.Fs } {
     if dir.is_empty() { return 0 }
-    let st = std.sys.Fs.stat(std.path.join(dir, "libhex2_skel.so")) catch { std.sys.IoError { .. } => return 0 }
+    let st = std.sys.Fs.stat(std.path.join(dir, skel_name)) catch { std.sys.IoError { .. } => return 0 }
     if st.kind != .File { return 0 }
     hexnpu_ir.hxmf_skel_fingerprint(st.len, st.modified.ns, st.changed.ns)
 }
@@ -77,6 +77,8 @@ priv fn hxmf_stat_expected_key(
         let .Ok(l) = try gguf_layer_layout(bytes, arch, gguf.get_u32(bytes, "$arch.block_count") ?? 0) else { return .None }
         l
     } else { LayerLayout {} }
+    let skel_dir = fastrpc_ensure_dsp_library_path()
+    let skel_name = fastrpc_active_skel_name()
     let exp = hexnpu_ir.HxmfExpectedKey {
         shortconv_l_cache: layout.shortconv_l_cache, n_conv_layers: layout.n_conv_layers,
         src_path: resolved,
@@ -84,7 +86,7 @@ priv fn hxmf_stat_expected_key(
         src_mtime_ns: st.modified.ns,
         src_ctime_ns: st.changed.ns,
         chip_hash: hexnpu_ir.chip_profile_hash(profile),
-        skel_build_id: hxmf_skel_build_id(fastrpc_ensure_dsp_library_path()),
+        skel_build_id: hxmf_skel_build_id(skel_dir, skel_name),
         ctx_len: opts.ctx_len,
         req_cpu_r: opts.req_cpu_r,
         cpu_r_explicit: opts.cpu_r_explicit,

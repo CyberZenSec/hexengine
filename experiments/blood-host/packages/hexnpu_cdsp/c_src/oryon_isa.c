@@ -584,6 +584,20 @@ int32_t oryon_file_access(const char *path, int32_t mode) {
 #endif
 }
 
+int32_t oryon_read_small_file(const char *path, uint8_t *out, size_t cap) {
+    if (!path || !out || cap == 0U) return 0;
+#ifdef _WIN32
+    (void)path;
+    return 0;
+#else
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    const size_t n = fread(out, 1U, cap, f);
+    fclose(f);
+    return (int32_t)n;
+#endif
+}
+
 int32_t oryon_find_mcdm_cdsprpc(char *out, size_t cap) {
     if (!out || !cap) return 0;
     out[0] = '\0';
@@ -634,9 +648,18 @@ int32_t oryon_pid_alive(uint32_t pid) {
 static uint32_t g_oryon_cdsp_lock = 0U;
 static uint64_t g_oryon_dl_cache = 0ULL;
 static uint32_t g_oryon_dsp_path_once = 0U;
+static uint32_t g_oryon_skel_kind = 0U;
 
 int32_t oryon_dsp_path_once(void) {
     return __atomic_exchange_n(&g_oryon_dsp_path_once, 1U, __ATOMIC_ACQ_REL) == 0U ? 1 : 0;
+}
+
+uint32_t oryon_skel_kind_get(void) {
+    return __atomic_load_n(&g_oryon_skel_kind, __ATOMIC_ACQUIRE);
+}
+
+void oryon_skel_kind_set(uint32_t kind) {
+    __atomic_store_n(&g_oryon_skel_kind, kind, __ATOMIC_RELEASE);
 }
 
 int32_t oryon_cdsp_try_lock(void) {

@@ -53,9 +53,10 @@ void hex2_thermal_init_dir(hex2_thermal_t *t, const char *sysfs_dir) {
         type[rn] = '\0';
 
         uint8_t kind = 255U;
-        if (strncmp(type, "cpu-", 4) == 0) kind = 0U;
+        if (strncmp(type, "cpu-", 4) == 0 || strncmp(type, "cpuss", 5) == 0 ||
+            (strncmp(type, "cpu", 3) == 0 && type[3] >= '0' && type[3] <= '9')) kind = 0U;
         else if (strncmp(type, "nsp", 3) == 0 || strncmp(type, "npu", 3) == 0) kind = 1U;
-        else if (strncmp(type, "gpuss", 5) == 0) kind = 2U;
+        else if (strncmp(type, "gpuss", 5) == 0 || strncmp(type, "gpu", 3) == 0) kind = 2U;
         if (kind == 255U) continue;
 
         if (snprintf(path, sizeof(path), "%s/%s/temp", root, de->d_name) >= (int)sizeof(path)) continue;

@@ -42,6 +42,8 @@ typedef enum {
     HEX2_JOB_BIDIR_ATTN     = 26, /* Track C ASR: bidirectional QK-Norm + NeoX-RoPE encoder MHSA (any hd % 32 == 0) */
     HEX2_JOB_SHORTCONV     = 27,
     HEX2_JOB_PF_PACK       = 28, /* FP32 rows -> FP16 activation tiles */
+    HEX2_JOB_RMSNORM_QUANT = 29, /* Fused RMSNorm -> FP32 dst + per-32/256 int8 aq/as/asum16 */
+    HEX2_JOB_SWIGLU_QUANT  = 30, /* Fused SwiGLU/GeGLU -> FP32 dst + per-32/256 int8 aq/as/asum16 */
     HEX2_JOB_QUIT    = 99,
 } hex2_hvx_job_kind_t;
 

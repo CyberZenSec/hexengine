@@ -636,7 +636,7 @@ priv const HELP: str = """
       run <model> [prompt] [--n N] [--backend auto|npu|gpu]
       serve [model | --model path] [--host 127.0.0.1] [--port 8089] [--backend auto|npu|gpu]
             [--asr-model path] [--gpu-model path] [--gpu-ctx N]
-            [--cc N] (NPU batching, GPU serves one request at a time)
+            [--cc N] (continuous batching on NPU and full-attention GPU)
             [--api-key-file path] [--alias id] [--no-model-switch] [--prefix-cache|--no-prefix-cache]
       transcribe <wav> [--asr-model model] [--lang code]
       transcribe <model> <wav> [--lang code]

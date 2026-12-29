@@ -39,6 +39,8 @@ pub enum GpuPlanError {
 pub struct GpuExtCfg {
     pub sliding_window: Vec<u32>, // 0 = full causal, >0 = ring-buffered SWA window
     pub kv_types: Vec<u8> = [],   // Missing entries use the session's scalar KV type.
+    pub attn_logit_softcap: f32 = 0.0f32,
+    pub sram_rope_freq_swa_off: u32 = 0u32,
     pub post_norm_eps: f32,       // 0.0 = use hdr.rms_eps
     pub attn_gated: Vec<u8>,      // 1 = multiply attention out by sigmoid(gate)
     pub no_rope: Vec<u8>,         // 1 = full NoPE layer (e.g., Muse-Glimmer-1.5-30B)
@@ -460,6 +462,7 @@ pub fn plan_slot_layout(
         cur += ((nf + 63u32) / 64u32) * 64u32
         s += 1u64
     }
+    cur += 128u32 // Two 64-word tables for KV bases and positions.
     let slots_b = cur.to_u64() * 4u64
     let aq_b = ADRENO_MAX_TOKENS.to_u64() * act_stride.to_u64()
     let as_b = ADRENO_MAX_TOKENS.to_u64() * (act_stride >> 5u32).to_u64() * 8u64

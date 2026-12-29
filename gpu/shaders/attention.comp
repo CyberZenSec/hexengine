@@ -15,6 +15,7 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 1) buffer          SlotsBuf { float slots[]; };
+layout(set = 0, binding = 1) readonly buffer SlotsUintBuf { uint slots_u[]; };
 layout(set = 0, binding = 5) readonly buffer GateBuf  { float gate[]; };
 layout(set = 1, binding = 0) readonly buffer KvBuf    { uint  kv[]; };
 
@@ -33,6 +34,8 @@ layout(push_constant) uniform PC {
     uint  flags;          /* bits[1:0]: kv_type (0=Q8_0,1=Q4_0,2=FP16), bit2: gated, bits[5:3]: bq, bit6: ring */
     uint  gate_off;
     float scale;
+    uint  seq_off;
+    float attn_softcap;
 } pc;
 
 shared float sh_q[4][256];
@@ -96,7 +99,8 @@ void main() {
     const uint lk_t = lid >> 4;
     const uint lk_w = lid & 15u;
 
-    const uint q_pos    = pc.pos0 + m;
+    const uint row_base = (pc.seq_off == 0u) ? 0u : slots_u[pc.seq_off + m];
+    const uint q_pos    = (pc.seq_off == 0u) ? (pc.pos0 + m) : slots_u[pc.seq_off + 64u + m];
     const uint t_end    = q_pos + 1u;
     const uint t_start  = (pc.sliding_window > 0u && t_end > pc.sliding_window)
                         ? (t_end - pc.sliding_window) : 0u;
@@ -118,7 +122,8 @@ void main() {
 
         /* 2A. Coalesced cooperative load of K tile [cnt x head_u32] into sh_kv */
         for (uint jt = lk_t; jt < cnt; jt += 4u) {
-            const uint slot   = use_ring ? ((t0 + jt) % pc.kv_rows) : (t0 + jt);
+            const uint slot = (pc.seq_off != 0u) ? (row_base + t0 + jt)
+                            : (use_ring ? ((t0 + jt) % pc.kv_rows) : (t0 + jt));
             const uint k_head = pc.kv_base_u32 + slot * pc.kv_stride_u32 + kh * head_u32;
             for (uint w = lk_w; w < head_u32; w += 16u) {
                 sh_kv[jt][w] = kv[k_head + w];
@@ -177,6 +182,7 @@ void main() {
                 }
                 s = dot * pc.scale;
             }
+            if (pc.attn_softcap > 0.0) s = pc.attn_softcap * tanh(s / pc.attn_softcap);
         }
 
         /* Zero-barrier 16-lane subgroup online softmax independently per Q head qi */
@@ -208,7 +214,8 @@ void main() {
 
         /* 2C. Coalesced cooperative load of V tile [cnt x head_u32] into sh_kv */
         for (uint jt = lk_t; jt < cnt; jt += 4u) {
-            const uint slot   = use_ring ? ((t0 + jt) % pc.kv_rows) : (t0 + jt);
+            const uint slot = (pc.seq_off != 0u) ? (row_base + t0 + jt)
+                            : (use_ring ? ((t0 + jt) % pc.kv_rows) : (t0 + jt));
             const uint v_head = pc.kv_base_u32 + (pc.kv_rows + slot) * pc.kv_stride_u32 + kh * head_u32;
             for (uint w = lk_w; w < head_u32; w += 16u) {
                 sh_kv[jt][w] = kv[v_head + w];

@@ -50,6 +50,11 @@ priv layer GatedDevices(prefill: DeviceGate, decode: DeviceGate): ChatDevices ne
         if pos == 0 { enter_device(prefill) } else { enter_device(decode) }
         ChatDevices.step_gpu(mut sess, input, mut output, pos, rows)?
     }
+    fn wave_gpu(mut sess: hexnpu_gpu.AdrenoSession, input: [f32], bases: [u32], positions: [u32], mut output: [f32])
+        fails { hexnpu_cdsp.NpuError } {
+        if positions[0] == 0 { enter_device(prefill) } else { enter_device(decode) }
+        ChatDevices.wave_gpu(mut sess, input, bases, positions, mut output)?
+    }
     ..
 }
 
@@ -88,7 +93,7 @@ priv fn exercise_gate(gate: DeviceGate, addr: std.sys.SocketAddr, slots: ServerS
     if !(Shared.with_mutex(slots.thermal) { t => t.npu_busy && t.gpu_busy }) { return false }
     let none: Option<std.sync.Sink<StepJob>> = .None
     defer release_step_tx(move none)
-    if idle_tick(slots, std.u64.MAX, none) { return false }
+    if idle_tick(slots, std.u64.MAX, none, none) { return false }
     if !fast_request(addr, "/health", r#""busy":true"#)? { return false }
     if !fast_request(addr, "/v1/models", r#""active":true"#)? { return false }
     gate.max_concurrent_units.load(.Acquire) == 2 && gate.active.load(.Acquire) == 2
@@ -164,18 +169,21 @@ priv layer GatedClose(gate: DeviceGate): ChatDevices needs { ChatDevices } {
 }
 
 // Wait until every competing worker has registered on the same slot flag.
-priv fn wait_for_npu_workers(slots: ServerSlots, count: u64) -> bool needs { std.sys.Clock } {
+priv fn wait_for_unit_workers(slots: ServerSlots, count: u64, unit: TargetBackend = .Npu) -> bool needs { std.sys.Clock } {
     let start = std.sys.Clock.now()
     while std.sys.Clock.now() - start < 3_000_000_000 {
-        if (Shared.with_mutex(slots.npu) { n => n.state.waiters.strong_count() == count + 1 }) {
-            return true
+        let refs = if unit == .Gpu {
+            Shared.with_mutex(slots.gpu) { g => g.state.waiters.strong_count() }
+        } else {
+            Shared.with_mutex(slots.npu) { n => n.state.waiters.strong_count() }
         }
+        if refs == count + 1 { return true }
         std.sys.Clock.sleep(std.time.millis(1))
     }
     false
 }
 
-priv fn admission_client(port: u16, slots: ServerSlots, gate: DeviceGate, idle: bool)
+priv fn admission_client(port: u16, slots: ServerSlots, gate: DeviceGate, idle: bool, unit: TargetBackend)
     -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     defer gate.resume.count_down()
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
@@ -187,7 +195,7 @@ priv fn admission_client(port: u16, slots: ServerSlots, gate: DeviceGate, idle: 
     let count = if idle { 1u64 } else { 4u64 }
     for _ in 0..count { streams.push_linear(std.sys.Net.connect(addr, .None)?) }
     for fd in streams.view_linear() { std.sys.Net.send(fd, wire)? }
-    if !wait_for_npu_workers(slots, if idle { 1 } else { 3 }) { return false }
+    if !wait_for_unit_workers(slots, if idle { 1 } else { 3 }, unit) { return false }
     gate.resume.count_down()
     for fd in streams.view_linear() {
         let reply = read_through(fd, "[DONE]")?
@@ -197,10 +205,21 @@ priv fn admission_client(port: u16, slots: ServerSlots, gate: DeviceGate, idle: 
     true
 }
 
-priv fn run_admission_test(root: str, idle: bool, gate: DeviceGate)
+priv fn owner_empty(owner: FlightOwner) -> bool { owner.id.load(.Acquire) == 0 }
+
+priv fn owners_empty(slots: ServerSlots) -> bool {
+    slots.owners.with { entries =>
+        for i in 0..entries.len() {
+            if !owner_empty(entries[i]) { return false }
+        }
+        true
+    }
+}
+
+priv fn run_admission_test(root: str, idle: bool, gate: DeviceGate, unit: TargetBackend = .Npu)
     needs { std.sys.Host, RequestRuntime }
     fails { std.sys.IoError, hexnpu_cdsp.NpuError, ChatOpenError, HttpStartError } {
-    let slots = single_fixture(root, .Npu, 1024, if idle { 1 } else { 4 })?
+    let slots = single_fixture(root, unit, 1024, if idle { 1 } else { 4 })?
     defer server_slots_close(move slots)
     if idle {
         // Age the session by the real idle budget, then let the ticker submit Idle.
@@ -215,7 +234,7 @@ priv fn run_admission_test(root: str, idle: bool, gate: DeviceGate)
     let port = server.port()
     scope {
         let client = fork {
-            let ok = admission_client(port, slots, gate, idle) ?? false
+            let ok = admission_client(port, slots, gate, idle, unit) ?? false
             handle.shutdown()
             ok
         }
@@ -225,22 +244,24 @@ priv fn run_admission_test(root: str, idle: bool, gate: DeviceGate)
         assert std.tasks.Task.join_ok(move client)
     }
     let h = health_reply(slots)
-    assert h.active_flights == 0 && h.cdsp_active
+    assert h.active_flights == 0 && h.cdsp_active == (unit == .Npu)
+    assert owners_empty(slots)
     if idle {
         assert h.idle_releases == 1 && h.idle_resumes == 1
     } else {
         assert h.max_cc == 4 && h.batched_steps > 0 && h.batched_rows == 8
+        if unit == .Gpu { assert h.gpu_active && h.batched_rows > h.batched_steps }
     }
 }
 
-priv fn gated_admission(root: str, idle: bool, gate: DeviceGate, decode: DeviceGate)
+priv fn gated_admission(root: str, idle: bool, gate: DeviceGate, decode: DeviceGate, unit: TargetBackend = .Npu)
     needs { std.sys.Host, RequestRuntime }
     fails { std.sys.IoError, hexnpu_cdsp.NpuError, ChatOpenError, HttpStartError } {
     if idle {
         provide { GatedClose(gate) } { run_admission_test(root, true, gate)? }
     } else {
         decode.resume.count_down()
-        provide { GatedDevices(gate, decode) } { run_admission_test(root, false, gate)? }
+        provide { GatedDevices(gate, decode) } { run_admission_test(root, false, gate, unit)? }
     }
 }
 
@@ -254,6 +275,27 @@ test "PoolTasks admits four simultaneous SSE requests on --cc 4 without a busy r
             gated_admission(dir.path(), false, device_gate(1), device_gate(1))?
         }
         assert Shared.with_mutex(trace) { t => t.npu_opens == 1 && t.npu_closes == 1 && t.npu_steps == 12 && t.opens == 0 }
+    }
+}
+
+test "PoolTasks serves four simultaneous GPU SSE requests with distinct prefill and decode rows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("gpu_four_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace {})
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()) } {
+            gated_admission(dir.path(), false, device_gate(1), device_gate(1), .Gpu)?
+        }
+        let rows = Shared.with_mutex(trace) { t =>
+            assert t.gpu_cc == 4 && t.opens == 1 && t.closes == 1 && t.npu == 0
+            t.gpu_rows.clone()
+        }
+        let cap = compute_slot_cap(1024, 4)
+        assert rows.len() == 12
+        for base in [0u32, cap, 2 * cap, 3 * cap] {
+            for pos in 0..3u32 { assert rows.contains((base, pos)) }
+        }
     }
 }
 
@@ -285,7 +327,7 @@ priv fn run_queued_switch(slots: ServerSlots, gate: DeviceGate) needs { RequestR
                 let req = chat.clone()
                 http.WorkerHandler.handle(http.RequestMeta { route_id: 3, request_id: 2 }, mut req, .Buffered)
             }
-            let waiting = wait_for_npu_workers(slots, 1)
+            let waiting = wait_for_unit_workers(slots, 1)
             gate.resume.count_down()
             let switched = std.tasks.Task.join_ok(move loading)
             let reply = std.tasks.Task.join_ok(move queued)
@@ -336,7 +378,7 @@ test "PoolTasks slot wait handles failed submission, deadline, cancellation and 
         queue.close()
         scope {
             let waiter = fork { probe_worker(slots) }
-            assert wait_for_npu_workers(slots, 1)
+            assert wait_for_unit_workers(slots, 1)
             assert !submit_step(slots, .Npu, tx, .Wave)
             assert std.tasks.Task.join_ok(move waiter)
         }
@@ -346,7 +388,7 @@ test "PoolTasks slot wait handles failed submission, deadline, cancellation and 
         for shutdown in [false, true] {
             scope {
                 let waiter = fork { probe_worker(slots) }
-                assert wait_for_npu_workers(slots, 1)
+                assert wait_for_unit_workers(slots, 1)
                 let start = std.sys.Clock.now()
                 if shutdown { stop_unit_waits(slots) } else { std.tasks.scope_token().cancel() }
                 assert !std.tasks.Task.join_ok(move waiter)
@@ -430,5 +472,64 @@ test "PoolTasks disconnect defers NPU and GPU cancellation until the running ste
             }
         }
         assert Shared.with_mutex(trace) { t => t.npu_opens == 1 && t.npu_opens == t.npu_closes && t.opens == 1 && t.opens == t.closes }
+    }
+}
+
+priv fn cancel_gpu_wave(slots: ServerSlots, h: http.ServerHandle, prefill: DeviceGate, decode: DeviceGate)
+    needs { RequestRuntime } fails { std.Malformed, http.TestReqError } {
+    prefill.resume.count_down()
+    provide { GatedDevices(prefill, decode) } {
+        let queue = std.sync.Channel.new<StepJob>(1)
+        defer queue.release()
+        // Freeze the exchange clock so instrumentation cannot expire the 250 us
+        // coalescing deadline between the first and fourth pulls.
+        provide { std.sys.Clock.Fixed, HexEngineHttpExchange(slots, "", .Some(h.share()), .None, .Some(queue.sink())) } {
+            let streams: Vec<(http.RequestMeta, http.FlightId)> = []
+            for i in 0..4u64 {
+                let meta = http.RequestMeta { route_id: 3, request_id: 10 + i, conn_id: http.ConnId { slot: i.to_u32(), gen: 1 } }
+                let req = mock_request("gpu", true)?
+                let .Pull { flight, .. } = handle_request(slots, "", meta, req) else { assert false; return }
+                streams.push((meta, flight))
+            }
+            let out = std.bytes.Bytes.new()
+            for (meta, flight) in streams { assert http.Exchange.pull(meta, flight, mut out) == .Wait }
+            scope {
+                let worker = fork { step_worker(slots, .Gpu, queue, h) }
+                assert decode.arrived.wait_timeout(std.time.millis(5000))
+                let (cancel, _) = streams[2]
+                http.Exchange.on_close(cancel, .PeerClosed)
+                assert unit_info(slots, .Gpu).busy && health_reply(slots).gpu_flights == 4
+                queue.close()
+                decode.resume.count_down()
+                std.tasks.Task.join_ok(move worker)
+            }
+            let info = unit_info(slots, .Gpu)
+            assert !info.busy && info.health.active_flights == 3 && info.health.batched_rows == 4
+            for i in 0..4u64 {
+                let (meta, flight) = streams[i]
+                assert connection_flight(slots, meta.conn_id, .Some(meta.request_id)).is_none() == (i == 2)
+                assert Shared.with_mutex(slots.gpu) { g => g.state.common.view_linear()[0].scheduler.is_slot_free(i) == (i == 2) }
+                if i != 2 { assert http.Exchange.pull(meta, flight, mut out) == .Done }
+            }
+            assert health_reply(slots).gpu_flights == 0
+            assert owners_empty(slots)
+        }
+    }
+}
+
+test "PoolTasks on_close cancels exactly the third GPU slot inside a four-row wave" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("gpu_wave_close_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace {})
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()) } {
+            let slots = single_fixture(dir.path(), .Gpu, 1024, 4)?
+            defer server_slots_close(move slots)
+            let (server, h) = http.BoundServer.bind(http.ServerConfig {})?
+            defer server.close()
+            defer h.release()
+            cancel_gpu_wave(slots, h, device_gate(1), device_gate(1))?
+        }
     }
 }

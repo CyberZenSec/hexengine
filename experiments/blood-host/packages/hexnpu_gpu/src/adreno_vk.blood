@@ -34,6 +34,8 @@ shareable extern service AdrenoVkShim {
         @ptr layer_kv_types: [u8],
         n_kv_types: u32,
         max_chunk_mib: u32,
+        attn_logit_softcap: f32,
+        sram_rope_freq_swa_off: u32,
     ) -> u64 = "avk_create"
     fn upload_weight_chunk(handle: u64, chunk_idx: u32, dst_off: u64, @ptr src: [u8], len: u64) -> i32 = "avk_upload_weight_chunk"
     fn finalize_weights(handle: u64) -> i32 = "avk_finalize_weights"
@@ -41,6 +43,7 @@ shareable extern service AdrenoVkShim {
     fn write_slot(handle: u64, slot: u32, @ptr src: [f32], n_floats: u32) -> i32 = "avk_write_slot"
     fn read_slot(handle: u64, slot: u32, @ptr mut dst: [f32], n_floats: u32) -> i32 = "avk_read_slot"
     fn step(handle: u64, @ptr x_in: [f32], @ptr mut x_out: [f32], pos: u32, m_tokens: u32) -> i32 = "avk_step"
+    fn step_multi_seq(handle: u64, @ptr x_in: [f32], @ptr mut x_out: [f32], @ptr seq_base: [u32], @ptr seq_pos: [u32], m_tokens: u32) -> i32 = "avk_step_multi_seq"
     fn last_gpu_ns(handle: u64) -> u64 = "avk_last_gpu_ns"
     fn reset_kv(handle: u64) = "avk_reset_kv"
     fn get_info(handle: u64, @ptr mut out_name: [u8], name_cap: u64, @ptr mut out_u64: [u64], @ptr mut out_u32: [u32]) -> i32 = "avk_get_info"
@@ -190,6 +193,8 @@ pub fn adreno_session_open(
         kv_types_slice.view_of(),
         kv_types_n,
         ext.max_chunk_mib,
+        ext.attn_logit_softcap,
+        ext.sram_rope_freq_swa_off,
     )
     if handle == 0u64 { fail AdrenoError.CreateFailed }
 
@@ -252,6 +257,23 @@ pub fn adreno_session_step(
         m_tokens: m_tokens,
         pos0: pos,
     }
+}
+
+pub fn adreno_session_step_multi_seq(
+    mut sess: AdrenoSession, x_in: [f32], mut x_out: [f32], seq_base: [u32], seq_pos: [u32],
+) -> AdrenoStepMetrics needs { AdrenoVkShim } fails { AdrenoError } {
+    let rows = seq_base.len()
+    if rows == 0 || rows > ADRENO_MAX_TOKENS.to_u64() || seq_pos.len() != rows {
+        fail AdrenoError.StepFailed { code: -1 }
+    }
+    let need = rows * sess.dim.to_u64()
+    if x_in.len() < need || x_out.len() < need { fail AdrenoError.StepFailed { code: -1 } }
+    let m = rows.to_u32()
+    let _ = sess.ring.alloc(256, 256)
+    let rc = AdrenoVkShim.step_multi_seq(sess.handle, x_in, mut x_out, seq_base, seq_pos, m)
+    if rc != 0 { fail AdrenoError.StepFailed { code: rc } }
+    sess.step_count += 1
+    AdrenoStepMetrics { gpu_ns: AdrenoVkShim.last_gpu_ns(sess.handle), m_tokens: m, pos0: seq_pos[0] }
 }
 
 pub fn adreno_session_info(sess: AdrenoSession) -> AdrenoSessionInfo needs { AdrenoVkShim } fails { AdrenoError } {

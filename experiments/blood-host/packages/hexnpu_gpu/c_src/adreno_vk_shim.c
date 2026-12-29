@@ -196,6 +196,8 @@ typedef struct {
     uint8_t  layer_kv_types[AVK_MAX_LAYERS];
     uint32_t n_kv_types;
     uint32_t max_chunk_mib;
+    float    attn_logit_softcap;
+    uint32_t sram_rope_freq_swa_off;
 } avk_ext_cfg_t;
 
 typedef struct {
@@ -227,6 +229,7 @@ typedef struct {
     uint32_t *inst_chunk;
     uint32_t *inst_w_off_u32;
 
+    uint32_t seq_off_u32;
     uint32_t slot_off[AVK_N_SLOTS];
     uint32_t slot_width[AVK_N_SLOTS];
     uint32_t gate_cap_floats;
@@ -950,12 +953,18 @@ uint64_t avk_create(const uint8_t *hdr_bytes, uint64_t hdr_len,
                     float post_norm_eps,
                     const uint8_t *attn_gated, uint32_t n_gated,
                     const uint8_t *layer_kv_types, uint32_t n_kv_types,
-                    uint32_t max_chunk_mib) {
+                    uint32_t max_chunk_mib,
+                    float attn_logit_softcap, uint32_t sram_rope_freq_swa_off) {
     if (!hdr_bytes || hdr_len < sizeof(avk_header_t) || !inst_bytes || n_insts == 0U) return 0ULL;
 
     avk_header_t hdr;
     memcpy(&hdr, hdr_bytes, sizeof(hdr));
     if (hdr.dim == 0U) return 0ULL;
+    if (sram_rope_freq_swa_off != 0U) {
+        const uint32_t rope_dim = hdr.rope_dim ? hdr.rope_dim : hdr.head_dim;
+        if ((sram_rope_freq_swa_off & 3U) != 0U || sram_rope_freq_swa_off >= sram_len ||
+            (uint64_t)rope_dim * 2U > sram_len - sram_rope_freq_swa_off) return 0ULL;
+    }
     if (hdr.n_layers > AVK_MAX_LAYERS || kv_type > AVK_KV_FP16) return 0ULL;
     if (hdr.head_dim != 64U && hdr.head_dim != 128U && hdr.head_dim != 256U) return 0ULL;
     if (hdr.n_heads == 0U || hdr.n_kv_heads == 0U || (hdr.n_heads % hdr.n_kv_heads) != 0U) return 0ULL;
@@ -967,6 +976,8 @@ uint64_t avk_create(const uint8_t *hdr_bytes, uint64_t hdr_len,
     ctx->max_seq = max_seq ? max_seq : (hdr.max_seq ? hdr.max_seq : 1024U);
     ctx->kv_type = kv_type;
     ctx->ext_cfg.post_norm_eps = post_norm_eps;
+    ctx->ext_cfg.attn_logit_softcap = attn_logit_softcap;
+    ctx->ext_cfg.sram_rope_freq_swa_off = sram_rope_freq_swa_off;
     ctx->ext_cfg.max_chunk_mib = max_chunk_mib;
     if (sliding_window && n_sw > 0U) {
         uint32_t lim = n_sw < AVK_MAX_LAYERS ? n_sw : AVK_MAX_LAYERS;
@@ -1107,6 +1118,9 @@ uint64_t avk_create(const uint8_t *hdr_bytes, uint64_t hdr_len,
         const uint32_t n_f32 = AVK_MAX_TOKENS * ctx->slot_width[s];
         cur_f32 += (uint32_t)align_up_u64(n_f32, 64ULL);
     }
+
+    ctx->seq_off_u32 = cur_f32;
+    cur_f32 += 128U; /* 64 KV bases followed by 64 local positions */
 
     const VkDeviceSize sram_alloc = (sram_len > 0ULL) ? (VkDeviceSize)sram_len : 256ULL;
     if (create_vk_buf(ctx, &ctx->sram_buf, sram_alloc, 0, 1) != 0) goto fail;
@@ -1429,16 +1443,19 @@ static int matmul_pipe_id(uint32_t fmt, uint32_t m_tokens) {
     }
 }
 
-int32_t avk_step(uint64_t handle, const float *x_in, float *x_out,
-                 uint32_t pos, uint32_t m_tokens) {
-    avk_ctx_t *ctx = (avk_ctx_t *)(uintptr_t)handle;
-    if (!ctx || !x_in || !x_out || m_tokens == 0U || m_tokens > AVK_MAX_TOKENS) return -1;
-
+static int32_t avk_step_core(avk_ctx_t *ctx, const float *x_in, float *x_out, uint32_t pos,
+                             const uint32_t *seq_base, const uint32_t *seq_pos, uint32_t m_tokens) {
     const uint32_t dim = ctx->hdr.dim;
     const size_t io_bytes = (size_t)m_tokens * dim * sizeof(float);
 
     float *slots_ptr = (float *)ctx->slots_buf.mapped;
     memcpy(slots_ptr + ctx->slot_off[AVK_SLOT_X], x_in, io_bytes);
+    const uint32_t seq_off = seq_base ? ctx->seq_off_u32 : 0U;
+    if (seq_base) {
+        uint32_t *table = (uint32_t *)ctx->slots_buf.mapped + seq_off;
+        memcpy(table, seq_base, m_tokens * sizeof(uint32_t));
+        memcpy(table + 64U, seq_pos, m_tokens * sizeof(uint32_t));
+    }
     flush_buf(ctx, &ctx->slots_buf);
 
     AVK_CHECK(ctx->fn.ResetCommandBuffer(ctx->cmd, 0));
@@ -1605,7 +1622,16 @@ int32_t avk_step(uint64_t handle, const float *x_in, float *x_out,
             const uint32_t sw       = ctx->ext_cfg.sliding_window[l];
             const uint32_t kv_rows  = ctx->layer_kv_rows[l];
             const uint32_t use_ring = (sw > 0U && kv_rows < ctx->max_seq) ? 1U : 0U;
-            if (!use_ring && (pos > kv_rows || m_tokens > kv_rows - pos)) return -5;
+            if (seq_base) {
+                if (use_ring) return -5;
+                for (uint32_t r = 0; r < m_tokens; ++r) {
+                    if (seq_base[r] >= kv_rows || seq_pos[r] >= kv_rows - seq_base[r]) return -5;
+                }
+            } else if (!use_ring && (pos > kv_rows || m_tokens > kv_rows - pos)) return -5;
+
+            const uint32_t rope_freq_off = (sw > 0U && ctx->ext_cfg.sram_rope_freq_swa_off != 0U)
+                                         ? (ctx->ext_cfg.sram_rope_freq_swa_off >> 2)
+                                         : (ctx->hdr.sram_rope_freq_off >> 2);
 
             const uint32_t p_rmask = RES_BIT_SLOT(AVK_SLOT_Q) | RES_BIT_SLOT(AVK_SLOT_K) | RES_BIT_SLOT(AVK_SLOT_V);
             const uint32_t p_wmask = RES_BIT_SLOT(AVK_SLOT_Q) | RES_BIT_KV;
@@ -1633,14 +1659,16 @@ int32_t avk_step(uint64_t handle, const float *x_in, float *x_out,
                 uint32_t q_norm_off, k_norm_off, rope_freq_off;
                 uint32_t kv_base_u32, kv_stride_u32, kv_rows, flags;
                 float    eps;
+                uint32_t seq_off;
             } pp = {
                 m_tokens, pos, ctx->hdr.n_heads, ctx->hdr.n_kv_heads, ctx->hdr.head_dim,
                 ctx->hdr.rope_dim ? ctx->hdr.rope_dim : ctx->hdr.head_dim,
                 ctx->slot_off[AVK_SLOT_Q], ctx->slot_off[AVK_SLOT_K], ctx->slot_off[AVK_SLOT_V],
-                ins->aux0 >> 2, ins->aux1 >> 2, ctx->hdr.sram_rope_freq_off >> 2,
+                ins->aux0 >> 2, ins->aux1 >> 2, rope_freq_off,
                 ctx->layer_kv_off_u32[l], ctx->layer_kv_stride_u32[l], kv_rows, prep_flags,
-                ctx->hdr.rms_eps,
+                ctx->hdr.rms_eps, seq_off,
             };
+            static_assert(sizeof(pp) == 72U);
             ctx->fn.CmdPushConstants(ctx->cmd, ctx->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                      0, sizeof(pp), &pp);
             ctx->fn.CmdDispatch(ctx->cmd, ctx->hdr.n_heads + ctx->hdr.n_kv_heads, m_tokens, 1);
@@ -1659,6 +1687,9 @@ int32_t avk_step(uint64_t handle, const float *x_in, float *x_out,
                 cur_pipe = ctx->pipes[PIPE_ATTENTION];
                 ctx->fn.CmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, cur_pipe);
             }
+            const float scale_d = ((ins->flags & 32U) != 0U && ctx->hdr.dim >= ctx->hdr.n_heads)
+                                ? (float)(ctx->hdr.dim / ctx->hdr.n_heads) : (float)ctx->hdr.head_dim;
+            const float attn_scale = 1.0f / sqrtf(scale_d);
             const uint32_t rep = ctx->hdr.n_heads / ctx->hdr.n_kv_heads;
             const uint32_t bq  = ((rep & 3U) == 0U) ? 4U : ((rep & 1U) == 0U) ? 2U : 1U;
             const uint32_t attn_flags = (ctx->layer_kv_type[l] & 3U)
@@ -1671,13 +1702,16 @@ int32_t avk_step(uint64_t handle, const float *x_in, float *x_out,
                 uint32_t kv_base_u32, kv_stride_u32, kv_rows, sliding_window;
                 uint32_t flags, gate_off;
                 float    scale;
+                uint32_t seq_off;
+                float    attn_softcap;
             } ap = {
                 m_tokens, pos, ctx->hdr.n_heads, ctx->hdr.n_kv_heads, ctx->hdr.head_dim,
                 ctx->slot_off[AVK_SLOT_Q], ctx->slot_off[AVK_SLOT_OUT],
                 ctx->layer_kv_off_u32[l], ctx->layer_kv_stride_u32[l], kv_rows, sw,
                 attn_flags, 0U,
-                1.0f / sqrtf((float)ctx->hdr.head_dim),
+                attn_scale, seq_off, ctx->ext_cfg.attn_logit_softcap,
             };
+            static_assert(sizeof(ap) == 64U);
             ctx->fn.CmdPushConstants(ctx->cmd, ctx->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                      0, sizeof(ap), &ap);
             ctx->fn.CmdDispatch(ctx->cmd, ctx->hdr.n_heads / bq, m_tokens, 1);
@@ -1760,4 +1794,19 @@ int32_t avk_step(uint64_t handle, const float *x_in, float *x_out,
     invalidate_buf(ctx, &ctx->slots_buf);
     memcpy(x_out, slots_ptr + ctx->slot_off[AVK_SLOT_X], io_bytes);
     return 0;
+}
+
+int32_t avk_step(uint64_t handle, const float *x_in, float *x_out,
+                 uint32_t pos, uint32_t m_tokens) {
+    avk_ctx_t *ctx = (avk_ctx_t *)(uintptr_t)handle;
+    if (!ctx || !x_in || !x_out || m_tokens == 0U || m_tokens > AVK_MAX_TOKENS) return -1;
+    return avk_step_core(ctx, x_in, x_out, pos, NULL, NULL, m_tokens);
+}
+
+int32_t avk_step_multi_seq(uint64_t handle, const float *x_in, float *x_out,
+                           const uint32_t *seq_base, const uint32_t *seq_pos, uint32_t m_tokens) {
+    avk_ctx_t *ctx = (avk_ctx_t *)(uintptr_t)handle;
+    if (!ctx || !x_in || !x_out || !seq_base || !seq_pos ||
+        m_tokens == 0U || m_tokens > AVK_MAX_TOKENS) return -1;
+    return avk_step_core(ctx, x_in, x_out, 0U, seq_base, seq_pos, m_tokens);
 }

@@ -42,9 +42,9 @@ priv enum GpuPipeKind {
     RmsNorm,
     QuantQ8,
     MatMul { fmt: u16, bm: u32 },
-    AttnPrep,
-    Attention,
-    SwiGlu,
+    AttnPrep { seq_off: u32 },
+    Attention { seq_off: u32 },
+    SwiGlu { mode: u32 },
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -94,6 +94,7 @@ priv fn plan_step_schedule(
     n_kv_heads: u32,
     pos: u32,
     m_tokens: u32,
+    seq_off: u32 = 0,
 ) -> Result<StepSchedule, GpuPlanError> {
     if m_tokens == 0u32 || m_tokens > ADRENO_MAX_TOKENS {
         return .Err(GpuPlanError.InvalidBatch { m: m_tokens, limit: ADRENO_MAX_TOKENS })
@@ -244,7 +245,7 @@ priv fn plan_step_schedule(
                 }
                 dispatches.push(GpuDispatch {
                     pc: pc.to_u32(),
-                    pipe: GpuPipeKind.AttnPrep,
+                    pipe: GpuPipeKind.AttnPrep { seq_off },
                     set1: Set1Kind.KvChunk { idx: kl.chunk_idx },
                     gx: n_heads + n_kv_heads,
                     gy: m_tokens,
@@ -265,7 +266,7 @@ priv fn plan_step_schedule(
                 }
                 dispatches.push(GpuDispatch {
                     pc: pc.to_u32(),
-                    pipe: GpuPipeKind.Attention,
+                    pipe: GpuPipeKind.Attention { seq_off },
                     set1: Set1Kind.KvChunk { idx: kl.chunk_idx },
                     gx: n_heads / bq,
                     gy: m_tokens,
@@ -283,7 +284,7 @@ priv fn plan_step_schedule(
                 let src0_s = if mode == 4u32 { 5u32 } else { 2u32 }
                 let src1_s = if mode == 4u32 { 2u32 } else { 3u32 }
                 let dst_s = if mode == 4u32 { 5u32 } else if mode == 1u32 { 2u32 } else { 1u32 }
-                let rmask = (1u32 << src0_s) | (if mode == 0u32 || mode == 4u32 { 1u32 << src1_s } else { 0u32 })
+                let rmask = (1u32 << src0_s) | (if mode is 0 | 4 | 5 { 1u32 << src1_s } else { 0u32 })
                 let wmask = 1u32 << dst_s
                 let s_bar = ((dirty_w & (rmask | wmask)) != 0u32) || ((dirty_r & wmask) != 0u32)
                 if s_bar {
@@ -296,7 +297,7 @@ priv fn plan_step_schedule(
                 let swi_n = if mode != 3u32 && (swi_tot & 3u32) == 0u32 { swi_tot >> 2u32 } else { swi_tot }
                 dispatches.push(GpuDispatch {
                     pc: pc.to_u32(),
-                    pipe: GpuPipeKind.SwiGlu,
+                    pipe: GpuPipeKind.SwiGlu { mode },
                     set1: Set1Kind.None,
                     gx: (swi_n + 255u32) / 256u32,
                     gy: 1u32,

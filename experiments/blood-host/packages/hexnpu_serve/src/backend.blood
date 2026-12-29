@@ -85,6 +85,8 @@ priv shareable service ChatDevices {
     fn open_gpu(path: str, opts: hexnpu_cdsp.CompileOptions) -> ResidentGpu fails { hexnpu_cdsp.NpuError }
     fn step_gpu(mut sess: hexnpu_gpu.AdrenoSession, input: [f32], mut output: [f32], pos: u32, rows: u32)
         fails { hexnpu_cdsp.NpuError }
+    fn wave_gpu(mut sess: hexnpu_gpu.AdrenoSession, input: [f32], bases: [u32], positions: [u32], mut output: [f32])
+        fails { hexnpu_cdsp.NpuError }
     fn close_gpu(move sess: hexnpu_gpu.AdrenoSession)
 }
 
@@ -136,6 +138,13 @@ priv layer LiveChatDevices: ChatDevices needs { std.sys.Fs, std.sys.Clock, std.t
     fn step_gpu(mut sess: hexnpu_gpu.AdrenoSession, input: [f32], mut output: [f32], pos: u32, rows: u32)
         fails { hexnpu_cdsp.NpuError } {
         let _ = hexnpu_gpu.adreno_session_step(mut sess, input, mut output, pos, rows) catch {
+            e => fail gpu_adreno_err_to_npu(e)
+        }
+    }
+
+    fn wave_gpu(mut sess: hexnpu_gpu.AdrenoSession, input: [f32], bases: [u32], positions: [u32], mut output: [f32])
+        fails { hexnpu_cdsp.NpuError } {
+        let _ = hexnpu_gpu.adreno_session_step_multi_seq(mut sess, input, mut output, bases, positions) catch {
             e => fail gpu_adreno_err_to_npu(e)
         }
     }
@@ -216,26 +225,32 @@ priv fn open_chat_engine(
         }
         log_gpu_fallback(last)
     }
-    opts.cc = 1
     let eng = ChatDevices.open_gpu(path, opts) catch { e => fail ChatOpenError { backend: .Gpu, cause: e } }
     (.Gpu(move eng), opts)
+}
+
+priv fn allocate_wave(mut rt: UnitCommon, limit: u64, dim: u64) {
+    let m = std.num.min(rt.max_cc.to_u64(), limit)
+    rt.wave_in = Vec.filled(m * dim, 0.0f32)
+    rt.wave_out = Vec.filled(m * dim, 0.0f32)
+    rt.wave_base = Vec.filled(m, 0u32)
+    rt.wave_pos = Vec.filled(m, 0u32)
 }
 
 priv fn install_chat_engine(mut rt: UnitCommon, mut dev: UnitDevice, move engine: ChatEngine, opts: hexnpu_cdsp.CompileOptions)
     needs { hexnpu_cdsp.Runtime, ChatDevices } fails { ChatOpenError } {
     rt.eagle3 = .None
     rt.backend = if engine is .Gpu(_) { .Gpu } else { .Npu }
-    rt.max_cc = if rt.backend == .Gpu { 1 } else { rt.scheduler.capacity().to_u16() }
+    rt.max_cc = rt.scheduler.capacity().to_u16()
+    if engine is .Gpu(eng) {
+        if eng.ring_kv { rt.max_cc = 1 }
+        if rt.max_cc > 1 { allocate_wave(mut rt, hexnpu_gpu.ADRENO_MAX_TOKENS.to_u64(), eng.sess.dim.to_u64()) }
+    }
     if engine is .Npu(eng) {
         // Step 2A has a single active chronological sequence per step.
         if eng.sess.has_conv { rt.max_cc = 1 }
         if rt.max_cc > 1 {
-            let m = std.num.min(rt.max_cc.to_u64(), hexnpu_cdsp.active_engine_max_cc_m(eng).to_u64())
-            let size = m * hexnpu_cdsp.active_engine_dim(eng)
-            rt.wave_in = Vec.filled(size, 0.0f32)
-            rt.wave_out = Vec.filled(size, 0.0f32)
-            rt.wave_base = Vec.filled(m, 0u32)
-            rt.wave_pos = Vec.filled(m, 0u32)
+            allocate_wave(mut rt, hexnpu_cdsp.active_engine_max_cc_m(eng).to_u64(), hexnpu_cdsp.active_engine_dim(eng))
         } else if !eng.sess.has_conv && rt.spec_mode == .Eagle3 && !rt.eagle3_path.is_empty() {
             let draft = hexnpu_cdsp.active_engine_load_eagle3(eng, rt.eagle3_path) catch { e => {
                 close_chat_engine(dev.slots, move engine)
@@ -250,9 +265,9 @@ priv fn install_chat_engine(mut rt: UnitCommon, mut dev: UnitDevice, move engine
 }
 
 priv fn prefill_gpu(
-    mut eng: ResidentGpu, ids: [u32], reuse: u64, mut hidden: [f32],
+    mut eng: ResidentGpu, ids: [u32], reuse: u64, base: u32, mut hidden: [f32],
 ) needs { std.sys.Fs, std.sys.Clock, ChatDevices } fails { hexnpu_cdsp.NpuError }
-    requires reuse < ids.len() && ids.len() <= eng.sess.max_seq {
+    requires reuse < ids.len() && base.to_u64() + ids.len() <= eng.sess.max_seq.to_u64() {
     let dim = eng.sess.dim.to_u64()
     let cap = std.num.min(32u64, ids.len() - reuse)
     let input = Vec.filled(cap * dim, 0.0f32)
@@ -264,7 +279,14 @@ priv fn prefill_gpu(
         for i in 0..rows {
             hexnpu_cdsp.compiled_vocab_read_emb(eng.vocab, ids[pos + i], mut input[i * dim..(i + 1) * dim])?
         }
-        ChatDevices.step_gpu(mut eng.sess, input[..rows * dim], mut output[..rows * dim], pos.to_u32(), rows.to_u32())?
+        if base == 0 {
+            ChatDevices.step_gpu(mut eng.sess, input[..rows * dim], mut output[..rows * dim], pos.to_u32(), rows.to_u32())?
+        } else {
+            let bases = [base; 32]
+            let positions = [0u32; 32]
+            for i in 0..rows { positions[i] = (pos + i).to_u32() }
+            ChatDevices.wave_gpu(mut eng.sess, input[..rows * dim], bases[..rows], positions[..rows], mut output[..rows * dim])?
+        }
         pos += rows
         if pos == ids.len() {
             for i in 0..dim { hidden[i] = output[(rows - 1) * dim + i] }

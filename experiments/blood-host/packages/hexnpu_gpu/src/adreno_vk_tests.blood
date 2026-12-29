@@ -63,6 +63,8 @@ priv struct AdrenoAttnPush {
     pub flags: u32,
     pub gate_off: u32,
     pub scale: f32,
+    pub seq_off: u32,
+    pub attn_softcap: f32,
 }
 
 priv fn generate_adreno_wgsl_abi() -> str {
@@ -129,5 +131,103 @@ pub fn test_adreno_session(dim: u32, max_seq: u32) -> AdrenoSession fails { Adre
     AdrenoSession {
         handle: 0, dim, max_seq, kv_type: 0, n_weight_chunks: 1, n_kv_chunks: 1,
         total_weight_bytes: 0, total_kv_bytes: 0, lease: gpu.LeaseTracker.new(1, 16, 8, 64), ring, step_count: 0,
+    }
+}
+
+test "Adreno rejects invalid row tables and short input or output before a step" {
+    provide { AdrenoVkShim } {
+        let sess = test_adreno_session(64, 128)?
+        defer adreno_session_close(move sess)
+        let input = [0.0f32; 128]
+        let output = [0.0f32; 128]
+        let err = AdrenoError.StepFailed(-1)
+        assert (try adreno_session_step_multi_seq(mut sess, input, mut output, [], [])) == .Err(err)
+        assert (try adreno_session_step_multi_seq(mut sess, input, mut output, [0, 64], [1])) == .Err(err)
+        assert (try adreno_session_step_multi_seq(mut sess, input[..127], mut output, [0, 64], [1, 2])) == .Err(err)
+        assert (try adreno_session_step_multi_seq(mut sess, input, mut output[..127], [0, 64], [1, 2])) == .Err(err)
+        assert sess.step_count == 0
+    }
+}
+
+pub fn test_has_adreno() -> bool needs { AdrenoVkShim } {
+    let name = [0u8; 256]
+    let heap = [0u64; 1]
+    let props = [0u32; 8]
+    AdrenoVkShim.probe(mut name, 256, mut heap, mut props) == 0 &&
+        props[2] == 64 && bytes_to_ascii_str(name, props[7].to_u64()).contains("Adreno")
+}
+
+test "Adreno Vulkan runs finite GeGLU and softcapped 256-wide attention in isolated KV slots" {
+    provide { AdrenoVkShim } {
+        if !test_has_adreno() { return }
+        let .Some(hdr) = hexnpu_ir.parse_hex2_header([0u8; 168]) else { assert false; return }
+        hdr.dim = 64
+        hdr.n_layers = 1
+        hdr.n_heads = 1
+        hdr.n_kv_heads = 1
+        hdr.head_dim = 256
+        hdr.ffn_dim = 256
+        let ext = gpu_ext_cfg_default(1)
+        ext.sliding_window[0] = 4
+        ext.attn_logit_softcap = 1.0
+        ext.sram_rope_freq_swa_off = 512
+        let sram = std.bytes.Bytes.new()
+        sram.resize(512, 0)
+        sram.push_u32_le(std.f32.to_bits(1.57079633f32))
+        sram.resize(1024, 0)
+
+        for kv in [GPU_KV_Q8_0, GPU_KV_Q4_0, GPU_KV_FP16] {
+            // A deliberately odd activation width exercises the scalar shader path.
+            let ops: Vec<hexnpu_ir.NpuOp> = [
+                .SwiGlu { layer: 0, flags: hexnpu_ir.HEX2_SWIGLU_GEGLU, n: if kv == GPU_KV_FP16 { 255 } else { 256 }, k: 0 },
+                .Attention { layer: 0, flags: hexnpu_ir.HEX2_ATT_NEOX | hexnpu_ir.HEX2_ATT_SWA | hexnpu_ir.HEX2_ATT_SCALE_EMBD,
+                    n: 256, k: 256, q_norm_off: 0, k_norm_off: 0 },
+                .Halt { layer: 0 },
+            ]
+            let sess = adreno_session_open(hdr, ops, sram, -1, 0, 0, 8, kv, ext)?
+            defer adreno_session_close(move sess)
+            let input = [0.0f32; 192]
+            let output = [0.0f32; 192]
+            let q = Vec.filled(768, 0.0f32)
+            let k = Vec.filled(768, 0.0f32)
+            let v = Vec.filled(768, 2.0f32)
+            let out = Vec.filled(768, 0.0f32)
+            let xs = [-1.0e10f32, -100.0, -10.0, -1.0, 0.0, 1.0, 10.0, 100.0]
+            let ys = [0.0f32, 0.0, 0.0, -0.158808, 0.0, 0.841192, 10.0, 100.0]
+            for i in 0..xs.len() { q[32 + i] = xs[i]; k[32 + i] = 1.0 }
+            k[0] = 8.0
+            assert AdrenoVkShim.write_slot(sess.handle, hexnpu_ir.HEX2_SLOT_Q.to_u32(), q, 256) == 0
+            assert AdrenoVkShim.write_slot(sess.handle, hexnpu_ir.HEX2_SLOT_K.to_u32(), k, 256) == 0
+            assert AdrenoVkShim.write_slot(sess.handle, hexnpu_ir.HEX2_SLOT_V.to_u32(), v, 256) == 0
+            let _ = adreno_session_step(mut sess, input, mut output, 0, 1)?
+            assert AdrenoVkShim.read_slot(sess.handle, hexnpu_ir.HEX2_SLOT_XNORM.to_u32(), mut out, 256) == 0
+            for i in 0..xs.len() {
+                assert std.f32.is_finite(out[32 + i]) && std.f32.abs(out[32 + i] - ys[i]) < 0.0001
+                q[32 + i] = 0.0
+                k[32 + i] = 0.0
+            }
+
+            // Decode at base 0 and prefill two rows at base 4. A quarter turn
+            // gives scores [0, 8 / sqrt(64)] before softcapping in each sequence.
+            let values = [6.0f32, 4.0, 12.0]
+            for i in 0..3u64 {
+                q[i * 256] = 1.0
+                k[i * 256] = 8.0
+                for j in 0..256u64 { v[i * 256 + j] = values[i] }
+            }
+            assert AdrenoVkShim.write_slot(sess.handle, hexnpu_ir.HEX2_SLOT_Q.to_u32(), q, 768) == 0
+            assert AdrenoVkShim.write_slot(sess.handle, hexnpu_ir.HEX2_SLOT_K.to_u32(), k, 768) == 0
+            assert AdrenoVkShim.write_slot(sess.handle, hexnpu_ir.HEX2_SLOT_V.to_u32(), v, 768) == 0
+            let metrics = adreno_session_step_multi_seq(mut sess, input, mut output, [0, 4, 4], [1, 0, 1])?
+            assert metrics.m_tokens == 3 && metrics.pos0 == 1 && sess.step_count == 2
+            assert AdrenoVkShim.read_slot(sess.handle, hexnpu_ir.HEX2_SLOT_OUT.to_u32(), mut out, 768) == 0
+            let p = 1.0f32 / (1.0f32 + std.f32.exp(-std.f32.tanh(1.0f32)))
+            let want = [2.0f32 + 4.0 * p, 4.0, 4.0 + 8.0 * p]
+            for i in 0..out.len() { assert std.f32.abs(out[i] - want[i / 256]) < 0.002 }
+            for (base, pos) in [(4u32, 4u32), (std.u32.MAX, 1), (1, std.u32.MAX)] {
+                assert (try adreno_session_step_multi_seq(mut sess, input, mut output, [0, base], [0, pos])) is .Err(.StepFailed(-5))
+            }
+            assert sess.step_count == 2
+        }
     }
 }

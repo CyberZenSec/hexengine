@@ -200,6 +200,21 @@ priv fn check_step_ops(m: IrCheckModel) -> bool {
     verify_npu_ir(ops, snapdragon_x2_elite_caps(), [65536], 4096, 256, 256, hd, ext).is_ok()
 }
 
+test "Adreno verifies Gemma attention, local RoPE and GeGLU with 256-wide heads" {
+    let ext = hex2_ext_hdr_empty()
+    ext.sliding_window = 4096
+    ext.sram_rope_freq_swa_off = 512
+    for mode in [HEX2_ATT_SCALE_EMBD, HEX2_ATT_QK_NORM] {
+        let ops: Vec<NpuOp> = [
+            .Attention { layer: 0, flags: HEX2_ATT_NEOX | HEX2_ATT_SWA | mode, n: 512, k: 256,
+                q_norm_off: 1024, k_norm_off: 2048 },
+            .SwiGlu { layer: 0, flags: HEX2_SWIGLU_GEGLU, n: 1024, k: 0 },
+            .Halt { layer: 0 },
+        ]
+        assert verify_npu_ir_for(.AdrenoGpu, ops, snapdragon_x2_elite_caps(), [], 3072, 256, 1024, 256, ext).is_ok()
+    }
+}
+
 test "SWA frequencies use only the rotated part of each head" {
     let caps = snapdragon_x2_elite_caps()
     let ext = hex2_ext_hdr_empty()

@@ -124,9 +124,9 @@ priv fn open_chat_engine(
     } else { 0u64 }
     let choice = choose_optimal_backend(rt.requested, bytes, opts.ctx_len, BackendHints {})
     if choice.recommended_kv_q4 && opts.recipe_mode == .Auto && !opts.kv_explicit { opts.kv_fmt = .Q4_0 }
-    let hybrid = hexnpu_ir.classify_arch_family(arch) == .HybridLfm2
-    if hybrid && rt.requested == .Gpu { fail ChatOpenError { backend: .Gpu, cause: .GgufFailed(-37) } }
-    if choice.backend == .Npu || hybrid {
+    let npu_only = hexnpu_ir.npu_only_arch(arch)
+    if npu_only && rt.requested == .Gpu { fail ChatOpenError { backend: .Gpu, cause: .GgufFailed(-37) } }
+    if choice.backend == .Npu || npu_only {
         // On model switches keep the existing CDSP context step-down. A
         // missing driver or catalog cannot be fixed by shrinking KV.
         let base = opts.ctx_len
@@ -145,7 +145,7 @@ priv fn open_chat_engine(
                 }
             }
         }
-        if hybrid || !retry_on_gpu(rt.requested, choice.backend, last) { fail ChatOpenError { backend: .Npu, cause: last } }
+        if npu_only || !retry_on_gpu(rt.requested, choice.backend, last) { fail ChatOpenError { backend: .Npu, cause: last } }
         log_gpu_fallback(last)
     }
     opts.cc = 1

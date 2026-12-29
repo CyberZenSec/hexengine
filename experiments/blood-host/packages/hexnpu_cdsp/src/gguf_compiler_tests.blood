@@ -381,7 +381,7 @@ test "dense GGUF routes runnable families and rejects unsupported operations on 
     }
     for arch in ["gemma2", "gemma3", "command-r"] {
         let bytes = dense_arch_fixture(arch, 2)
-        assert (try plan_dense_gguf(bytes, caps, dense_loop_options())) is .Err(NpuError.GgufFailed(-37))
+        assert (try plan_dense_gguf(bytes, caps, dense_loop_options())).is_err()
         let tensors: Map<str, GgufTensorLoc> = Map.new()
         gguf_index_shard_bytes(0, bytes, mut tensors)?
         assert (try parse_dense_gguf_meta(bytes, tensors, false)) is .Err(NpuError.GgufFailed(-37))
@@ -505,36 +505,68 @@ test "shard index rejects duplicate tensors and truncated payloads" {
     assert (try gguf_index_shard_bytes(0, bytes.view_of()[..bytes.len() - 1], mut empty)).is_err()
 }
 
-priv fn lfm_fixture(taps: u32, elem_type: u32, mixed: bool = false) -> std.bytes.Bytes {
+priv fn lfm_fixture(taps: u32, elem_type: u32, mixed: bool = false, lfm3: bool = false, posts: u32 = 2, causal: bool = true) -> std.bytes.Bytes {
     let w = std.bytes.Bytes.new()
     let data = std.bytes.Bytes.new()
     w.push_str("GGUF")
     w.push_u32_le(3)
     let layers = if mixed { 3u32 } else { 2u32 }
-    w.push_u64_le(if mixed { 32u64 } else { 21u64 })
-    w.push_u64_le(8)
+    let arch = if lfm3 { "lfm3" } else { "lfm2" }
+    let extra = if lfm3 { layers.to_u64() * (posts.to_u64() + 1) } else { 0u64 }
+    w.push_u64_le((if mixed { 32u64 } else { 21u64 }) + extra)
+    w.push_u64_le(if lfm3 { 13u64 } else { 8u64 })
     moe_test_string(mut w, "general.architecture")
     w.push_u32_le(8)
-    moe_test_string(mut w, "lfm2")
+    moe_test_string(mut w, arch)
     for (key, value) in [("block_count", layers), ("embedding_length", 256u32),
         ("attention.head_count", 4u32), ("feed_forward_length", 512u32), ("shortconv.l_cache", taps)] {
-        moe_test_string(mut w, "lfm2.$key")
+        moe_test_string(mut w, "$arch.$key")
         w.push_u32_le(4)
         w.push_u32_le(value)
     }
-    moe_test_string(mut w, "lfm2.attention.head_count_kv")
+    moe_test_string(mut w, "$arch.attention.head_count_kv")
     w.push_u32_le(9)
     w.push_u32_le(elem_type)
     w.push_u64_le(layers.to_u64())
     w.push_u32_le(0)
     w.push_u32_le(2)
     if mixed { w.push_u32_le(4) }
-    moe_test_string(mut w, "tokenizer.chat_templates")
-    w.push_u32_le(9)
-    w.push_u32_le(8)
-    w.push_u64_le(2)
-    moe_test_string(mut w, "chat")
-    moe_test_string(mut w, "systemone")
+    if lfm3 {
+        moe_test_string(mut w, "lfm3.attention.causal")
+        w.push_u32_le(7)
+        w.push_byte(if causal { 1 } else { 0 })
+        moe_test_string(mut w, "lfm3.attention.sliding_window")
+        w.push_u32_le(4)
+        w.push_u32_le(256)
+        moe_test_string(mut w, "lfm3.attention.sliding_window_pattern")
+        w.push_u32_le(9)
+        w.push_u32_le(7)
+        w.push_u64_le(layers.to_u64())
+        w.push_bytes([0u8, 1])
+        if mixed { w.push_byte(0) }
+        for (key, val) in [("rope.freq_base", 1000000.0f32), ("rope.freq_base_swa", 10000.0f32), ("post_norm_eps", 0.001f32)] {
+            moe_test_string(mut w, "lfm3.$key")
+            w.push_u32_le(6)
+            w.push_u32_le(std.f32.to_bits(val))
+        }
+        moe_test_tensor(mut w, mut data, "rope_freqs", [32], 0, 0)
+        for i in 0..32u64 {
+            let freq = if i < 16 { 1.0f32 } else { 1.0e30f32 }
+            put_u32_le(mut data.slice_mut(0, 128), 4 * i, std.f32.to_bits(freq))
+        }
+        for l in 0..layers.to_u64() {
+            if l != 0 { moe_test_tensor(mut w, mut data, "blk.$l.attn_gate", [256, 4], 2, 1) }
+            if posts > 0 { moe_test_tensor(mut w, mut data, "blk.$l.post_attention_norm", [256], 0, 0) }
+            if posts > 1 { moe_test_tensor(mut w, mut data, "blk.$l.post_ffw_norm", [256], 0, 0) }
+        }
+    } else {
+        moe_test_string(mut w, "tokenizer.chat_templates")
+        w.push_u32_le(9)
+        w.push_u32_le(8)
+        w.push_u64_le(2)
+        moe_test_string(mut w, "chat")
+        moe_test_string(mut w, "systemone")
+    }
     moe_test_tensor(mut w, mut data, "token_embd", [256, 64], 14, 0)
     moe_test_tensor(mut w, mut data, "token_embd_norm", [256], 0, 0)
     for l in 0..layers.to_u64() {
@@ -609,11 +641,174 @@ test "LFM2 attention instructions use each positive KV width within the maximum 
     assert widths == [128u32, 256]
 }
 
-test "LFM2 tuned recipe uses portable weights on small VTCM targets" {
+test "NPU-only tuned recipes use portable weights on small VTCM targets" {
     let base = CompileOptions { recipe_mode: .Tuned, ..dense_loop_options() }
-    let tuned = base.for_arch("lfm2")
-    let profile = hexnpu_ir.snapdragon_x2_elite_profile()
-    assert compile_opts_effective_policy(profile_options(tuned, profile)).use_hmx
-    profile.caps.vtcm_bytes = 4194304
-    assert !compile_opts_effective_policy(profile_options(tuned, profile)).use_hmx
+    for arch in ["lfm2", "lfm3", "gemma2", "gemma3"] {
+        let tuned = base.for_arch(arch)
+        let profile = hexnpu_ir.snapdragon_x2_elite_profile()
+        assert compile_opts_effective_policy(profile_options(tuned, profile)).use_hmx
+        profile.caps.vtcm_bytes = 4194304
+        assert !compile_opts_effective_policy(profile_options(tuned, profile)).use_hmx
+    }
+}
+
+test "native decision detection accepts protocol and Liquid family tags" {
+    for (key, value) in [("decision.protocol", "systemone"), ("lfm2.decision.type", "lfm2-d1"),
+        ("lfm3.decision.type", "lfm3-d1"), ("lfm3.decision.type", "lfm3-d1-omni")] {
+        let w = std.bytes.Bytes.new()
+        w.push_str("GGUF")
+        w.push_u32_le(3)
+        w.push_u64_le(0)
+        w.push_u64_le(1)
+        moe_test_string(mut w, key)
+        w.push_u32_le(8)
+        moe_test_string(mut w, value)
+        assert gguf_native_decision(w)
+    }
+}
+
+test "LFM3 rejects non-causal attention" {
+    let bytes = lfm_fixture(7, 4, true, true, 2, false)
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    assert (try plan_dense_gguf(bytes, caps, dense_loop_options())) is .Err(NpuError.GgufFailed(-37))
+}
+
+test "LFM3 compiles causal, local and ShortConv layers with padded gates and optional paired norms" {
+    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+    let opts = CompileOptions { ctx_len: 512, req_cpu_r: 256, cpu_r_explicit: true, ..dense_loop_options() }
+    let bytes = lfm_fixture(7, 4, true, true)
+    assert !gguf_native_decision(bytes)
+    assert gguf_windows(bytes, "lfm3", 3, 256)? == [0u32, 256, 0]
+    assert (try gguf_windows(bytes, "lfm3", 2, 256)).is_err()
+    let plan = plan_dense_gguf(bytes, caps, opts)?
+    let ext = plan.sram.ext
+    assert ext.shortconv_l_cache == 7 && ext.sliding_window == 256 && ext.sram_rope_freq_swa_off > 0
+    let global = std.f32.from_bits(read_u32_le(plan.sram.bytes, plan.sram.rope.to_u64() + 64))
+    let local = std.f32.from_bits(read_u32_le(plan.sram.bytes, ext.sram_rope_freq_swa_off.to_u64() + 64))
+    assert global > 0.0 && global < 1.1e-33 && std.f32.abs(local - 0.01) < 1.0e-6
+    let gates = 0u32
+    provide { std.tasks.PoolTasks } {
+        for job in plan.jobs {
+            if job.pad_rows == 0 { continue }
+            gates += 1
+            assert job.nrows == 32 && job.pad_rows == 28 && job.fmt == .Q4_0
+            let tile = Vec.filled(job.tile_bytes, 255u8)
+            pack_dense_job(job, bytes, mut tile)
+            for r in 0..32u64 { assert tile[1024 + 2 * r] == (if r < 4 { 1u8 } else { 0u8 }) }
+        }
+    }
+    assert gates == 2 && plan.hdr.pf_n_instructions > 0
+    for (off, n) in [(0u64, plan.hdr.n_instructions), (plan.hdr.n_instructions.to_u64() * 40, plan.hdr.pf_n_instructions)] {
+        let .Some(prog) = hexnpu_ir.parse_hex2_vm_insts(plan.manifest[off..], n) else { assert false; return }
+        let post = 0u32
+        let att = 0u32
+        for i in 0..prog.len() {
+            let ins = prog[i]
+            if ins.op == hexnpu_ir.HEX2_OP_ATTENTION {
+                att += 1
+                assert ((ins.flags & hexnpu_ir.HEX2_ATT_SWA) != 0) == (ins.layer == 1)
+                assert prog[i+1].flags == (hexnpu_ir.HEX2_SLOT_XNORM | (hexnpu_ir.HEX2_SLOT_Q << 4))
+                assert prog[i+1].n == 32 && prog[i+2].flags == hexnpu_ir.HEX2_SWIGLU_SIGMOID_MUL
+                assert prog[i+2].n == 4 && prog[i+2].k == 64
+            }
+            if ins.op == hexnpu_ir.HEX2_OP_CPU_ADD {
+                assert ins.flags == (hexnpu_ir.HEX2_SLOT_Q << 4) && prog[i+1].op == hexnpu_ir.HEX2_OP_RMSNORM
+            }
+            if ins.op == hexnpu_ir.HEX2_OP_RMSNORM && (ins.flags & hexnpu_ir.HEX2_NORM_ADD_TO_X) != 0 {
+                post += 1
+                assert ins.flags == (hexnpu_ir.HEX2_NORM_ADD_TO_X | hexnpu_ir.HEX2_NORM_POST_EPS | (hexnpu_ir.HEX2_SLOT_Q << 4))
+            }
+        }
+        assert post == 6 && att == 2
+    }
+    assert (try plan_dense_gguf(lfm_fixture(7, 4, true, true, 1), caps, opts)).is_err()
+    assert plan_dense_gguf(lfm_fixture(7, 4, true, true, 0), caps, opts)?.sram.layers[0].post_attn == 0
+}
+
+priv fn gemma_fixture(arch: str, period: u32 = 0, post: bool = true) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    let g3 = arch == "gemma3"
+    w.push_str("GGUF")
+    w.push_u32_le(3)
+    w.push_u64_le((if g3 { 14u64 } else { 12u64 }) + (if post { 1u64 } else { 0u64 }))
+    w.push_u64_le(if period > 0 { 12u64 } else { 11u64 })
+    moe_test_string(mut w, "general.architecture")
+    w.push_u32_le(8)
+    moe_test_string(mut w, arch)
+    for (key, val) in [("block_count", 1u32), ("embedding_length", 256), ("feed_forward_length", 512),
+        ("attention.head_count", 2), ("attention.head_count_kv", 1), ("attention.key_length", 256),
+        ("attention.sliding_window", 64), ("attention.sliding_window_pattern", period)] {
+        if val == 0 { continue }
+        moe_test_string(mut w, "$arch.$key")
+        w.push_u32_le(4)
+        w.push_u32_le(val)
+    }
+    for (key, val) in [("attn_logit_softcapping", if g3 { 0.0f32 } else { 50.0f32 }),
+        ("final_logit_softcapping", 2.0f32), ("rope.freq_base_swa", 10000.0f32)] {
+        moe_test_string(mut w, "$arch.$key")
+        w.push_u32_le(6)
+        w.push_u32_le(std.f32.to_bits(val))
+    }
+    moe_test_tensor(mut w, mut data, "token_embd", [256, 64], 0, 0)
+    put_u32_le(mut data.slice_mut(0, 4), 0, std.f32.to_bits(1.0f32))
+    moe_test_tensor(mut w, mut data, "output_norm", [256], 0, 0)
+    for role in ["attn_norm", "ffn_norm", "post_attention_norm", "post_ffw_norm", "attn_q_norm", "attn_k_norm"] {
+        if !post && role == "post_ffw_norm" { continue }
+        if !g3 && role is "attn_q_norm" | "attn_k_norm" { continue }
+        moe_test_tensor(mut w, mut data, "blk.0.$role", [256], 0, 0)
+    }
+    for role in ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"] {
+        let k = if role is "attn_output" | "ffn_down" { 512u64 } else { 256u64 }
+        let n = if role is "attn_q" | "ffn_gate" | "ffn_up" { 512u64 } else { 256u64 }
+        moe_test_tensor(mut w, mut data, "blk.0.$role", [k, n], 2, 0)
+    }
+    w.resize(align_up_u64(w.len(), 32), 0)
+    w.push_bytes(data)
+    w
+}
+
+test "Gemma 2 and 3 compile 256-wide GQA, preserve GGUF norms and scale only the tied input" {
+    provide { std.sys.Host, CdspHw, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gemma_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "tiny.gguf")
+        let caps = hexnpu_ir.snapdragon_x2_elite_caps()
+        for arch in ["gemma2", "gemma3"] {
+            let g3 = arch == "gemma3"
+            let depth = if g3 { 62u64 } else { 46u64 }
+            assert (gguf_attention_flags(arch, depth, g3) & hexnpu_ir.HEX2_ATT_SCALE_EMBD) != 0
+            assert (gguf_attention_flags(arch, 26, g3) & hexnpu_ir.HEX2_ATT_SCALE_EMBD) == 0
+            let bytes = gemma_fixture(arch)
+            let mask = gguf_windows(bytes, arch, 6, 64)?
+            assert mask == (if g3 { [64u32, 64, 64, 64, 64, 0] } else { [64u32, 0, 64, 0, 64, 0] })
+            assert gguf_windows(gemma_fixture(arch, 3), arch, 3, 64)? == [64u32, 64, 0]
+            assert (try plan_dense_gguf(gemma_fixture(arch, 0, false), caps, dense_loop_options())).is_err()
+            let plan = plan_dense_gguf(bytes, caps, dense_loop_options())?
+            assert plan.hdr.head_dim == 256 && plan.hdr.n_instructions == 15 && plan.hdr.ext_off == 192
+            assert plan.sram.ext.attn_logit_softcap == (if g3 { 0.0f32 } else { 50.0f32 })
+            assert (plan.sram.ext.sram_rope_freq_swa_off != 0) == g3
+            assert read_u32_le(plan.sram.bytes, plan.sram.layers[0].post_ffn.to_u64()) == 0
+            let .Some(ins) = hexnpu_ir.parse_hex2_vm_insts(plan.manifest, 15) else { assert false; return }
+            assert ins[4].n == 512 && ins[4].k == 256 && (ins[4].flags & hexnpu_ir.HEX2_ATT_SWA) != 0
+            assert ((ins[4].flags & hexnpu_ir.HEX2_ATT_QK_NORM) != 0) == g3
+            assert ins[10].flags == hexnpu_ir.HEX2_SWIGLU_GEGLU
+            std.sys.Fs.write(path, bytes.into_vec())?
+            let cs = costream_load_gguf_mmap(path, 1, 256, 512, 256)?
+            assert cs.shared.geglu && std.f32.abs(gated_mul(cs.shared.geglu, -1.0, 2.0) + 0.317616) < 1.0e-5
+            let ar = gguf_archive_open(path)?
+            let vocab = dense_vocab(plan, move ar, [], [])
+            defer compiled_vocab_close(move vocab)
+            let row = Vec.filled<f32>(256, 0.0)
+            compiled_vocab_read_emb(vocab, 0, mut row)?
+            assert row[0] == 16.0 && plan.emb.file_off == plan.output.file_off
+            row[0] = 1.0
+            let sk = compiled_vocab_build_sketch(vocab, 64)
+            let scores = compiled_vocab_score_tokens(vocab, sk, row, [0, 1])?
+            let all = compiled_vocab_all_logits(vocab, sk, row)
+            assert scores == [2.0f32 * std.f32.tanh(0.5f32), 0.0f32] && scores[0] == all[0]
+            let n = compiled_vocab_sketch_topk(vocab, mut sk, row)
+            assert n > 0 && sk.top_pairs[0].id == 0 && sk.top_pairs[0].logit == scores[0]
+        }
+    }
 }

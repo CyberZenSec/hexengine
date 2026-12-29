@@ -71,11 +71,14 @@ test "dense recipes and model fit report missing backend operations" {
         let r = resolve_model_recipe(name, 4096, 1, .Tuned)
         assert r.runnable_chat && r.name == preset && r.quant_policy == quant_policy_from_preset(.HmxA1)
     }
-    for name in ["gemma2", "gemma3", "command-r"] {
-        let report = evaluate_model_fit(fit_input(name))
-        assert report.verdict == .UnsupportedArch && !is_supported_dense_arch(name)
-        assert report.reason.contains(if name == "command-r" { "parallel residual" } else { "GeGLU" })
+    for name in ["lfm3", "gemma2", "gemma3"] {
+        assert evaluate_model_fit(fit_input(name)).verdict == .FitsNpu && npu_only_arch(name)
+        assert resolve_model_recipe(name, 4096, 1, .Tuned).name == "$name-tuned"
     }
+    let report = evaluate_model_fit(fit_input("command-r"))
+    assert report.verdict == .UnsupportedArch && !is_supported_dense_arch("command-r")
+    assert report.reason.contains("parallel residual")
+    assert describe_bcaps(block_contract_for_arch("lfm3").required_caps).contains("attention gate")
 }
 
 test "GGML bridge preserves source geometry and limits two-bit policies to low-bit inputs" {
@@ -107,19 +110,17 @@ impl verify.Named<u16> for LoaderModel {
 priv fn check_backend_case(i: u16, mutant: bool) -> bool {
     let families: Vec<ArchFamily> = [
         .DenseLlama, .DenseQwen2, .DenseQwen3, .DenseMistral, .DensePhi,
-        .DenseGemma2, .DenseGemma3, .DenseCommandR, .CohereAsr, .Unsupported,
+        .HybridLfm2, .HybridLfm3, .DenseGemma2, .DenseGemma3, .DenseCommandR, .CohereAsr, .Unsupported,
     ]
     let c = families[(i / 2).to_u64()].block_contract()
     let npu = i % 2 == 0
     let accepted = c.supports_backend(npu) || (mutant && !npu && c.act == .GeGlu)
-    if c.family is .CohereAsr | .Unsupported { return !accepted }
-    if c.act == .GeGlu && ((c.required_caps & BCAP_GEGLU) == 0 || accepted) { return false }
-    if accepted {
-        if c.norm != .Rms || (c.required_caps & BCAP_PARALLEL_RES) != 0 { return false }
-        if npu && (c.required_caps & (BCAP_SWA_RING | BCAP_SANDWICH_NORM | BCAP_SOFTCAP)) != 0 { return false }
-    }
-    if c.family is .DenseLlama | .DenseQwen2 | .DenseQwen3 | .DenseMistral | .DensePhi { return accepted }
-    true
+    if c.family is .CohereAsr | .Unsupported | .DenseCommandR { return !accepted }
+    if c.act == .GeGlu && ((c.required_caps & BCAP_GEGLU) == 0 || accepted != npu) { return false }
+    if accepted && (c.norm != .Rms || (c.required_caps & BCAP_PARALLEL_RES) != 0) { return false }
+    if c.family == .HybridLfm3 && (c.required_caps & BCAP_ATTN_GATE) == 0 { return false }
+    if c.family is .HybridLfm2 | .HybridLfm3 { return accepted == npu }
+    accepted || (!npu && c.act == .GeGlu)
 }
 
 priv fn check_shard_case(count: u16, mutant: bool) -> bool {
@@ -150,7 +151,7 @@ impl verify.Model<u16, u16> for LoaderModel {
     fn init(_m: LoaderModel, mut out: Vec<u16>) { out.push(0) }
     fn actions(m: LoaderModel, s: u16, mut out: Vec<u16>) {
         if s != 0 { return }
-        let limit: u16 = if m.split { 34 } else { 20 }
+        let limit: u16 = if m.split { 34 } else { 24 }
         for i in 0..limit { out.push(i) }
     }
     fn step(_m: LoaderModel, _s: u16, a: u16) -> Option<u16> { .Some(a + 1) }

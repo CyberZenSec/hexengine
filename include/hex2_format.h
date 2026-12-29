@@ -131,7 +131,8 @@ typedef enum {
 #define HEX2_SWIGLU_SILU    1U /* SiLU(Q) -> Q (in-place, Conformer FF) */
 #define HEX2_SWIGLU_RELU        2U /* ReLU(Q) -> XNORM (ASR decoder FFN) */
 #define HEX2_SWIGLU_GLU         3U /* Q[0..D) * sigmoid(Q[D..2D)) -> XNORM (Conformer conv) */
-#define HEX2_SWIGLU_SIGMOID_MUL 4U /* OUT[0..n) *= sigmoid(Q[0..n)) (gated attention) */
+#define HEX2_SWIGLU_SIGMOID_MUL 4U /* OUT *= sigmoid(Q), k elements per gate (0 = elementwise) */
+#define HEX2_SWIGLU_GEGLU       5U /* GELU_tanh(Q) * K -> XNORM */
 
 /* CONV_DW flags */
 #define HEX2_CONV_SILU      (1U << 0)  /* apply SiLU after depthwise conv + folded BN */
@@ -170,6 +171,7 @@ typedef enum {
 #define HEX2_ATT_NO_ROPE    (1U << 2)  /* skip RoPE (ASR decoder with additive sinusoidal/learned pos emb) */
 #define HEX2_ATT_SWA        (1U << 3)  /* sliding-window causal attention (window = ext_hdr.sliding_window) */
 #define HEX2_ATT_BIDIR      (1U << 4)  /* bidirectional encoder self-attention (no causal mask, no KV cache) */
+#define HEX2_ATT_SCALE_EMBD (1U << 5)  /* scale Q by 1/sqrt(dim/n_heads) for Gemma 2/3 27B */
 
 /* VTCM / DDR activation slot IDs (FP32, [M x width]) */
 #define HEX2_SLOT_X         0U /* residual stream, width dim */

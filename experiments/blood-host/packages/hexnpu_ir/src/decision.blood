@@ -53,7 +53,7 @@ pub struct DecisionContract {
 }
 
 pub fn resolve_decision_contract(arch: str, is_native_decision: bool) -> DecisionContract {
-    let dialect = if is_native_decision || arch == "lfm3" { PromptDialect.NativeSystemOne }
+    let dialect = if is_native_decision { PromptDialect.NativeSystemOne }
         else if arch.is_empty() || arch == "raw" { PromptDialect.RawCompletion }
         else { PromptDialect.ChatStructured }
     DecisionContract {

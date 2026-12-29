@@ -116,6 +116,7 @@ pub const HEX2_SWIGLU_SILU: u16 = 1u16
 pub const HEX2_SWIGLU_RELU: u16 = 2u16
 pub const HEX2_SWIGLU_GLU: u16 = 3u16
 pub const HEX2_SWIGLU_SIGMOID_MUL: u16 = 4u16
+pub const HEX2_SWIGLU_GEGLU: u16 = 5u16
 pub const HEX2_CONV_SILU: u16 = 1u16
 pub const HEX2_XATTN_WRITE_KV: u16 = 1u16
 pub const HEX2_ATT_NEOX: u16 = 1u16
@@ -123,6 +124,7 @@ pub const HEX2_ATT_QK_NORM: u16 = 2u16
 pub const HEX2_ATT_NO_ROPE: u16 = 4u16
 pub const HEX2_ATT_SWA: u16 = 8u16
 pub const HEX2_ATT_BIDIR: u16 = 16u16 // 1 << 4
+pub const HEX2_ATT_SCALE_EMBD: u16 = 32u16
 
 // Sparse MoE flags & extended header constants (exact match to dsp/out/libhex2_skel.so)
 pub const HEX2_EXP_MOE_ROUTE: u16 = 256u16

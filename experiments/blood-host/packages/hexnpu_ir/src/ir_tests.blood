@@ -40,7 +40,9 @@ pub enum IrCheckAction {
 
 @derive(Copy, std.Eq, std.Show)
 priv enum IrCheckModel {
-    Clean, Vtcm, UnbalancedSync, Dma, Arena, UnknownFlag, BadSource, BadDest, InplaceExport, GpuMode,
+    Clean, Vtcm, UnbalancedSync, Dma, Arena, UnknownFlag, BadSource, BadDest, InplaceExport, PostSource,
+    StepValid, HeadSize, ScaleDim, KvWidth, SwaZero, SwaBidir, SwaOff, SwaAlign, NormRange, GateSource,
+    GateWidth, GateHead, GateRows, GateMode, PostInplace, PostAdd, PostMissing, PostCpu, PostTail, PostLayer, GeluWidth, GeluK,
     Hmx { target: IrTarget, fwht: bool },
     ConvGpu, ConvFlag, ConvZero, ConvWidth, ConvMismatch, ConvSmall, ConvLarge, ConvLayer, ConvDup,
     ConvAlign, ConvRange, ConvStage, ConvQ, ConvTaps, ConvGap,
@@ -63,10 +65,15 @@ impl verify.Model<IrCheckState, IrCheckAction> for IrCheckModel {
         if s.verified { return .None }
         let caps = snapdragon_x2_elite_caps()
         let arenas: Vec<u64> = [4194304u64, 4194304u64]
+        if m is .StepValid | .HeadSize | .ScaleDim | .KvWidth | .SwaZero | .SwaBidir | .SwaOff | .SwaAlign | .NormRange |
+            .GateSource | .GateWidth | .GateHead | .GateRows | .GateMode | .PostInplace | .PostAdd | .PostMissing |
+            .PostCpu | .PostTail | .PostLayer | .GeluWidth | .GeluK {
+            return .Some(IrCheckState { verified: true, accepted: check_step_ops(m) })
+        }
         let sram: u64 = if m == .Vtcm { 5500000 } else { 262144 }
         let norm = match m {
             .InplaceExport => HEX2_NORM_INPLACE
-            .GpuMode => HEX2_NORM_POST_EPS
+            .PostSource => HEX2_NORM_ADD_TO_X
             .UnknownFlag => 0x8000u16
             _ => 0u16
         }
@@ -86,7 +93,7 @@ impl verify.Model<IrCheckState, IrCheckAction> for IrCheckModel {
                 arena: if m == .Arena { 5 } else { 0 }, w_off: if m == .Dma { 4190000 } else { 4096 },
                 tile_bytes: if hmx { hex2_hmx_tile_bytes(HEX2_W4_HMX_N2X, 2048).to_u32() } else { 4096 }, aux0: 0, aux1: 0,
             },
-            .SwiGlu { layer: 0, flags: 0, n: 64 },
+            .SwiGlu { layer: 0, flags: 0, n: 64, k: 0 },
         ]
         if m != .UnbalancedSync { ops.push(.CpuAdd { layer: 0, flags: HEX2_SLOT_X << 4u16, n: 2048 }) }
         let dim = match m {
@@ -137,7 +144,9 @@ test "verify: typed NpuOp IR verifier proves valid programs + verify.breaks catc
     let cases: Vec<IrCheckModel> = [
         .ConvGpu, .ConvFlag, .ConvZero, .ConvWidth, .ConvMismatch, .ConvSmall, .ConvLarge, .ConvLayer,
         .ConvDup, .ConvAlign, .ConvRange, .ConvStage, .ConvQ, .ConvTaps, .ConvGap,
-        .Clean, .Vtcm, .UnbalancedSync, .Dma, .Arena, .UnknownFlag, .BadSource, .BadDest, .InplaceExport, .GpuMode,
+        .StepValid, .HeadSize, .ScaleDim, .KvWidth, .SwaZero, .SwaBidir, .SwaOff, .SwaAlign, .NormRange, .GateSource,
+        .GateWidth, .GateHead, .GateRows, .GateMode, .PostInplace, .PostAdd, .PostMissing, .PostCpu, .PostTail, .PostLayer, .GeluWidth, .GeluK,
+        .Clean, .Vtcm, .UnbalancedSync, .Dma, .Arena, .UnknownFlag, .BadSource, .BadDest, .InplaceExport, .PostSource,
     ]
     for target in [IrTarget.CdspV81, .CdspV79, .CdspV73, .AdrenoGpu] {
         for fwht in [false, true] { cases.push(.Hmx { target, fwht }) }
@@ -146,7 +155,7 @@ test "verify: typed NpuOp IR verifier proves valid programs + verify.breaks catc
         let name = std.text.show(m)
         let verdict = verify.spec<IrCheckModel, IrCheckState, IrCheckAction>(m)
             .try_explore(verify.ExploreOptions { name: name.clone() }).verdict
-        if m is .Clean | .Hmx { target: .CdspV81, .. } { verdict.assert_proved() }
+        if m is .Clean | .StepValid | .Hmx { target: .CdspV81, .. } { verdict.assert_proved() }
         else { verify.breaks(name, verdict, verify.BreakOptions { op: .Some("RunVerifier") }).assert_caught() }
     }
 
@@ -158,21 +167,50 @@ test "verify: typed NpuOp IR verifier proves valid programs + verify.breaks catc
     assert lowered.op == inst.op && lowered.layer == inst.layer && lowered.n == inst.n && lowered.k == inst.k && lowered.w_off == inst.w_off && lowered.arena == inst.arena
 }
 
-test "CDSP rejects each GPU-only mode with its opcode and original flags" {
+priv fn check_step_ops(m: IrCheckModel) -> bool {
+    let ext = hex2_ext_hdr_empty()
+    ext.sliding_window = if m == .SwaZero { 0 } else { 256 }
+    ext.sram_rope_freq_swa_off = if m == .SwaOff { 3900 } else if m == .SwaAlign { 1 } else { 128 }
+    let hd = if m == .HeadSize { 192u32 } else { 256u32 }
+    let scratch = HEX2_SLOT_Q << 4
     let ops: Vec<NpuOp> = [
-        .RmsNorm { layer: 0, flags: HEX2_NORM_ADD_TO_X, n: 128, gamma_off: 0, beta_off: 0 },
-        .RmsNorm { layer: 0, flags: HEX2_NORM_POST_EPS, n: 128, gamma_off: 0, beta_off: 0 },
-        .Attention { layer: 0, flags: HEX2_ATT_NEOX | HEX2_ATT_SWA, n: 128, k: 128, q_norm_off: 0, k_norm_off: 0 },
-        .SwiGlu { layer: 0, flags: HEX2_SWIGLU_SIGMOID_MUL, n: 256 },
+        .Attention { layer: 0, flags: HEX2_ATT_SWA | HEX2_ATT_QK_NORM | HEX2_ATT_SCALE_EMBD | (if m == .SwaBidir { HEX2_ATT_BIDIR } else { 0 }),
+            n: 512, k: if m == .KvWidth { 128 } else { 256 }, q_norm_off: 0, k_norm_off: if m == .NormRange { 4000 } else { 1024 } },
+        .MatMul { layer: 0, fmt: HEX2_W4G32_Q4_0, flags: scratch | (if m == .GateSource { HEX2_SLOT_X } else { HEX2_SLOT_XNORM }),
+            n: if m == .GateRows { 64 } else { 32 }, k: 256, arena: 0, w_off: 0, tile_bytes: 4608, aux0: 0, aux1: 0 },
+        .SwiGlu { layer: 0, flags: if m == .GateMode { 6 } else { HEX2_SWIGLU_SIGMOID_MUL },
+            n: if m == .GateWidth { 3 } else { 2 }, k: if m == .GateHead { 128 } else { 256 } },
+        .SwiGlu { layer: 0, flags: HEX2_SWIGLU_GEGLU, n: if m == .GeluWidth { 33 } else { 256 }, k: if m == .GeluK { 256 } else { 0 } },
     ]
-    let caps = snapdragon_x2_elite_caps()
-    for node in ops {
-        let ins = lower_npu_op(node)
-        let program: Vec<NpuOp> = [.SwiGlu { layer: 0, flags: HEX2_SWIGLU_SILU, n: 256 }, node]
-        assert verify_npu_ir_for(.AdrenoGpu, program, caps, [], 4096, 128, 256).is_ok()
-        let result = verify_npu_ir(program, caps, [], 4096, 128, 256)
-        assert result.err() == .Some(IrError.UnsupportedFlag { pc: 1, op: ins.op, flags: ins.flags })
+    if m == .PostCpu {
+        ops.push(.RmsNorm { layer: 0, flags: 0, n: 0, gamma_off: 0, beta_off: 0 })
+        ops.push(.CpuExport { layer: 0, flags: HEX2_SLOT_XNORM, n: 256 })
     }
+    if m != .PostMissing {
+        ops.push(.MatMul { layer: 0, fmt: HEX2_W4G32_Q4_0, flags: scratch | HEX2_SLOT_XNORM |
+            (if m == .PostAdd { HEX2_MM_ADD_TO_DST } else { 0 }), n: 256, k: 256, arena: 0,
+            w_off: 0, tile_bytes: 4608, aux0: 0, aux1: if m == .PostTail { 256 } else { 0 } })
+    }
+    if m == .PostCpu { ops.push(.CpuAdd { layer: 0, flags: 0, n: 256 }) }
+    ops.push(.RmsNorm { layer: if m == .PostLayer { 1 } else { 0 }, flags: scratch | HEX2_NORM_ADD_TO_X | HEX2_NORM_POST_EPS |
+        (if m == .PostInplace { HEX2_NORM_INPLACE } else { 0 }), n: 0, gamma_off: 0, beta_off: 0 })
+    if m == .ScaleDim {
+        return verify_npu_ir(ops[..1], snapdragon_x2_elite_caps(), [65536], 4096, 1, 256, hd, ext).is_ok()
+    }
+    verify_npu_ir(ops, snapdragon_x2_elite_caps(), [65536], 4096, 256, 256, hd, ext).is_ok()
+}
+
+test "SWA frequencies use only the rotated part of each head" {
+    let caps = snapdragon_x2_elite_caps()
+    let ext = hex2_ext_hdr_empty()
+    ext.sram_rope_freq_swa_off = 3840
+    assert verify_npu_ir([], caps, [], 4096, 256, 256, 256, ext, 128).is_ok()
+    assert verify_npu_ir([], caps, [], 4095, 256, 256, 256, ext, 128) is .Err(.SramOutOfBounds { .. })
+}
+
+test "head gates keep their broadcast width on the wire" {
+    let op = NpuOp.SwiGlu { layer: 2, flags: HEX2_SWIGLU_SIGMOID_MUL, n: 16, k: 128 }
+    assert lift_vm_inst(lower_npu_op(op)) == op
 }
 
 test "verify: P1-5 hardened verify_npu_ir rejects Raw op, OOB SRAM, unaligned K, and u64 DMA overflow" {

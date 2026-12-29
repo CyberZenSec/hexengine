@@ -1,6 +1,6 @@
 namespace hexnpu_cdsp
 
-// Preserve the dense estimator. For hybrid plans use the smaller VTCM
+// Preserve the dense estimator. For NPU-only plans use the smaller VTCM
 // layout on devices where QuRT can grant just one 4 MiB page.
 priv fn cdsp_chip_profile(gguf_path: str = "") -> hexnpu_ir.ChipProfile needs { std.sys.Fs, std.os.Libc } {
     let profile = hexnpu_ir.snapdragon_x2_elite_profile()
@@ -11,7 +11,7 @@ priv fn cdsp_chip_profile(gguf_path: str = "") -> hexnpu_ir.ChipProfile needs { 
     if !gguf_path.is_empty() && (sku is .Snapdragon8EliteV79 | .X1EliteV73) {
         if (try std.os.mmap_ro(gguf_path)) is .Ok(map) {
             defer close_readmap_quiet(move map)
-            if gguf.get_str(map.view_of(), "general.architecture") == .Some("lfm2") { profile.caps.vtcm_bytes = 4194304 }
+            if hexnpu_ir.npu_only_arch(gguf.get_str(map.view_of(), "general.architecture") ?? "") { profile.caps.vtcm_bytes = 4194304 }
         }
     }
     match sku {
@@ -566,7 +566,7 @@ priv fn vocabulary_logits(
     let gv = vocab.gguf_src.view_linear()
     if gv.len() > 0 {
         return gguf_vocab_logits(
-            gv[0].output_bytes(), gv[0].out_off, gv[0].out_wtype, gv[0].out_row_bytes, hidden, n,
+            gv[0].output_bytes(), gv[0].out_off, gv[0].out_wtype, gv[0].out_row_bytes, hidden, n, vocab.final_logit_softcap,
         )
     }
     let hv = vocab.hex2_src.view_linear()
@@ -610,8 +610,8 @@ pub fn compiled_vocab_score_tokens(
             n > (bytes.len() - gv[0].out_off) / gv[0].out_row_bytes { fail .StepFailed(-42) }
         let tmp = Vec.filled(dim, 0.0f32)
         for tid in token_ids {
-            rows.push(exact_row_logit_gguf_f32(bytes, gv[0].out_off, gv[0].out_wtype,
-                gv[0].out_row_bytes, hidden, dim, tid.to_u64(), mut tmp))
+            rows.push(cap_logit(exact_row_logit_gguf_f32(bytes, gv[0].out_off, gv[0].out_wtype,
+                gv[0].out_row_bytes, hidden, dim, tid.to_u64(), mut tmp), v.final_logit_softcap))
         }
         return rows
     }
@@ -628,7 +628,7 @@ pub fn compiled_vocab_score_tokens(
 }
 
 pub fn gguf_vocab_logits(
-    bytes: [u8], offset: u64, wtype: u32, stride: u64, hidden: [f32], n: u64,
+    bytes: [u8], offset: u64, wtype: u32, stride: u64, hidden: [f32], n: u64, cap: f32 = 0.0,
 ) -> Vec<f32> needs { std.tasks.Tasks } {
     let dim = hidden.len()
     let row_size = ggml_tensor_row_bytes(wtype, dim)
@@ -640,9 +640,9 @@ pub fn gguf_vocab_logits(
     std.tasks.par_for_chunks_mut(mut logits, chunk) { part, mut rows =>
         let tmp = Vec.filled(dim, 0.0f32)
         for j in 0..rows.len() {
-            rows[j] = exact_row_logit_gguf_f32(
+            rows[j] = cap_logit(exact_row_logit_gguf_f32(
                 bytes, offset, wtype, stride, hidden, dim, part * chunk + j, mut tmp,
-            )
+            ), cap)
         }
     }
     logits
@@ -1213,8 +1213,8 @@ pub fn run_live_npu_gguf(
         exact_lm_scratch_new(128u64, 32u64)
     }
 
-    // The default Llama prompt includes ID 128000, beyond the d1 vocabulary.
-    let text = if sess.has_conv && prompt_text_override.is_empty() { "The capital of France is" } else { prompt_text_override }
+    // Hybrid and Gemma models need their own token IDs for the default prompt.
+    let text = if (sess.has_conv || vocab.emb_scale != 1.0) && prompt_text_override.is_empty() { "The capital of France is" } else { prompt_text_override }
     let (prompt_buf, tokenizer) = prepare_gguf_prompt(
         gguf_path, prompt_override, text, vocab_size, spec_cfg,
     )

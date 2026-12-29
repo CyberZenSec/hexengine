@@ -212,9 +212,9 @@ priv fn auto_backend(mut opts: RunOptions) needs { std.sys.Fs, std.sys.Stdio } {
     let dec = choose_optimal_backend(.Auto, bytes, opts.ctx, hints)
     if dec.backend == .Gpu && !hints.is_safetensors_dir && bytes > 0 {
         let header = read_gguf_prefix(path, bytes) ?? std.bytes.Bytes.new()
-        if gguf.get_str(header, "general.architecture") == .Some("lfm2") {
+        if hexnpu_ir.npu_only_arch(gguf.get_str(header, "general.architecture") ?? "") {
             dec.backend = .Npu
-            dec.reason = "ShortConv requires Hexagon"
+            dec.reason = "Model requires Hexagon"
         }
     }
     write_line("[hexnpu] Auto-backend -> ${dec.backend} (${dec.reason}; size=$bytes B, ctx=${opts.ctx}, recommended_kv_q4=${dec.recommended_kv_q4})\n")
@@ -425,7 +425,7 @@ priv fn execute_run(
             .Ok(status) => return status
             .Err(err) => {
                 if opts.mode != .Generate || !retry_on_gpu(requested, opts.backend, err) ||
-                   hexnpu_cdsp.gguf_architecture(opts.model) == "lfm2" {
+                   hexnpu_ir.npu_only_arch(hexnpu_cdsp.gguf_architecture(opts.model)) {
                     return backend_error(err, false)
                 }
                 log_gpu_fallback(err)

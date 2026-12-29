@@ -320,7 +320,7 @@ pub fn tokenizer_from_gguf_bytes(gbytes: [u8]) -> BpeTokenizer fails { hexnpu_ir
     } else { TokModel.Gpt2Bpe }
     let add_space_prefix = gguf.get_bool(gbytes, "tokenizer.ggml.add_space_prefix") ?? (model == .SentencePiece)
     let lfm = gguf.get_str(gbytes, "tokenizer.ggml.pre") == .Some("lfm2")
-    let default_bos = arch == "llama" && !lfm
+    let default_bos = (arch == "llama" && !lfm) || arch is "gemma2" | "gemma3"
     let add_bos = gguf.get_bool(gbytes, "tokenizer.ggml.add_bos_token") ?? default_bos
 
     let .Some(tok_arr) = gguf.get_array_info(gbytes, "tokenizer.ggml.tokens") else {
@@ -863,6 +863,11 @@ pub fn tokenizer_encode_chat(tok: BpeTokenizer, msgs: [ChatMessage], add_gen_pro
     tokenizer_encode_chat_opts(tok, msgs, ChatEncodeOptions { add_gen_prompt, enable_thinking: true })
 }
 
+pub fn append_lfm3_thinking(tok: BpeTokenizer, enabled: bool, mut out: Vec<u32>) {
+    push_special_or_plain(tok, "<think>", mut out)
+    if !enabled { push_special_or_plain(tok, "</think>", mut out) }
+}
+
 pub fn tokenizer_encode_chat_opts(
     tok: BpeTokenizer, msgs: [ChatMessage], opts: ChatEncodeOptions,
 ) -> Vec<u32> {
@@ -906,7 +911,9 @@ pub fn tokenizer_encode_chat_opts(
             if add_gen_prompt {
                 push_special_or_plain(tok, "<|im_start|>", mut out)
                 chat_plain(tok, "assistant\n", mut out)
-                if !enable_thinking {
+                if tok.arch == "lfm3" {
+                    append_lfm3_thinking(tok, enable_thinking, mut out)
+                } else if !enable_thinking {
                     push_special_or_plain(tok, "<think>", mut out)
                     chat_plain(tok, "\n\n", mut out)
                     push_special_or_plain(tok, "</think>", mut out)
@@ -967,10 +974,16 @@ pub fn tokenizer_encode_chat_opts(
             }
         }
         .Gemma => {
-            for msg in msgs {
+            // Gemma has user and model turns. Include the decision instructions in the first user turn.
+            let merge = (tok.arch is "gemma2" | "gemma3") && msgs.len() >= 2 &&
+                msgs[0].role == "system" && msgs[1].role == "user"
+            for i in 0..msgs.len() {
+                if merge && i == 0 { continue }
+                let msg = msgs[i]
                 push_special_or_plain(tok, "<start_of_turn>", mut out)
                 let role = if msg.role == "assistant" { "model" } else { msg.role.clone() }
                 chat_plain(tok, "$role\n", mut out)
+                if merge && i == 1 { chat_plain(tok, "${msgs[0].content}\n\n", mut out) }
                 chat_plain(tok, msg.content, mut out)
                 push_special_or_plain(tok, "<end_of_turn>", mut out)
                 chat_plain(tok, "\n", mut out)

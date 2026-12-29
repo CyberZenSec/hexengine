@@ -72,8 +72,8 @@ priv fn hxmf_stat_expected_key(
     if spec.split_count > 1 { return .None }
     let .Some(arch) = gguf.get_str(bytes, "general.architecture") else { return .None }
     let sw = gguf_sliding_window(bytes, arch)
-    if sw > 0 && opts.ctx_len > sw { return .None }
-    let layout = if arch == "lfm2" {
+    if sw > 0 && opts.ctx_len > sw && (hexnpu_ir.block_contract_for_arch(arch).required_caps & hexnpu_ir.BCAP_SWA_RING) == 0 { return .None }
+    let layout = if arch is "lfm2" | "lfm3" {
         let .Ok(l) = try gguf_layer_layout(bytes, arch, gguf.get_u32(bytes, "$arch.block_count") ?? 0) else { return .None }
         l
     } else { LayerLayout {} }
@@ -174,7 +174,7 @@ priv fn hxmf_validate_cached_hdr(
     if hdr.magic != hexnpu_ir.HEX2_MAGIC || hdr.version != hexnpu_ir.HEX2_VERSION { return false }
     if hdr.dim == 0u32 || hdr.dim % 128u32 != 0u32 || hdr.ffn_dim == 0u32 || hdr.ffn_dim % 32u32 != 0u32 { return false }
     if hdr.vocab_size == 0u32 || hdr.n_layers == 0u32 || hdr.n_layers.to_u64() > hexnpu_ir.HEX2_MAX_LAYERS { return false }
-    if hdr.n_heads == 0u32 || hdr.n_kv_heads == 0u32 || hdr.head_dim == 0u32 { return false }
+    if hdr.n_heads == 0u32 || hdr.n_kv_heads == 0u32 || !(hdr.head_dim is 64 | 128 | 256) { return false }
     if hdr.max_seq != opts.ctx_len { return false }
     if hdr.runtime_flags != hexnpu_ir.kv_fmt_flag(opts.kv_fmt) { return false }
     true
@@ -185,7 +185,7 @@ priv fn hxmf_save_bundle(
     key: str,
     exp: hexnpu_ir.HxmfExpectedKey,
     sess: CdspSession,
-    hdr: hexnpu_ir.Hex2Header,
+    vocab: CompiledVocab,
     fit: hexnpu_ir.ModelFit,
     ir_proof: hexnpu_ir.IrProof,
     cpu_r: u32,
@@ -262,6 +262,7 @@ priv fn hxmf_save_bundle(
     let man = hexnpu_ir.HxmfV2Manifest {
         magic: hexnpu_ir.HXMF_V2_MAGIC,
         version: hexnpu_ir.HXMF_V2_VERSION,
+        emb_scale: vocab.emb_scale, final_logit_softcap: vocab.final_logit_softcap,
         src_path: exp.src_path.clone(),
         src_size: exp.src_size,
         src_mtime_ns: exp.src_mtime_ns,
@@ -299,7 +300,7 @@ priv fn hxmf_save_bundle(
         costream_bytes: cs_bytes,
         costream_checksum: cs_chk,
         oracle_verified: 0u32,
-        hdr_bytes: hexnpu_ir.encode_hex2_header(hdr),
+        hdr_bytes: hexnpu_ir.encode_hex2_header(vocab.hdr),
         payload_checksum: 0u64,
     }
     hexnpu_ir.hxmf_manifest_finalize(mut man)
@@ -387,8 +388,8 @@ priv fn hxmf_try_load_cached(
 
     // Reject stale single-pass images before opening the device. CPU slices
     // are stored by physical layer, including when the DSP visits them again.
-    let (physical, visits) = match (try dense_gguf_layout(vsrc.maps.view_linear()[0].view_of(), true)) {
-        .Ok((_, _, layers, schedule)) if schedule.len() == hdr.n_layers => (layers, schedule)
+    let (arch, contract, physical, visits) = match (try dense_gguf_layout(vsrc.maps.view_linear()[0].view_of(), true)) {
+        .Ok((a, c, layers, schedule)) if schedule.len() == hdr.n_layers => (a, c, layers, schedule)
         _ => {
             close_gguf_vocab_source(move vsrc)
             return .None
@@ -397,7 +398,7 @@ priv fn hxmf_try_load_cached(
 
     let layout = if man.n_conv_layers != 0 {
         let bytes = vsrc.maps.view_linear()[0].view_of()
-        match try gguf_layer_layout(bytes, "lfm2", physical) {
+        match try gguf_layer_layout(bytes, arch, physical) {
             .Ok(l) if l.n_conv_layers == man.n_conv_layers && l.shortconv_l_cache == man.shortconv_l_cache &&
                 hdr.ext_off == hexnpu_ir.HEX2_EXT_OFF_STD && hdr.n_layers == physical => l
             _ => {
@@ -564,6 +565,7 @@ priv fn hxmf_try_load_cached(
             close_gguf_vocab_source(move vsrc)
             return .None
         }
+        loaded_cs.shared.geglu = contract.act == .GeGlu
         loaded_cs
     } else {
         costream_empty()
@@ -594,6 +596,8 @@ priv fn hxmf_try_load_cached(
         vtcm_peak: man.vtcm_peak,
     }
     let vocab = compiled_vocab_with_source(hdr, [], [], move vsrc)
+    vocab.emb_scale = man.emb_scale
+    vocab.final_logit_softcap = man.final_logit_softcap
 
     let eff_qp = compile_opts_effective_policy(opts)
     .Some(LoadedGgufBundle {
@@ -678,7 +682,7 @@ pub fn load_or_compile_gguf_bundle(
 
     let (saved, sk_codec, sk_disk, sk_raw): (bool, u32, u64, u64) = match cache_info {
         .Some((cdir, key, exp)) => hxmf_save_bundle(
-            cdir, key, exp, sess, vocab.hdr, fit, ir_proof, cpu_r, pf_full, rope_neox,
+            cdir, key, exp, sess, vocab, fit, ir_proof, cpu_r, pf_full, rope_neox,
             mixed_tensors, mixed_saved_bytes, hmx_n2x_tensors, hmx_sc_tensors + hmx_c_tensors, hmx_saved_bytes, sk, cs,
         )
         .None => (false, 0u32, 0u64, 0u64)

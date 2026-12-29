@@ -296,9 +296,10 @@ static void apply_rope(float *x, uint32_t rope_dim, uint32_t pos, const float *i
 
 static int run_gqa_attn(const hex2_ref_vm_t *vm, hex2_kv_t kv, uint32_t n_heads, uint32_t n_kv, uint32_t hd,
                         const float *q_buf, float *out_buf, uint32_t M, uint32_t pos0, uint32_t kv_len,
-                        int causal, uint32_t swa_window) {
+                        int causal, uint32_t swa_window, uint32_t scale_dim) {
     const uint32_t q_dim = n_heads * hd, kv_dim = n_kv * hd, rep = n_heads / n_kv;
-    const float scale = 1.0f / sqrtf((float)hd);
+    if (!scale_dim) return -1;
+    const float scale = 1.0f / sqrtf((float)scale_dim);
     float *scores = (float *)malloc((size_t)kv_len * sizeof(float)), *tmp = (float *)malloc((size_t)hd * sizeof(float));
     if (!scores || !tmp) { free(scores); free(tmp); return -1; }
     for (uint32_t r = 0; r < M; ++r) {
@@ -312,7 +313,8 @@ static int run_gqa_attn(const hex2_ref_vm_t *vm, hex2_kv_t kv, uint32_t n_heads,
                 kv_load_head(kv.kq, kv.ks, vm->kv_fmt, t * kv_dim + kh * hd, hd, tmp);
                 float dot = 0.0f;
                 for (uint32_t d = 0; d < hd; ++d) dot += qh[d] * tmp[d];
-                scores[t - t_start] = dot * scale;
+                const float cap = causal ? vm->ext.attn_logit_softcap : 0.0f;
+                scores[t - t_start] = cap > 0.0f ? cap * tanhf(dot * scale / cap) : dot * scale;
             }
             softmax_inplace(scores, span);
             float *oh = out_buf + (size_t)r * q_dim + h * hd;
@@ -510,7 +512,11 @@ static int exec_program(hex2_ref_vm_t *vm, const uint8_t *prog, uint32_t n_inst,
             const int neox = (ins.flags & HEX2_ATT_NEOX) != 0U, qkn = (ins.flags & HEX2_ATT_QK_NORM) != 0U;
             const int no_rope = (ins.flags & HEX2_ATT_NO_ROPE) != 0U || hdr->rope_dim == 0U;
             const float *qn = qkn ? sram_f32(vm, ins.aux0, hd) : NULL, *kn = qkn ? sram_f32(vm, ins.aux1, hd) : NULL;
-            const float *rf = no_rope ? NULL : sram_f32(vm, hdr->sram_rope_freq_off, hdr->rope_dim / 2U);
+            const int windowed = (ins.flags & HEX2_ATT_SWA) != 0;
+            if (windowed && !vm->ext.sliding_window) return -1;
+            const uint32_t freq = windowed && vm->ext.sram_rope_freq_swa_off
+                ? vm->ext.sram_rope_freq_swa_off : hdr->sram_rope_freq_off;
+            const float *rf = no_rope ? NULL : sram_f32(vm, freq, hdr->rope_dim / 2U);
             if ((qkn && (!qn || !kn)) || (!no_rope && (!rf || hdr->rope_dim > hd || (hdr->rope_dim & 1U)))) return -1;
             for (uint32_t r = 0; r < M; ++r) {
                 float *qr = slots[HEX2_SLOT_Q] + (size_t)r * q_dim, *kr = slots[HEX2_SLOT_K] + (size_t)r * width;
@@ -524,9 +530,10 @@ static int exec_program(hex2_ref_vm_t *vm, const uint8_t *prog, uint32_t n_inst,
                 }
                 kv_store_row(vm->kv[ins.layer], vm->kv_fmt, pos0 + r, width, kr, slots[HEX2_SLOT_V] + (size_t)r * width);
             }
-            const uint32_t swa = ((ins.flags & HEX2_ATT_SWA) && vm->has_ext) ? vm->ext.sliding_window : 0U;
+            const uint32_t swa = windowed ? vm->ext.sliding_window : 0U;
+            const uint32_t scale_dim = (ins.flags & HEX2_ATT_SCALE_EMBD) ? hdr->dim / hdr->n_heads : hd;
             if (run_gqa_attn(vm, vm->kv[ins.layer], hdr->n_heads, n_kv, hd,
-                             slots[HEX2_SLOT_Q], slots[HEX2_SLOT_OUT], M, pos0, pos0 + M, 1, swa) != 0) return -1;
+                             slots[HEX2_SLOT_Q], slots[HEX2_SLOT_OUT], M, pos0, pos0 + M, 1, swa, scale_dim) != 0) return -1;
             slot_w[HEX2_SLOT_OUT] = q_dim;
         } else if (ins.op == HEX2_OP_SWIGLU) {
             const uint32_t mode = HEX2_SWIGLU_MODE(ins.flags), N = ins.n;
@@ -543,8 +550,18 @@ static int exec_program(hex2_ref_vm_t *vm, const uint8_t *prog, uint32_t n_inst,
                         slots[HEX2_SLOT_XNORM][(size_t)r * N + i] = q[(size_t)r * 2U * N + i] * sigmoid_f(q[(size_t)r * 2U * N + N + i]);
                 slot_w[HEX2_SLOT_XNORM] = N;
             } else if (mode == HEX2_SWIGLU_SIGMOID_MUL) {
-                for (size_t i = 0; i < (size_t)M * N; ++i) slots[HEX2_SLOT_OUT][i] *= sigmoid_f(q[i]);
-                slot_w[HEX2_SLOT_OUT] = N;
+                const uint32_t width = ins.k ? ins.k : 1U;
+                if (!N || slot_w[HEX2_SLOT_Q] < N || (uint64_t)N * width != slot_w[HEX2_SLOT_OUT]) return -1;
+                for (uint32_t r = 0; r < M; ++r) {
+                    for (uint32_t h = 0; h < N; ++h) {
+                        const float gate = sigmoid_f(q[(size_t)r * slot_w[HEX2_SLOT_Q] + h]);
+                        float *out = slots[HEX2_SLOT_OUT] + ((size_t)r * N + h) * width;
+                        for (uint32_t i = 0; i < width; ++i) out[i] *= gate;
+                    }
+                }
+            } else if (mode == HEX2_SWIGLU_GEGLU) {
+                for (size_t i = 0; i < (size_t)M * N; ++i) slots[HEX2_SLOT_XNORM][i] = gelu_f(q[i]) * k[i];
+                slot_w[HEX2_SLOT_XNORM] = N;
             } else {
                 for (size_t i = 0; i < (size_t)M * N; ++i) slots[HEX2_SLOT_XNORM][i] = silu_f(q[i]) * k[i];
                 slot_w[HEX2_SLOT_XNORM] = N;
@@ -589,7 +606,7 @@ static int exec_program(hex2_ref_vm_t *vm, const uint8_t *prog, uint32_t n_inst,
                 vm->enc_len = M;
             } else {
                 if (!vm->enc_len || run_gqa_attn(vm, vm->cross_kv[ins.layer], hdr->n_heads, hdr->n_kv_heads, hdr->head_dim,
-                                                 slots[HEX2_SLOT_Q], slots[HEX2_SLOT_OUT], M, 0U, vm->enc_len, 0, 0U) != 0) return -1;
+                                                 slots[HEX2_SLOT_Q], slots[HEX2_SLOT_OUT], M, 0U, vm->enc_len, 0, 0U, hdr->head_dim) != 0) return -1;
                 slot_w[HEX2_SLOT_OUT] = hdr->n_heads * hdr->head_dim;
             }
         } else {
@@ -700,12 +717,12 @@ int hex2_ref_vm_embed(const hex2_ref_vm_t *vm, int32_t token_id, uint32_t pos, f
 }
 
 int hex2_ref_vm_step(hex2_ref_vm_t *vm, const float *hidden_in, float *hidden_out, uint32_t m, uint32_t pos0) {
-    if (!vm || !hidden_in || !hidden_out || !m || pos0 + m > vm->max_seq) return -1;
+    if (!vm || !hidden_in || !hidden_out || !m || pos0 > vm->max_seq || m > vm->max_seq - pos0) return -1;
     const hex2_header_t *h = &vm->hdr;
     const uint32_t dim = h->dim, qd = h->n_heads * h->head_dim, kd = h->n_kv_heads * h->head_dim;
     const uint32_t ffn = umax32(h->ffn_dim, vm->has_ext ? vm->ext.expert_ffn_dim : 0U);
     if (vm->conv && pos0 == 0) hex2_ref_vm_reset_kv(vm);
-    const uint32_t q_width = umax32(umax32(qd, ffn), vm->conv ? 3U * dim : 0U);
+    const uint32_t q_width = umax32(umax32(qd, ffn), vm->conv ? 3U * dim : dim);
     const uint32_t w[6] = { dim, umax32(dim, ffn), q_width, umax32(kd, ffn), kd, qd };
     float *slots[8] = { 0 };
     uint32_t slot_w[8] = { dim, 0, 0, 0, 0, 0, 0, 0 };

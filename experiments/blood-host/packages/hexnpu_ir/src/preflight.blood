@@ -235,24 +235,25 @@ pub fn conv_layer_bytes(dim: u32, taps: u32) -> u64 {
     ((taps - 1).to_u64() * dim.to_u64() * 4 + 4095) / 4096 * 4096
 }
 
-priv fn hybrid_vtcm_peak(sram: u64, dim: u32, ffn: u32, taps: u32, limit: u64) -> u64 {
-    if taps == 0 { return estimate_vtcm_peak(sram, dim, ffn) }
+priv fn hybrid_vtcm_peak(sram: u64, dim: u32, ffn: u32, taps: u32, limit: u64, head_dim: u32) -> u64 {
+    if taps == 0 && head_dim != 256 { return estimate_vtcm_peak(sram, dim, ffn) }
     // On 4 MiB pages the DSP streams immutable norms and taps, reserving
     // four 512 KiB decode buffers and the convolution window in VTCM.
     let peak = if limit <= 4194304 {
         estimate_vtcm_peak(0, dim, ffn) - 3932160 + 2097152
     } else { estimate_vtcm_peak(sram, dim, ffn) }
     let width = std.num.max(dim, ffn).to_u64()
-    let extra_q = std.num.max(width, 3 * dim.to_u64()) - width
+    let extra_q = if taps == 0 { 0u64 } else { std.num.max(width, 3 * dim.to_u64()) - width }
     peak + conv_layer_bytes(dim, taps) + extra_q * 4 * 4
 }
 
 // 100% Pure `needs {}` Pre-Flight Model Safety Estimator!
 pub fn preflight_estimate(caps: HwCaps, spec: ModelSpec, ctx_len: u32, kv_bits: u32) -> ModelFit {
-    if spec.n_layers == 0u32 || spec.dim == 0u32 || spec.ffn_dim == 0u32 || spec.n_kv_heads == 0u32 || spec.head_dim == 0u32 {
+    if spec.n_layers == 0u32 || spec.dim == 0u32 || spec.ffn_dim == 0u32 || spec.n_kv_heads == 0u32 ||
+        !(spec.head_dim is 64 | 128 | 256) || spec.n_kv_heads > 8192 / spec.head_dim {
         return ModelFit.Unsafe { reason: FitFailure.InvalidModelDims }
     }
-    let vtcm_peak = hybrid_vtcm_peak(spec.sram_bytes, spec.dim, spec.ffn_dim, spec.shortconv_l_cache, caps.vtcm_bytes)
+    let vtcm_peak = hybrid_vtcm_peak(spec.sram_bytes, spec.dim, spec.ffn_dim, spec.shortconv_l_cache, caps.vtcm_bytes, spec.head_dim)
     if vtcm_peak > caps.vtcm_bytes {
         return ModelFit.Unsafe { reason: FitFailure.VtcmOverflow { peak: vtcm_peak, limit: caps.vtcm_bytes } }
     }

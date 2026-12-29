@@ -259,27 +259,7 @@ priv fn gpu_gguf_ext(bytes: [u8], arch: str, n_layers: u32) -> hexnpu_gpu.GpuExt
     let ext = hexnpu_gpu.gpu_ext_cfg_default(n_layers)
     let sw = gguf.get_u32(bytes, "${arch}.attention.sliding_window") ?? 0
     if sw == 0 { return ext }
-    let pattern = gguf.find_kv(bytes, "${arch}.attention.sliding_window_pattern")
-    let invalid = hexnpu_cdsp.NpuError.GgufFailed { code: -32 }
-    if pattern is .Some(p) && p.as_array_info(bytes) is .Some(mask) {
-        let width: u64 = match mask.elem_type {
-            .Bool => 1
-            .Uint32 | .Int32 => 4
-            _ => fail invalid
-        }
-        if mask.count != n_layers || mask.count > (bytes.len() - mask.data_offset) / width { fail invalid }
-        for i in 0..mask.count {
-            let at = mask.data_offset + i * width
-            let flag = if width == 1 { bytes[at].to_u32() } else { std.bytes.load_u32_le(bytes, at) }
-            if flag > 1 { fail invalid }
-            if flag == 1 { ext.sliding_window[i] = sw }
-        }
-    } else {
-        let period = if pattern is .Some(p) { p.as_u32(bytes) ?? fail invalid } else { 0u32 }
-        for i in 0..ext.sliding_window.len() {
-            if period == 0 || (i + 1) % period.to_u64() != 0 { ext.sliding_window[i] = sw }
-        }
-    }
+    ext.sliding_window = hexnpu_cdsp.gguf_windows(bytes, arch, n_layers, sw)?
     ext
 }
 

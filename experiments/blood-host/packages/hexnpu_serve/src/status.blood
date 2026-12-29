@@ -15,6 +15,11 @@ priv struct StatusReport {
     alias: str = "",
     backend: str = "",
     ctx: u32 = 0,
+    @std.Json(omit_empty: true) npu_model: str = "",
+    @std.Json(omit_empty: true) asr_model: str = "",
+    @std.Json(omit_empty: true) gpu_model: str = "",
+    @std.Json(omit_empty: true) units: Vec<str> = [],
+    gpu_ctx: u32 = 0,
     state_file: str,
     endpoints: Vec<str> = [],
     hint: str = START_HINT,
@@ -29,6 +34,8 @@ priv fn status_from_record(path: str, record: ServerStateRecord, pid_alive: bool
         ok: running, running, stale_state: !running, pid: record.pid, host: record.host.clone(),
         port: record.port, base_url: record.base_url.clone(), model: record.model.clone(),
         alias: record.alias.clone(), backend: record.backend.clone(), ctx: record.ctx,
+        npu_model: record.npu_model.clone(), asr_model: record.asr_model.clone(), gpu_model: record.gpu_model.clone(),
+        gpu_ctx: record.gpu_ctx, units: record.units.clone(),
         state_file: path.clone(), endpoints: record.endpoints.clone(),
         hint: if running { "" } else { START_HINT },
         code: if running { "" } else { "stale_state" },
@@ -74,7 +81,9 @@ priv fn server_status(path: str, check_pid: u32 -> i32) -> StatusReport needs { 
         return StatusReport {
             state_file: path.clone(), pid: record.pid, host: record.host.clone(), port: record.port,
             base_url: record.base_url.clone(), model: record.model.clone(), alias: record.alias.clone(),
-            backend: record.backend.clone(), ctx: record.ctx, endpoints: record.endpoints.clone(),
+            backend: record.backend.clone(), ctx: record.ctx,
+            npu_model: record.npu_model.clone(), asr_model: record.asr_model.clone(), gpu_model: record.gpu_model.clone(),
+            gpu_ctx: record.gpu_ctx, units: record.units.clone(), endpoints: record.endpoints.clone(),
             code: "pid_unreadable", error: "Cannot check the server PID",
             hint: "Check access to $target and verify the server with GET /health",
         }
@@ -90,6 +99,11 @@ priv fn format_status(report: StatusReport) -> str {
         out.push("Model       ${table_cell(report.model)}\n")
         if !report.alias.is_empty() { out.push("Alias       ${table_cell(report.alias)}\n") }
         out.push("Backend     ${table_cell(report.backend)}\nContext     ${report.ctx}\n")
+    }
+    if !report.gpu_model.is_empty() {
+        if !report.npu_model.is_empty() { out.push("NPU model   ${table_cell(report.npu_model)}\n") }
+        if !report.asr_model.is_empty() { out.push("ASR model   ${table_cell(report.asr_model)}\n") }
+        out.push("GPU model   ${table_cell(report.gpu_model)} (ctx ${report.gpu_ctx})\n")
     }
     out.push("State file  ${table_cell(report.state_file)}\n")
     if !report.running { out.push("${report.error}. ${report.hint}\n") }

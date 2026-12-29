@@ -7,6 +7,7 @@ priv struct DecisionQuestion {
 }
 
 priv struct DecisionRequest {
+    backend: Option<str> = .None,
     model: str,
     state: str,
     questions: Vec<DecisionQuestion>,
@@ -104,7 +105,9 @@ priv fn parse_decision_request(body: [u8]) -> Result<DecisionRequest, str> {
             }
             questions.push(DecisionQuestion { id, text, kind })
         }
-        decision_request(model, move state, move questions, settings)
+        let result = decision_request(model, move state, move questions, settings)?
+        result.backend = json_backend(root)?
+        .Ok(move result)
     } catch { std.json.Bad { .. } => .Err("Malformed JSON or invalid decision fields") }
 }
 
@@ -395,7 +398,7 @@ priv fn decision_step(
                 for (start, end) in spans {
                     if start == end { continue }
                     let command = work.command.chunk(start - reuse, end - reuse, work.active.len() - reuse)
-                    hexnpu_cdsp.active_engine_prefill_slot_conv(
+                    ChatDevices.prefill_npu(
                         mut eng, work.active[..end], start, work.base, command, mut work.input, mut work.hidden,
                     ) catch { e => fail decision_device_error(false, e) }
                 }
@@ -511,7 +514,7 @@ priv fn sequence_scores(
 }
 
 priv fn decision_pass(
-    mut rt: ServerRuntime, mut work: DecisionWork, move prompt: Vec<u32>,
+    mut rt: UnitCommon, mut dev: UnitDevice, mut work: DecisionWork, move prompt: Vec<u32>,
     req: DecisionRequest, q: DecisionQuestion, plan: DecisionPlan, reversed: bool,
 ) -> hexnpu_ir.DecisionResult
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } fails { DecisionFailure } {
@@ -529,18 +532,19 @@ priv fn decision_pass(
         rt.prefix_lookups += 1
         if reuse > 0 { rt.prefix_hits += 1; rt.reused_tokens += reuse }
     }
+    thermal_pause(mut rt, true)
     let gpu = rt.backend == .Gpu
     let (scores, mass, outside) = if plan.mode == .SequenceLogProb {
-        sequence_scores(mut rt.active_eng, mut work, reuse, plan, req.policy)?
+        sequence_scores(mut dev.active_eng, mut work, reuse, plan, req.policy)?
     } else {
-        direct_scores(mut rt.active_eng, mut work, reuse, plan, req.policy, gpu)?
+        direct_scores(mut dev.active_eng, mut work, reuse, plan, req.policy, gpu)?
     }
     if reversed { scores.reverse() }
     let token: Option<str> = if outside is .Some(id) { .Some(hexnpu_tok.tokenizer_decode(rt.tok, [id], false)) } else { .None }
     hexnpu_ir.build_decision_result(q.kind, scores, req.policy, mass, token) catch { e => fail decision_score_error(gpu, e) }
 }
 
-priv fn decision_contract(rt: ServerRuntime) -> hexnpu_ir.DecisionContract needs { std.os.Libc } {
+priv fn decision_contract(rt: UnitCommon) -> hexnpu_ir.DecisionContract needs { std.os.Libc } {
     let native = if (try std.os.mmap_ro(rt.gguf_path)) is .Ok(map) {
         defer hexnpu_cdsp.close_readmap_quiet(move map)
         hexnpu_cdsp.gguf_native_decision(map.view_of())
@@ -605,13 +609,13 @@ priv fn checkpoint_prefix(
 
 priv fn checkpoint_prefill(
     mut engines: Vec<ChatEngine>, mut work: DecisionWork, move prefix: Vec<u32>,
-) needs { std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime } fails { DecisionFailure } {
+) needs { ChatDevices } fails { DecisionFailure } {
     if prefix.is_empty() { return }
     let engine = engines.pop_linear() catch { _ => fail decision_device_error(false, .StepFailed(-5)) }
     match move engine {
         .Npu(eng) => {
             let command = hexnpu_ir.RingState { action: hexnpu_ir.HEX2_CONV_ACT_ZERO_SNAP, aux_slot: 1 }
-            let result = try hexnpu_cdsp.active_engine_prefill_slot_conv(
+            let result = try ChatDevices.prefill_npu(
                 mut eng, prefix, 0, work.base, command, mut work.input, mut work.hidden,
             )
             engines.push_linear(.Npu(move eng))
@@ -628,20 +632,20 @@ priv fn checkpoint_prefill(
 }
 
 priv fn execute_decisions(
-    mut rt: ServerRuntime, req: DecisionRequest, tenant: str, request_id: u64,
+    mut rt: UnitCommon, mut dev: UnitDevice, req: DecisionRequest, tenant: str, request_id: u64,
 ) -> DecisionBatch needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, hexnpu_cdsp.Runtime, ChatDevices }
     fails { DecisionFailure } {
     if !rt.active_flight.is_empty() { fail .Busy }
     let start = std.sys.Clock.now()
     let now_ms = start / 1_000_000
-    if !rt.no_model_switch && !req.model.is_empty() && !matches_active_model(req.model, rt.model_name) {
-        if server_switch_model(mut rt, req.model, now_ms) is .Err(message) { fail .Invalid(message) }
+    if !rt.no_model_switch && !req.model.is_empty() && !matches_chat(rt, req.model) {
+        if server_switch_model(mut rt, mut dev, req.model, now_ms) is .Err(message) { fail .Invalid(message) }
     }
-    server_ensure_active(mut rt, now_ms) catch {
+    server_ensure_active(mut rt, mut dev, now_ms) catch {
         e => fail .Backend(if e.backend == .Gpu { "gpu_error" } else { "npu_error" }, chat_open_message(e))
     }
     let contract = decision_contract(rt)
-    let (max_seq, dim, cpu_r, ring, hybrid) = match rt.active_eng.view_linear()[0] {
+    let (max_seq, dim, cpu_r, ring, hybrid) = match dev.active_eng.view_linear()[0] {
         .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, false, eng.sess.has_conv)
         .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv, false)
     }
@@ -671,19 +675,20 @@ priv fn execute_decisions(
     let batch = prepare_decisions(rt.tok, req, contract, work.cap)?
     if hybrid {
         let prefix = checkpoint_prefix(rt.tok, req.state, contract, batch)
-        checkpoint_prefill(mut rt.active_eng, mut work, move prefix)?
+        thermal_pause(mut rt, true)
+        checkpoint_prefill(mut dev.active_eng, mut work, move prefix)?
     }
     let decisions: Vec<DecisionEntry> = Vec.with_capacity(req.questions.len())
     let items = std.NonEmptyVec.into_vec(move batch)
     for item in move items {
         let q = req.questions[decisions.len()]
         let PreparedDecision { labels, plan, prompt, reverse } = item
-        let result = decision_pass(mut rt, mut work, move prompt, req, q, plan, false)?
+        let result = decision_pass(mut rt, mut dev, mut work, move prompt, req, q, plan, false)?
         if req.policy.debiased_order {
             if plan.mode != .CanonicalKey && !(contract.dialect == .NativeSystemOne && q.kind is .Score { .. }) {
                 plan.groups.reverse()
             }
-            let other = decision_pass(mut rt, mut work, move reverse, req, q, plan, true)?
+            let other = decision_pass(mut rt, mut dev, mut work, move reverse, req, q, plan, true)?
             let mass: Option<f64> = if result.z_mass is .Some(a) && other.z_mass is .Some(b) { .Some((a + b) * 0.5) } else { .None }
             let gpu = rt.backend == .Gpu
             result = hexnpu_ir.combine_debiased_probs(
@@ -699,21 +704,15 @@ priv fn execute_decisions(
         .NativeSystemOne => "native_systemone"
     }
     DecisionBatch {
-        model: rt.model_name.clone(), backend: active_backend(rt), dialect, decisions,
+        model: rt.model_name.clone(), backend: backend_label(rt.backend), dialect, decisions,
         shared_prefix_tokens: work.reused, total_prefill_tokens: work.prefilled,
         wall_ms: (std.sys.Clock.now() - start).to_f64() / 1_000_000.0,
     }
 }
 
-priv fn decision_reply(shared: Shared<Mutex<ServerRuntime>>, req: http.Request, request_id: u64) -> http.Outcome
-    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, hexnpu_cdsp.Runtime, ChatDevices } {
-    let parsed = match parse_decision_request(req.body_bytes()) {
-        .Ok(p) => p
-        .Err(msg) => return .Reply(http.Response.error_json(400, "invalid_request_error", msg))
-    }
-    let tenant = req.header("x-hexengine-session") ?? ""
-    let result = Shared.with_mutex(shared) { mut rt => try execute_decisions(mut rt, parsed, tenant, request_id) }
-    match result {
+priv fn decision_reply(mut rt: UnitCommon, mut dev: UnitDevice, parsed: DecisionRequest, tenant: str, request_id: u64)
+    -> http.Outcome needs { RequestRuntime } {
+    match try execute_decisions(mut rt, mut dev, parsed, tenant, request_id) {
         .Ok(batch) => .Reply(http.Response.json(200, batch))
         .Err(.Busy) => busy_reply("A generation is active")
         .Err(.Invalid(msg)) => .Reply(http.Response.error_json(400, "invalid_request_error", msg))

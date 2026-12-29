@@ -77,3 +77,49 @@ test "doctor rejects missing, malformed and truncated models on a healthy NPU" {
         assert !report.ready && report.model_fit is .Some(fit) && fit.verdict == .InvalidModel
     }
 }
+
+test "doctor accepts the same model as a positional or named path" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        std.sys.Fs.write("/m.gguf", hub_gguf("llama", 16, 1))?
+        let positional = doctor_report(cli.parse<DoctorArgs>(["/m.gguf"])?, offline_probe())
+        let forms: Vec<Vec<str>> = [["/m.gguf"], ["--model", "/m.gguf"], ["--model=/m.gguf"], ["--asr-model", "/m.gguf"]]
+        for args in forms {
+            let report = doctor_report(cli.parse<DoctorArgs>(args)?, offline_probe())
+            assert std.json.encode(report) == std.json.encode(positional)
+        }
+        assert parse_command(["doctor", "--model=/m.gguf", "--json"]) is .Ok(.Doctor(d)) && d.model == .Some("/m.gguf")
+        assert parse_command(["doctor", "x", "--model=y"]).is_err()
+        assert parse_command(["doctor", "--model="]).is_err()
+        assert parse_command(["doctor", "--model", "--ctx", "1024"]).is_err()
+    }
+}
+
+test "serve and doctor share GPU context validation and dual memory accounting" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        let args = ["--model", "/first.gguf", "--gpu-model", "/second.gguf", "--gpu-ctx", "4096"]
+        let serve: Vec<str> = ["serve"]
+        let doctor: Vec<str> = ["doctor", "--json"]
+        for arg in args { serve.push(arg.clone()); doctor.push(arg.clone()) }
+        let .Ok(opts) = parse_run(serve) else { assert false; return }
+        assert opts.args.gpu_model == "/second.gguf" && opts.args.gpu_ctx == .Some(4096)
+        let .Ok(.Doctor(d)) = parse_command(doctor) else { assert false; return }
+        assert d.model == .Some("/first.gguf") && d.gpu_ctx == .Some(4096) && d.gpu_model == .Some("/second.gguf")
+        for command in ["serve", "doctor"] {
+            assert parse_command([command.clone(), "--gpu-ctx", "2048"]).is_err()
+            assert parse_command([command.clone(), "--gpu-model", "m", "--gpu-ctx", "0"]).is_err()
+        }
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.write_text("/proc/meminfo", "MemAvailable: 4194304 kB\n")?
+        std.sys.Fs.write("/first.gguf", hub_gguf("llama", 16, 1))?
+        std.sys.Fs.write("/second.gguf", hub_gguf("qwen3", 16, 1))?
+        let probe = offline_probe()
+        probe.cdsp_open_ok = true
+        let report = doctor_report(d, probe.clone())
+        assert report.ready && report.dual_fit is .Some(fit) && fit.fits
+        let text = format_doctor(report)
+        assert text.contains("Combined RAM") && text.contains("FitsGpu") && !text.contains("ModelFitVerdict.")
+        assert std.json.Cursor.new(std.json.encode(report)).field("dual_fit")?.field("fits")?.as_bool()?
+        std.sys.write_text("/proc/meminfo", "MemAvailable: 524288 kB\n")?
+        assert !doctor_report(d, probe).ready
+    }
+}

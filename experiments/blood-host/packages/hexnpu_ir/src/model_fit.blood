@@ -73,15 +73,10 @@ pub struct ModelFitReport {
 
 priv const MIB: u64 = 1_048_576
 
-pub fn evaluate_model_fit(input: ModelFitInput) -> ModelFitReport {
-    let recipe = resolve_model_recipe(input.arch, input.ctx_len, 1, .Auto)
-    let contract = recipe.family.block_contract()
-    let npu_ok = contract.supports_backend(true)
-    let gpu_ok = contract.supports_backend(false)
-    let embedding = input.arch is "nomic-bert" | "bert" | "jina-bert-v2"
+priv fn model_memory(input: ModelFitInput, chat: bool) -> (u64, u64) {
     let kv: u64 = 0
     let va: u64 = 0
-    if recipe.runnable_chat {
+    if chat {
         // Two head-width K/V vectors per head, packed to four bits above 4K.
         let per_head = input.head_dim.to_u64() * (if input.ctx_len > 4096 { 1u64 } else { 2u64 })
         kv = sat_mul_u64(input.n_layer.to_u64() * input.ctx_len.to_u64(),
@@ -90,6 +85,16 @@ pub fn evaluate_model_fit(input: ModelFitInput) -> ModelFitReport {
         let weights = input.file_bytes / 100 * 72 + input.file_bytes % 100 * 72 / 100
         va = sat_add_u64(weights + 64 * MIB, kv)
     }
+    (kv, va)
+}
+
+pub fn evaluate_model_fit(input: ModelFitInput) -> ModelFitReport {
+    let recipe = resolve_model_recipe(input.arch, input.ctx_len, 1, .Auto)
+    let contract = recipe.family.block_contract()
+    let npu_ok = contract.supports_backend(true)
+    let gpu_ok = contract.supports_backend(false)
+    let embedding = input.arch is "nomic-bert" | "bert" | "jina-bert-v2"
+    let (kv, va) = model_memory(input, recipe.runnable_chat)
     let ram = sat_add_u64(input.file_bytes, sat_add_u64(kv, 512 * MIB))
     let (verdict, reason): (ModelFitVerdict, str) = match input.arch {
         _ if input.file_bytes == 0 || input.arch.is_empty() => (.InvalidModel, "Expected a nonempty GGUF with general.architecture")
@@ -121,5 +126,49 @@ pub fn evaluate_model_fit(input: ModelFitInput) -> ModelFitReport {
         family: if embedding { "Embedding" } else { std.text.show(recipe.family).strip_prefix("ArchFamily.") ?? "Unsupported" },
         recommended_backend, recipe_name: if embedding { "cpu-embedding" } else { recipe.name },
         model_mib: input.file_bytes / MIB, est_npu_va_mib: va / MIB, avail_ram_mib: input.avail_ram_bytes / MIB, reason,
+    }
+}
+
+@derive(std.Json, std.Show)
+pub struct DualFitReport {
+    pub fits: bool,
+    pub npu: ModelFitReport,
+    pub gpu: ModelFitReport,
+    pub npu_ram_bytes: u64,
+    pub gpu_ram_bytes: u64,
+    pub required_ram_bytes: u64,
+    pub avail_ram_bytes: u64,
+    pub reason: str,
+}
+
+// Evaluate each forced target with the same available memory. A GPU-capable
+// model can have an NPU recommendation when the device is available.
+pub fn evaluate_dual_fit(npu_in: ModelFitInput, gpu_in: ModelFitInput, avail_ram_bytes: u64) -> DualFitReport {
+    let npu = evaluate_model_fit(ModelFitInput { avail_ram_bytes, ..npu_in.clone() })
+    let gpu = evaluate_model_fit(ModelFitInput { avail_ram_bytes, npu_ready: false, ..gpu_in.clone() })
+    let nrecipe = resolve_model_recipe(npu_in.arch, npu_in.ctx_len, 1, .Auto)
+    let grecipe = resolve_model_recipe(gpu_in.arch, gpu_in.ctx_len, 1, .Auto)
+    let (nkv, va) = model_memory(npu_in, nrecipe.runnable_chat)
+    let (gkv, _) = model_memory(gpu_in, grecipe.runnable_chat)
+    let npu_ram_bytes = sat_add_u64(npu_in.file_bytes, nkv)
+    let gpu_ram_bytes = sat_add_u64(gpu_in.file_bytes, gkv)
+    let required_ram_bytes = sat_add_u64(sat_add_u64(npu_ram_bytes, gpu_ram_bytes), 512 * MIB)
+    let reason = if npu_in.ctx_len == 0 || gpu_in.ctx_len == 0 {
+        "Both contexts must be positive"
+    } else if va > 3840 * MIB || (nrecipe.runnable_asr && npu_ram_bytes > 3840 * MIB) {
+        "Estimated Hexagon address space exceeds 3840 MiB"
+    } else if npu.verdict != .FitsNpu || !npu_in.npu_ready {
+        "NPU unavailable for this model. ${npu.reason}"
+    } else if gpu.verdict != .FitsGpu || !grecipe.runnable_chat || !grecipe.family.block_contract().supports_backend(false) {
+        "Adreno requires a compatible chat model. ${gpu.reason}"
+    } else if avail_ram_bytes == 0 {
+        "Cannot determine available RAM for the combined models"
+    } else if required_ram_bytes == std.u64.MAX || required_ram_bytes > avail_ram_bytes {
+        "Combined RAM exceeds available memory (need about ${required_ram_bytes / MIB} MiB including OS reserve)"
+    } else { "" }
+    let fits = reason.is_empty()
+    DualFitReport {
+        fits, npu, gpu, npu_ram_bytes, gpu_ram_bytes, required_ram_bytes, avail_ram_bytes,
+        reason: if fits { "Both models fit with one 512 MiB OS reserve" } else { reason },
     }
 }

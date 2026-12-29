@@ -106,7 +106,7 @@ priv fn prefill_and_pick(
                     eagle = .Some(move e3)
                     prefill?
                 } else {
-                    hexnpu_cdsp.active_engine_prefill_slot(mut eng, ids, reuse, base, mut input, mut hidden)?
+                    ChatDevices.prefill_npu(mut eng, ids, if eng.sess.has_conv { 0 } else { reuse }, base, hexnpu_ir.RingState {}, mut input, mut hidden)?
                 }
                 server_pick_token(eng.vocab, mut eng.sk, hidden, mut sampler, mut grammars, tok)
             }
@@ -125,7 +125,7 @@ priv fn prefill_and_pick(
 }
 
 priv fn server_begin_flight(
-    mut rt: ServerRuntime,
+    mut rt: UnitCommon, mut dev: UnitDevice, flight_id: u64,
     req: ParsedChatReq,
     protocol: ApiProtocol,
     meta: http.RequestMeta,
@@ -134,21 +134,21 @@ priv fn server_begin_flight(
 ) -> SseGenFlight needs {
     std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.Runtime, ChatDevices,
 } fails { ChatOpenError, ModelSwitchError, hexnpu_cdsp.NpuError, hexnpu_ir.PrefillError, hexnpu_ir.SchemaError } {
-    if !rt.no_model_switch && !req.req_model.is_empty() && !matches_active_model(req.req_model, rt.model_name) {
+    if !rt.no_model_switch && !req.req_model.is_empty() && !matches_chat(rt, req.req_model) {
         if resolve_selectable_model_in_dirs(rt.model_dirs, req.req_model) is .Some(_) {
-            if server_switch_model(mut rt, req.req_model, now_ms) is .Err(message) {
+            if server_switch_model(mut rt, mut dev, req.req_model, now_ms) is .Err(message) {
                 fail ModelSwitchError { message }
             }
         }
     }
-    server_ensure_active(mut rt, now_ms)?
+    server_ensure_active(mut rt, mut dev, now_ms)?
     let prompt_ids = hexnpu_tok.tokenizer_encode_chat_opts(
         rt.tok, req.msgs, hexnpu_tok.ChatEncodeOptions { add_gen_prompt: true, enable_thinking: req.enable_thinking },
     )
     if prompt_ids.len() == 0u64 { fail hexnpu_ir.PrefillError.EmptyPrompt }
     let prompt_len = prompt_ids.len().to_u32()
 
-    let (eff_max_seq, dim, cpu_r, ring_kv) = match rt.active_eng.view_linear()[0] {
+    let (eff_max_seq, dim, cpu_r, ring_kv) = match dev.active_eng.view_linear()[0] {
         .Npu(eng) => (hexnpu_cdsp.active_engine_max_seq(eng), hexnpu_cdsp.active_engine_dim(eng), eng.cpu_r, eng.sess.has_conv)
         .Gpu(eng) => (eng.sess.max_seq, eng.sess.dim.to_u64(), 0u32, eng.ring_kv)
     }
@@ -176,7 +176,7 @@ priv fn server_begin_flight(
     }
     let kv_slot = batch_slot.index.to_u32()
     let kv_base = kv_slot * kv_cap
-    let rows = match rt.active_eng.view_linear()[0] {
+    let rows = match dev.active_eng.view_linear()[0] {
         .Npu(eng) if rt.eagle3.is_some() => hexnpu_cdsp.active_engine_max_tap_m(eng)
         .Npu(eng) if (rt.max_cc == 1 || !req.stream) && (rt.spec_mode == .Suffix64 || !gs_list.is_empty()) =>
             hexnpu_cdsp.active_engine_max_verify_m(eng).to_u64()
@@ -189,8 +189,9 @@ priv fn server_begin_flight(
         state: hexnpu_cdsp.RequestSampler.new(req.sampling, req.logprobs && protocol == .OpenAi, prompt_ids),
         top_n: req.top_logprobs, records: [],
     }
+    thermal_pause(mut rt, true)
     let first = prefill_and_pick(
-        mut rt.active_eng, mut rt.eagle3, prompt_ids, reuse_n, kv_base,
+        mut dev.active_eng, mut rt.eagle3, prompt_ids, reuse_n, kv_base,
         mut batch_in[..dim], mut batch_out[..dim], mut samp, mut gs_list, rt.tok,
     )?
     if first.is_none() && gs_list.is_empty() { fail hexnpu_cdsp.NpuError.StepFailed(-41) }
@@ -198,10 +199,9 @@ priv fn server_begin_flight(
     remember_prompt(mut rt, batch_slot.index, ns, move prompt_ids)
     let first_tok = first ?? 0u32
     if first.is_some() { scheduler_mark_prefilled(mut rt.scheduler, batch_slot, prompt_len, first_tok) }
-    rt.next_flight_id += 1u64
 
     SseGenFlight {
-        flight_id: rt.next_flight_id,
+        flight_id,
         request_id: meta.request_id,
         conn_id: meta.conn_id,
         protocol: protocol,
@@ -249,7 +249,7 @@ priv fn waiting_for_wave(fl: SseGenFlight) -> bool {
     fl.terminal == .Running && !fl.has_next_tok
 }
 
-priv fn dispatch_ready_wave(mut rt: ServerRuntime, now_ns: u64) -> bool needs { std.tasks.Tasks, hexnpu_cdsp.Runtime } {
+priv fn wave_ready(rt: UnitCommon, now_ns: u64) -> bool {
     if rt.max_cc <= 1 { return false }
     let active: u64 = 0
     let ready: u64 = 0
@@ -264,12 +264,17 @@ priv fn dispatch_ready_wave(mut rt: ServerRuntime, now_ns: u64) -> bool needs { 
     }
     if active == 0 { return false }
     let trigger = hexnpu_ir.should_dispatch_wave(ready, active, rt.wave_base.len(), (now_ns - oldest) / 1000)
-    trigger == .RunWaveNow && server_step_multi_seq_wave(mut rt, now_ns / 1_000_000)
+    trigger == .RunWaveNow
+}
+
+priv fn dispatch_ready_wave(mut rt: UnitCommon, mut dev: UnitDevice, now_ns: u64) -> bool
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, ChatDevices } {
+    wave_ready(rt, now_ns) && server_step_multi_seq_wave(mut rt, mut dev, now_ns / 1_000_000)
 }
 
 // Move only the selected flights into the reusable wave list. Swapping
 // from the tail avoids shifting every other linear flight on removal.
-priv fn server_step_multi_seq_wave(mut rt: ServerRuntime, now_ms: u64) -> bool needs { std.tasks.Tasks, hexnpu_cdsp.Runtime } {
+priv fn server_step_multi_seq_wave(mut rt: UnitCommon, mut dev: UnitDevice, now_ms: u64) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, ChatDevices } {
     let max_m = rt.wave_base.len()
     let woke = false
     let i: u64 = 0
@@ -291,9 +296,9 @@ priv fn server_step_multi_seq_wave(mut rt: ServerRuntime, now_ms: u64) -> bool n
     }
     let m = rt.wave_flights.len()
     if m == 0 { return woke }
-    let engine: Option<hexnpu_cdsp.ActiveServerEngine> = match rt.active_eng.try_pop() {
+    let engine: Option<hexnpu_cdsp.ActiveServerEngine> = match dev.active_eng.try_pop() {
         .Some(.Npu(eng)) => .Some(move eng)
-        .Some(.Gpu(g)) => { rt.active_eng.push_linear(.Gpu(move g)); .None }
+        .Some(.Gpu(g)) => { dev.active_eng.push_linear(.Gpu(move g)); .None }
         .None => .None
     }
     rt.last_activity_ms = now_ms
@@ -306,12 +311,13 @@ priv fn server_step_multi_seq_wave(mut rt: ServerRuntime, now_ms: u64) -> bool n
         return true
     }
     let dim = hexnpu_cdsp.active_engine_dim(eng)
+    thermal_pause(mut rt, false)
     let step = try {
         let wave = rt.wave_flights.view_linear()
         for r in 0..m {
             hexnpu_cdsp.active_engine_read_emb(eng, wave[r].last_emitted_tok, mut rt.wave_in[r * dim..(r + 1) * dim])?
         }
-        hexnpu_cdsp.active_engine_step_multi_seq(mut eng, rt.wave_in[..m * dim],
+        ChatDevices.wave_npu(mut eng, rt.wave_in[..m * dim],
             rt.wave_base[..m], rt.wave_pos[..m], mut rt.wave_out[..m * dim])?
     }
     if step.is_ok() {
@@ -331,7 +337,7 @@ priv fn server_step_multi_seq_wave(mut rt: ServerRuntime, now_ms: u64) -> bool n
         if fl.terminal.is_failed() { clear_slot_kv(mut rt, slot) }
         rt.active_flight.push_linear(move fl)
     }
-    rt.active_eng.push_linear(.Npu(move eng))
+    dev.active_eng.push_linear(.Npu(move eng))
     true
 }
 
@@ -389,9 +395,9 @@ priv fn server_emit_ready_token(tok: hexnpu_tok.BpeTokenizer, mut fl: SseGenFlig
 // must use its physical base while keeping positions relative to the prompt.
 priv fn step_slot(
     mut eng: hexnpu_cdsp.ActiveServerEngine, base: u32, pos: u32, rows: u64, input: [f32], mut output: [f32],
-) needs { hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
+) needs { ChatDevices } fails { hexnpu_cdsp.NpuError } {
     if base == 0 {
-        hexnpu_cdsp.active_engine_step_batch(mut eng, input, rows.to_u32(), pos, mut output)?
+        ChatDevices.step_npu(mut eng, input, rows.to_u32(), pos, mut output)?
         return
     }
     // active_engine_max_verify_m caps a single request at eight rows.
@@ -399,32 +405,33 @@ priv fn step_slot(
     let positions = [pos; 8]
     if rows > bases.len() { fail hexnpu_cdsp.NpuError.StepFailed(-1) }
     for i in 0..rows { positions[i] = pos + i.to_u32() }
-    hexnpu_cdsp.active_engine_step_multi_seq(mut eng, input, bases[..rows], positions[..rows], mut output)?
+    ChatDevices.wave_npu(mut eng, input, bases[..rows], positions[..rows], mut output)?
 }
 
-priv fn record_spec_stats(mut rt: ServerRuntime, stats: hexnpu_ir.SpecStats) {
+priv fn record_spec_stats(mut rt: UnitCommon, stats: hexnpu_ir.SpecStats) {
     rt.spec_drafted += stats.drafted_tokens
     rt.spec_accepted += stats.accepted_tokens
     rt.spec_verify_calls += stats.verify_calls
 }
 
 priv fn server_advance_flight(
-    mut rt: ServerRuntime,
+    mut rt: UnitCommon, mut dev: UnitDevice,
     mut fl: SseGenFlight,
     now_ms: u64,
 ) -> (str, bool, bool) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } {
     rt.last_activity_ms = now_ms
     if fl.terminal == .Running && !fl.has_next_tok {
         fl.terminal = flight_boundary(fl)
-        if fl.terminal == .Running { server_decode_next(mut rt, mut fl) }
+        if fl.terminal == .Running { server_decode_next(mut rt, mut dev, mut fl) }
     }
     server_emit_ready_token(rt.tok, mut fl)
 }
 
-priv fn server_decode_next(mut rt: ServerRuntime, mut fl: SseGenFlight) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } {
+priv fn server_decode_next(mut rt: UnitCommon, mut dev: UnitDevice, mut fl: SseGenFlight) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } {
+    thermal_pause(mut rt, false)
     defer { if fl.terminal.is_failed() { clear_active_kv(mut rt) } }
     let cur_tok = fl.last_emitted_tok
-    let eng = match try { rt.active_eng.pop_linear()? } {
+    let eng = match try { dev.active_eng.pop_linear()? } {
         .Ok(.Npu(e)) => e
         .Ok(.Gpu(g)) => {
             let result = try {
@@ -433,7 +440,7 @@ priv fn server_decode_next(mut rt: ServerRuntime, mut fl: SseGenFlight) needs { 
                 ChatDevices.step_gpu(mut g.sess, fl.batch_in, mut fl.batch_out, fl.kv_pos, 1)?
                 server_pick_token(g.vocab, mut g.sk, fl.batch_out, mut fl.sampler, mut fl.grammar_list, rt.tok)
             }
-            rt.active_eng.push_linear(.Gpu(move g))
+            dev.active_eng.push_linear(.Gpu(move g))
             match result {
                 .Ok(next) => {
                     rt.active_kv_tokens.push(cur_tok)
@@ -448,12 +455,12 @@ priv fn server_decode_next(mut rt: ServerRuntime, mut fl: SseGenFlight) needs { 
     }
 
     if (try decode_npu(mut rt, mut fl, mut eng)) is .Err(_) { fl.terminal = .BackendFailed }
-    rt.active_eng.push_linear(.Npu(move eng))
+    dev.active_eng.push_linear(.Npu(move eng))
 }
 
 priv fn decode_npu(
-    mut rt: ServerRuntime, mut fl: SseGenFlight, mut eng: hexnpu_cdsp.ActiveServerEngine,
-) needs { std.tasks.Tasks, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
+    mut rt: UnitCommon, mut fl: SseGenFlight, mut eng: hexnpu_cdsp.ActiveServerEngine,
+) needs { std.tasks.Tasks, hexnpu_cdsp.Runtime, ChatDevices } fails { hexnpu_cdsp.NpuError } {
     let dim = hexnpu_cdsp.active_engine_dim(eng)
     let cur_tok = fl.last_emitted_tok
     let pos = fl.kv_pos
@@ -547,6 +554,8 @@ priv fn decode_npu(
 }
 
 pub struct HttpOptions {
+    pub gpu_model: str = "",
+    pub gpu_ctx: u32 = 0,
     pub eagle3_path: str = "",
     pub backend: TargetBackend = .Npu,
     pub host: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST,
@@ -556,91 +565,200 @@ pub struct HttpOptions {
 }
 
 @derive(Copy)
-pub enum HttpStartError { Signals, Bind }
+pub enum HttpStartError { Signals, Bind, Preflight }
 
-pub fn run_http_server(
-    gguf_path: str,
-    asr_gguf_path: str,
-    asr_policy: hexnpu_ir.QuantPolicy,
-    port: u16,
-    compile_opts: hexnpu_cdsp.CompileOptions,
-    idle_ms: u64,
-    spec_mode: hexnpu_ir.SpecMode,
-    spec_k: u64,
-    max_cc_req: u16,
-    prefix_cache: bool = true,
-    move options: HttpOptions = HttpOptions {},
-) needs {
-    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, hexnpu_cdsp.Runtime, ChatDevices,
-} fails { hexnpu_cdsp.NpuError, ChatOpenError, HttpStartError } {
-    // Block shutdown signals before the pool and FastRPC start their threads.
-    let signals = std.sys.Signals.open([.Int, .Term]) catch {
-        std.sys.IoError { .. } => fail HttpStartError.Signals
+priv fn validate_pair(npu: str, gpu: str, ctx: u32, gpu_ctx: u32, asr: bool) needs { std.sys.Fs, std.sys.Stdio }
+    fails { HttpStartError } {
+    if check_pair(npu, gpu, ctx, gpu_ctx, asr) is .Err(message) {
+        std.sys.Stdio.eprintln("[hexnpu-server] $message")
+        fail .Preflight
     }
-    defer { let _ = try signals.close() }
-    let HttpOptions { host, api_key, alias, no_model_switch, backend, eagle3_path } = options
-    let rt = prepare_runtime(
-        gguf_path, asr_gguf_path, asr_policy, compile_opts, idle_ms, spec_mode, spec_k, max_cc_req, prefix_cache,
-        alias, no_model_switch, backend, eagle3_path,
-    )?
-    let now_ms = rt.last_activity_ms
-    // Publish only after the requested model has a working engine.
-    try {
-        if rt.has_llm {
-            server_ensure_active(mut rt, now_ms)?
-        } else {
-            server_ensure_asr_active(mut rt, "", now_ms)?
+}
+
+priv fn boot_slots(
+    gguf_path: str, asr_gguf_path: str, asr_policy: hexnpu_ir.QuantPolicy, compile_opts: hexnpu_cdsp.CompileOptions,
+    idle_ms: u64, spec_mode: hexnpu_ir.SpecMode, spec_k: u64, max_cc_req: u16, prefix_cache: bool, options: HttpOptions,
+) -> ServerSlots needs { std.sys.Env, RequestRuntime } fails { hexnpu_cdsp.NpuError, ChatOpenError, HttpStartError } {
+    let ctx = compile_opts.ctx_len
+    let gpu_ctx = if options.gpu_ctx != 0 { options.gpu_ctx } else { ctx }
+    let dedicated = !options.gpu_model.is_empty()
+    let asr_first = !gguf_path.is_empty() && hexnpu_cdsp.gguf_is_asr_arch(gguf_path)
+    let chat = if asr_first { "" } else { gguf_path.clone() }
+    let speech = if asr_first && asr_gguf_path.is_empty() { gguf_path.clone() } else { asr_gguf_path.clone() }
+    let gpu_first = options.backend == .Gpu && !chat.is_empty()
+    if dedicated && gpu_first {
+        std.sys.Stdio.eprintln("[hexnpu-server] --backend gpu and --gpu-model would assign two models to Adreno")
+        fail .Preflight
+    }
+    if !dedicated && options.backend == .Auto && !chat.is_empty() {
+        let input = model_fit_input(chat, ctx, 0, true, .UnknownArm64)
+        gpu_first = !hexnpu_ir.npu_only_arch(input.arch) && choose_optimal_backend(.Auto, input.file_bytes, ctx, BackendHints {}).backend == .Gpu
+    }
+    let gpu_path = if gpu_first { chat.clone() } else { options.gpu_model.clone() }
+    if !gpu_path.is_empty() {
+        if !gpu_first && !chat.is_empty() { validate_pair(chat, gpu_path, ctx, gpu_ctx, false)? }
+        if !speech.is_empty() { validate_pair(speech, gpu_path, ctx, gpu_ctx, true)? }
+    }
+    let gpu_primary = gpu_first || (chat.is_empty() && dedicated)
+    let requested = if dedicated || gpu_first { TargetBackend.Npu } else { options.backend }
+    let n = prepare_runtime(if gpu_first { "" } else { chat }, speech, asr_policy, compile_opts,
+        idle_ms, spec_mode, spec_k, max_cc_req, prefix_cache, if gpu_primary { "" } else { options.alias },
+        options.no_model_switch, requested, options.eagle3_path)?
+    errdefer close_common(move n)
+    let nd = unit_device(true)
+    errdefer close_device(move nd)
+    let gopts = hexnpu_cdsp.CompileOptions { ctx_len: gpu_ctx, cc: 1, ..compile_opts }
+    let g = prepare_runtime(gpu_path, "", asr_policy, gopts, idle_ms, .None, 0, 1, prefix_cache,
+        if gpu_primary { options.alias } else { "" }, options.no_model_switch, .Gpu)?
+    errdefer close_common(move g)
+    let gd = unit_device(false)
+    errdefer close_device(move gd)
+    if !gpu_path.is_empty() && !g.has_llm { fail HttpStartError.Preflight }
+    for dir in g.model_dirs { if !n.model_dirs.contains(dir) { n.model_dirs.push(dir.clone()) } }
+    g.model_dirs = n.model_dirs.clone()
+    let now = std.sys.Clock.now() / 1_000_000
+    if n.has_llm {
+        server_ensure_active(mut n, mut nd, now)?
+        if n.backend == .Gpu {
+            // Move just the model. Keep the NPU scheduler and its configured
+            // context for a later automatic switch back from Adreno.
+            std.mem.swap(mut n.has_llm, mut g.has_llm)
+            std.mem.swap(mut n.gguf_path, mut g.gguf_path)
+            std.mem.swap(mut n.model_name, mut g.model_name)
+            std.mem.swap(mut n.aliased, mut g.aliased)
+            std.mem.swap(mut n.tok, mut g.tok)
+            std.mem.swap(mut n.gv_list, mut g.gv_list)
+            std.mem.swap(mut nd.active_eng, mut gd.active_eng)
+            g.compile_opts = n.compile_opts
+            n.compile_opts = n.configured
+            n.max_cc = n.scheduler.capacity().to_u16()
+            n.slot_cap = compute_slot_cap(n.compile_opts.ctx_len, n.max_cc)
+            gpu_primary = true
         }
-    } catch {
-        e => {
-            server_runtime_close(move rt)
-            fail e
-        }
+    }
+    n.requested = .Npu
+    n.backend = .Npu
+    g.requested = if !dedicated && options.backend == .Auto { .Auto } else { .Gpu }
+    g.backend = .Gpu
+    if !n.has_llm && (!speech.is_empty() || !g.has_llm) { server_ensure_asr_active(mut n, mut nd, "", now)? }
+    if g.has_llm { server_ensure_active(mut g, mut gd, now)? }
+    assemble_slots(move n, move nd, move g, move gd, if gpu_primary { .Gpu } else { .Npu })
+}
+
+priv fn tick_interval(n: UnitSnapshot) -> u64 {
+    if n.health.max_cc > 1 { 4 } else { 1000 }
+}
+
+priv fn release_step_tx(move tx: Option<std.sync.Sink<StepJob>>) {
+    if move tx is .Some(sink) { sink.release() }
+}
+
+priv fn release_wake(move wake: Option<http.ServerHandle>) {
+    if move wake is .Some(h) { h.release() }
+}
+
+// A worker can finish prefill after its peer disappeared. pkg/http removes
+// dropped outcomes from the hub even when it cannot deliver another on_close.
+priv layer FlightCleanup(slots: ServerSlots, handle: http.ServerHandle): http.SseHub needs { http.SseHub, RequestRuntime } {
+    // BoundServer flushes the hub on entry to graceful drain, before it
+    // waits for outstanding worker responses.
+    fn drain_pending() -> Vec<http.SseDelivery> {
+        if handle.is_stopping() { stop_unit_waits(slots) }
+        http.SseHub.drain_pending()
     }
 
-    let eff_cc = rt.max_cc
-    // The ticker handles idle release and stalled partial waves.
-    let tick_interval: u64 = if rt.scheduler.capacity() > 1 && rt.requested != .Gpu { 4u64 } else { 1000u64 }
-    let cfg = http.ServerConfig {
-        addr: host.bits(),
-        port,
-        config: http.Config { max_body: 32u64 * 1024u64 * 1024u64 },
-        tick_ms: .Some(tick_interval),
+    fn unsubscribe_all(conn: http.ConnId) {
+        if connection_flight(slots, conn, .None) is .Some((id, request_id)) {
+            let unit = flight_unit(id)
+            if take_unit(slots, unit, false, .Some(id)) is .Some((rt, dev)) {
+                if (rt.active_flight.any { f => f.flight_id == id && f.request_id == request_id && f.conn_id == conn }) {
+                    cancel_flight(mut rt, id, std.sys.Clock.now() / 1_000_000)
+                }
+                restore_unit(slots, unit, move rt, move dev)
+            }
+        }
     }
-    let bind_res = try { http.BoundServer.bind(move cfg)? }
-    match bind_res {
-        .Ok((server, handle)) => {
-            let bound_port = server.port()
-            let record = server_record(rt, host.text(), bound_port, std.os.current_pid(), std.time.wall_ns() / 1_000_000_000)
-            let state = publish_state(state_file_path(), record)
-            rt.state_file = state.clone()
-            let rt_s = std.sync.Shared.new_mutex(move rt)
-            let auth = if api_key.is_empty() { "off" } else { "on" }
-            server_log("[hexnpu-server] Listening on http://${host.text()}:$bound_port (backend=${record.backend}, auth=$auth, locked=$no_model_switch, cc=$eff_cc, idle=$idle_ms ms)\n")
-            let _ = provide {
-                HexEngineHttpExchange(std.sync.Shared.share(rt_s), move api_key, .Some(handle.share())),
-                IdleReleaseTicker(std.sync.Shared.share(rt_s), handle.share()),
-                http.SseHub.None,
-                http.WorkerLane.None,
-                http.PipeLane.None,
-            } {
-                try { server.run_on_signals(signals)? } catch {
-                    std.sys.IoError { .. } => server_log("[hexnpu-server] reactor stopped on IoError\n")
-                    http.RouteConflict.Duplicate { .. } => server_log("[hexnpu-server] duplicate route\n")
-                    http.RouteConflict.AmbiguousParam { .. } => server_log("[hexnpu-server] ambiguous param\n")
-                    http.RouteConflict.AmbiguousAffix { .. } => server_log("[hexnpu-server] ambiguous affix\n")
-                    http.RouteConflict.DuplicateRouteId { .. } => server_log("[hexnpu-server] duplicate route id\n")
-                    http.RouteConflict.InvalidPattern { .. } => server_log("[hexnpu-server] invalid pattern\n")
-                    http.RouteConflict.BacktrackLimitExceeded { .. } => server_log("[hexnpu-server] backtrack limit\n")
+    ..
+}
+
+priv fn new_http_pool() -> http.WorkerPool needs { std.tasks.Tasks } fails { HttpStartError } {
+    http.WorkerPool.new(http.WorkerConfig {
+        workers: std.num.min(4u64, http.WorkerPool.max_workers()),
+        offload: http.OffloadOptions { max_in_flight: 16u64 },
+        max_response_bytes: 32u64 * 1024u64 * 1024u64,
+    }) catch { _ => fail .Bind }
+}
+
+priv fn serve_bound(
+    slots: ServerSlots, key: str, pool: http.WorkerPool, handle: http.ServerHandle,
+    move server: http.BoundServer, signals: Vec<std.sys.SignalWatcher>,
+) needs { RequestRuntime, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    let npu = std.sync.Channel.new<StepJob>(1)
+    defer npu.release()
+    let gpu = std.sync.Channel.new<StepJob>(1)
+    defer gpu.release()
+    let nt: Option<std.sync.Sink<StepJob>> = .Some(npu.sink())
+    let gt: Option<std.sync.Sink<StepJob>> = .Some(gpu.sink())
+    let wake: Option<http.ServerHandle> = .Some(handle.share())
+    provide { http.SseHub.None, FlightCleanup(slots, handle), ComputeHandler(slots, key) } {
+        scope {
+            let workers = fork { pool.run() }
+            let n = fork { step_worker(slots, .Npu, npu, handle) }
+            let g = fork { step_worker(slots, .Gpu, gpu, handle) }
+            {
+                defer pool.close()
+                defer npu.close()
+                defer gpu.close()
+                defer stop_unit_waits(slots)
+                provide {
+                    HexEngineHttpExchange(slots, key, move wake, move nt, move gt),
+                    IdleReleaseTicker(slots, handle, .Some(npu.sink())),
+                    http.WorkerLane.FromPool(pool), http.PipeLane.None,
+                } {
+                    try {
+                        if signals.is_empty() { server.run()? } else { server.run_on_signals(signals.view_linear()[0])? }
+                    } catch {
+                        std.sys.IoError { .. } => server_log("[hexnpu-server] reactor stopped on IoError\n")
+                        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } |
+                            http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } |
+                            http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } =>
+                            server_log("[hexnpu-server] HTTP route conflict\n")
+                    }
                 }
             }
-            handle.release()
-            drop_server_runtime_shared(move rt_s)
-            if state is .Some(file) { remove_state(file) }
-        }
-        .Err(_) => {
-            server_runtime_close(move rt)
-            fail HttpStartError.Bind
+            std.tasks.Task.join_ok(move workers)
+            std.tasks.Task.join_ok(move n)
+            std.tasks.Task.join_ok(move g)
         }
     }
+}
+
+pub fn run_http_server(
+    gguf_path: str, asr_gguf_path: str, asr_policy: hexnpu_ir.QuantPolicy, port: u16,
+    compile_opts: hexnpu_cdsp.CompileOptions, idle_ms: u64, spec_mode: hexnpu_ir.SpecMode,
+    spec_k: u64, max_cc_req: u16, prefix_cache: bool = true, move options: HttpOptions = HttpOptions {},
+) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, RequestRuntime }
+    fails { hexnpu_cdsp.NpuError, ChatOpenError, HttpStartError } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { .. } => fail HttpStartError.Signals }
+    let watchers: Vec<std.sys.SignalWatcher> = Vec.new_linear()
+    watchers.push_linear(move signals)
+    defer watchers.drain_with { move w => let _ = try w.close() }
+    let slots = boot_slots(gguf_path, asr_gguf_path, asr_policy, compile_opts, idle_ms, spec_mode, spec_k, max_cc_req, prefix_cache, options)?
+    defer server_slots_close(move slots)
+    let pool = new_http_pool()?
+    defer pool.release()
+    let n = unit_info(slots, .Npu)
+    let cfg = http.ServerConfig {
+        addr: options.host.bits(), port, tick_ms: .Some(tick_interval(n)),
+        config: http.Config { max_body: 32u64 * 1024u64 * 1024u64 },
+    }
+    let (server, handle) = http.BoundServer.bind(move cfg) catch { _ => fail HttpStartError.Bind }
+    defer handle.release()
+    let bound_port = server.port()
+    let record = server_record(slots, options.host.text(), bound_port, std.os.current_pid(), std.time.wall_ns() / 1_000_000_000)
+    slots.cfg.state_file = publish_state(state_file_path(), record)
+    let auth = if options.api_key.is_empty() { "off" } else { "on" }
+    server_log("[hexnpu-server] Listening on http://${options.host.text()}:$bound_port (backend=${record.backend}, auth=$auth, locked=${options.no_model_switch}, cc=${n.health.max_cc}, idle=$idle_ms ms)\n")
+    serve_bound(slots, options.api_key, pool, handle, move server, watchers)
+    if slots.cfg.state_file is .Some(file) { remove_state(file) }
 }

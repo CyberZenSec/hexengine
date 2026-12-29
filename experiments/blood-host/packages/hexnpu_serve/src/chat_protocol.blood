@@ -7,6 +7,7 @@ pub enum ApiProtocol {
 }
 
 pub struct ParsedChatReq {
+    pub backend: Option<str> = .None,
     pub req_model: str,
     pub msgs: Vec<hexnpu_tok.ChatMessage>,
     pub max_tokens: u32,
@@ -256,6 +257,11 @@ priv fn request_sampling(root: std.json.Cursor) -> hexnpu_tok.SamplerConfig {
     cfg
 }
 
+priv fn json_backend(root: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if root.get_field("backend")? is .Some(value) { return .Some(value.as_str()?) }
+    .None
+}
+
 pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedChatReq, hexnpu_ir.SchemaError> {
     if body.len() == 0u64 { return .Err(hexnpu_ir.SchemaError.EmptyBody) }
     let check_cur = std.json.Cursor.new(body)
@@ -396,6 +402,7 @@ pub fn parse_chat_request(body: [u8], protocol: ApiProtocol) -> Result<ParsedCha
     }
 
     .Ok(ParsedChatReq {
+        backend: json_backend(root) catch { _ => return .Err(.MalformedJson { offset: 0 }) },
         req_model: req_model, msgs: msgs, max_tokens: max_tokens, temp: sampling.temperature.to_f32(),
         sampling: sampling, logprobs: logprobs, top_logprobs: top_logprobs, include_usage: include_usage,
         stream, enable_thinking, json_schema, has_tools,

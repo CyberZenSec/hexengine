@@ -929,17 +929,30 @@ priv bundle TestServerRuntime = {
     std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim, LiveChatDevices,
 }
 
-priv fn test_runtime(cc: u16, prefix_cache: bool = true, alias: str = "", locked: bool = false) -> ServerRuntime
+priv fn test_runtime(cc: u16, prefix_cache: bool = true, alias: str = "", locked: bool = false) -> UnitCommon
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     let .Ok(opts) = parse_run(["serve", "--cc", "$cc"]) else { fail hexnpu_cdsp.NpuError.InitFailed(-22) }
     let .Ok(compile) = compile_options(opts) else { fail hexnpu_cdsp.NpuError.InitFailed(-22) }
     prepare_runtime("", "", asr_policy(opts, compile), compile, 6000, .None, 0, cc, prefix_cache, alias, locked)?
 }
 
+priv fn test_slots(move rt: UnitCommon) -> ServerSlots
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } fails { hexnpu_cdsp.NpuError } {
+    errdefer close_common(move rt)
+    let g = test_runtime(1, true, "", rt.no_model_switch)?
+    g.backend = .Gpu
+    g.requested = .Gpu
+    g.model_dirs = rt.model_dirs.clone()
+    let slots = assemble_slots(move rt, unit_device(true), move g, unit_device(false), .Npu)
+    // These protocol fixtures advertise a resident model without opening a driver.
+    Shared.with_mutex(slots.npu) { mut n => n.state.info.active = n.state.info.has_llm }
+    slots
+}
+
 test "prefix affinity picks the longest free match within the request namespace" {
     provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, TestServerRuntime } {
         let rt = test_runtime(2)?
-        defer server_runtime_close(move rt)
+        defer close_common(move rt)
         let ns = request_namespace(rt, 0, "a")
         let other = request_namespace(rt, 0, "b")
         remember_prompt(mut rt, 0, ns, [1, 9])
@@ -959,7 +972,7 @@ test "prefix affinity picks the longest free match within the request namespace"
 test "single slot reuse requires the resident namespace and resets the trie on change" {
     provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, TestServerRuntime } {
         let rt = test_runtime(1)?
-        defer server_runtime_close(move rt)
+        defer close_common(move rt)
         let ns = request_namespace(rt, 0, "")
         let other = request_namespace(rt, 64, "")
         remember_prompt(mut rt, 0, ns, [1, 2])
@@ -977,7 +990,7 @@ test "disabled prefix caching skips lookups and always admits the first free slo
     provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, TestServerRuntime } {
         for cc in [1u16, 2] {
             let rt = test_runtime(cc, false)?
-            defer server_runtime_close(move rt)
+            defer close_common(move rt)
             let ns = request_namespace(rt, 0, "a")
             remember_prompt(mut rt, cc.to_u64() - 1, ns, [1, 2])
             let (slot, n) = admit_prompt(mut rt, 1, ns, [1, 2, 3])?
@@ -990,7 +1003,7 @@ test "disabled prefix caching skips lookups and always admits the first free slo
 test "failed waves invalidate only affected slots including synchronous decode" {
     provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, TestServerRuntime } {
         let rt = test_runtime(3)?
-        defer server_runtime_close(move rt)
+        defer close_common(move rt)
         let ns = request_namespace(rt, 0, "a")
         for i in 0..3u64 { remember_prompt(mut rt, i, ns, [1, 2]) }
         clear_slot_kv(mut rt, 0)
@@ -1018,7 +1031,7 @@ test "engine reset drops the resident prefix and all slot histories" {
         assert rt.active_namespace == 0 && rt.slot_namespaces == [0, 0, 0]
         assert rt.slot_kv_tokens.len() == 3
         for slot in rt.slot_kv_tokens { assert slot.is_empty() }
-        server_runtime_close(move rt)
+        close_common(move rt)
     }
 }
 
@@ -1060,21 +1073,22 @@ test "ready SSE siblings dispatch with zero virtual delay on pull, finish or dis
             let a = http.RequestMeta { request_id: 1, conn_id: http.ConnId { slot: 1, gen: 1 } }
             let b = http.RequestMeta { request_id: 2, conn_id: http.ConnId { slot: 2, gen: 1 } }
             for meta in [a, b] {
-                let slot = rt.scheduler.admit(meta.request_id) catch { e => { server_runtime_close(move rt); fail e } }
+                let slot = rt.scheduler.admit(meta.request_id) catch { e => { close_common(move rt); fail e } }
                 let fl = ready_flight(req, slot, meta.conn_id, .OpenAi)
                 if meta.request_id == 1 || event != "finish" { fl.max_tokens = 3 }
                 rt.active_flight.push_linear(move fl)
             }
-            let state = Shared.new_mutex(move rt)
-            defer drop_server_runtime_shared(move state)
-            provide { HexEngineHttpExchange(state.share(), "", .None) } {
+            let state = test_slots(move rt)?
+            defer server_slots_close(move state)
+            provide { HexEngineHttpExchange(state, "", .None, .None, .None) } {
                 std.sys.Clock.Test.advance(std.time.millis(10))
                 let out = std.bytes.Bytes.new()
                 let start = std.sys.Clock.now()
                 assert http.Exchange.pull(a, http.FlightId.new(1), mut out) == .Wait
                 std.sys.Clock.Test.advance(std.time.nanos(249_000))
                 assert http.Exchange.pull(a, http.FlightId.new(1), mut out) == .Wait
-                Shared.with_mutex(state) { r =>
+                Shared.with_mutex(state.npu) { slot =>
+                    let r: view UnitCommon = slot.state.common.view_linear()[0]
                     assert r.wave_pos == [0, 0]
                     assert r.active_flight.any { f => f.flight_id == 1 && f.wait_since_ns == start }
                 }
@@ -1087,7 +1101,8 @@ test "ready SSE siblings dispatch with zero virtual delay on pull, finish or dis
                     let step = http.Exchange.pull(b, http.FlightId.new(2), mut out)
                     assert step == (if event == "finish" { http.PullStep.Done } else { .More })
                 }
-                let last = Shared.with_mutex(state) { r =>
+                let last = Shared.with_mutex(state.npu) { slot =>
+                    let r: view UnitCommon = slot.state.common.view_linear()[0]
                     assert r.wave_pos[0] == 1 && r.wave_pos[1] == (if event == "pull" { 1u32 } else { 0 })
                     assert r.wave_flights.is_empty()
                     r.last_activity_ms
@@ -1135,27 +1150,32 @@ test "ticker wakes a parked SSE stream at 250 us when its sibling never pulls" {
         let a = http.RequestMeta { request_id: 1, conn_id: http.ConnId { slot: 1, gen: 1 } }
         let b = http.RequestMeta { request_id: 2, conn_id: http.ConnId { slot: 2, gen: 1 } }
         for meta in [a, b] {
-            let slot = rt.scheduler.admit(meta.request_id) catch { e => { server_runtime_close(move rt); fail e } }
+            let slot = rt.scheduler.admit(meta.request_id) catch { e => { close_common(move rt); fail e } }
             let fl = ready_flight(req, slot, meta.conn_id, .OpenAi)
             fl.max_tokens = 3
             rt.active_flight.push_linear(move fl)
         }
-        let state = Shared.new_mutex(move rt)
-        defer drop_server_runtime_shared(move state)
+        let state = test_slots(move rt)?
+        defer server_slots_close(move state)
         let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
         std.sys.Clock.Test.advance(std.time.millis(10))
         let start = std.sys.Clock.now()
-        provide { HexEngineHttpExchange(state.share(), "", .Some(handle.share())), IdleReleaseTicker(state.share(), handle.share()),
+        let wake: Option<http.ServerHandle> = .Some(handle.share())
+        let tick = handle.share()
+        defer tick.release()
+        provide { HexEngineHttpExchange(state, "", move wake, .None, .None), IdleReleaseTicker(state, tick, .None),
                   http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, PartialWavePoll(move handle, start) } {
             let out = std.bytes.Bytes.new()
             assert http.Exchange.pull(a, http.FlightId.new(1), mut out) == .Wait
-            Shared.with_mutex(state) { r =>
+            Shared.with_mutex(state.npu) { slot =>
+                    let r: view UnitCommon = slot.state.common.view_linear()[0]
                 assert r.wave_pos == [0, 0] && r.active_flight.len() == 2
                 assert r.active_flight.any { f => f.flight_id == 1 && waiting_for_wave(f) && f.wait_since_ns == start }
                 assert r.active_flight.any { f => f.flight_id == 2 && f.terminal == .Running && f.has_next_tok }
             }
             server.run()?
-            Shared.with_mutex(state) { r =>
+            Shared.with_mutex(state.npu) { slot =>
+                    let r: view UnitCommon = slot.state.common.view_linear()[0]
                 // With no engine, only the submitted row reaches BackendFailed.
                 assert r.wave_pos == [1, 0] && r.wave_flights.is_empty()
                 assert r.last_activity_ms == start / 1_000_000
@@ -1198,7 +1218,9 @@ priv fn probe_flight(cc: u16, event: FlightTerminal, stream: bool, empty_pick: b
     fails { hexnpu_cdsp.NpuError, BatchError } {
     let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hi"}]}"#, .OpenAi) else { assert false; return }
     let rt = test_runtime(cc)?
-    defer server_runtime_close(move rt)
+    defer close_common(move rt)
+    let dev = unit_device(true)
+    defer close_device(move dev)
     rt.tok = flight_tokenizer()
     let slot = rt.scheduler.admit(1)?
     let fl = ready_flight(req, slot, http.ConnId { slot: 1, gen: 1 }, .OpenAi)
@@ -1215,20 +1237,20 @@ priv fn probe_flight(cc: u16, event: FlightTerminal, stream: bool, empty_pick: b
         if cc > 1 && !empty_pick {
             let buffered = event == .StopToken
             if !buffered {
-                let (_, step, woke) = pull_chat(mut rt, 1, 0)
+                let (_, step, woke) = pull_chat(mut rt, mut dev, 1, 0)
                 assert step == .More && woke
             }
-            assert !server_step_multi_seq_wave(mut rt, 0)
+            assert !server_step_multi_seq_wave(mut rt, mut dev, 0)
             let after = rt.active_flight.view_linear()
             if buffered { assert after[0].has_next_tok && after[0].next_tok == 0 }
             else { assert after[0].terminal == event }
         }
-        let (out, step, _) = pull_chat(mut rt, 1, 0)
+        let (out, step, _) = pull_chat(mut rt, mut dev, 1, 0)
         if event.is_failed() { assert step is .Abort && out.is_empty() }
         else { assert step is .Done && out.contains("[DONE]") && out.contains(finish_field(event)) }
         assert rt.active_flight.is_empty()
     } else {
-        let reply = sync_chat_reply(mut rt, move fl, 0)
+        let reply = sync_chat_reply(mut rt, mut dev, move fl, 0)
         if event.is_failed() {
             assert reply.status == 503 && (std.bytes.to_str(reply.body.as_bytes()) ?? "").contains("npu_error")
         } else { assert response_text(reply).contains(finish_field(event)) }
@@ -1452,7 +1474,9 @@ test "managed HTTP authenticates every API route before parsing or switching" {
         assert rt.model_dirs.is_empty()
         rt.has_llm = true
         rt.gguf_path = "/models/model.gguf"
-        provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "secret", .None) } {
+        let slots = test_slots(move rt)?
+        defer server_slots_close(move slots)
+        provide { HexEngineHttpExchange(slots, "secret", .None, .None, .None) } {
             let api = http.TestServer.new()?
             let health = api.get("/health")
             assert health.status == 200 && std.json.decode_bytes<HealthReply>(health.body)?.model == "llama-3.2-1b-npu"
@@ -1489,7 +1513,9 @@ test "an alias without a lock preserves discovery and replaces the file ID" {
         let rt = test_runtime(1, true, "org/recipe")?
         rt.has_llm = true
         rt.gguf_path = "/models/model.gguf"
-        provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "", .None) } {
+        let slots = test_slots(move rt)?
+        defer server_slots_close(move slots)
+        provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
             let response = http.TestServer.new()?.get("/v1/models")
             let list = std.json.decode_bytes<HubModelList>(response.body)?
             assert list.data.len() == 2
@@ -1513,18 +1539,20 @@ test "pkg/http routes, busy responses and closing one of two real exchange fligh
         let ns = request_namespace(rt, 0, "")
         remember_prompt(mut rt, 0, ns, [1, 2])
         let .Ok((first, _)) = (try admit_prompt(mut rt, 11, ns, [1, 2, 3])) else {
-            server_runtime_close(move rt)
+            close_common(move rt)
             assert false
             return
         }
         let .Ok((second, _)) = (try admit_prompt(mut rt, 12, ns, [1, 2, 3])) else {
-            server_runtime_close(move rt)
+            close_common(move rt)
             assert false
             return
         }
         rt.active_flight.push_linear(ready_flight(req, first, conn, .OpenAi))
         rt.active_flight.push_linear(ready_flight(req, second, other, .Anthropic))
-        provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "", .None) } {
+        let slots = test_slots(move rt)?
+        defer server_slots_close(move slots)
+        provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
             check_exchange_routes()?
             let api = http.TestServer.new()?
             http.Exchange.on_close(http.RequestMeta { request_id: 11, conn_id: other }, .PeerClosed)
@@ -1621,13 +1649,13 @@ test "single flight flushes each SSE token over TCP without a ticker" {
         let .Ok(req) = parse_chat_request(r#"{"messages":[{"content":"hi"}],"stream":true}"#, .OpenAi) else { assert false; return }
         let rt = test_runtime(1)?
         rt.tok = hexnpu_tok.tokenizer_from_vocab_and_merges(["<eos>", "first", "second", "third"], [], [0], .Raw)
-        let slot = rt.scheduler.admit(1) catch { e => { server_runtime_close(move rt); fail e } }
+        let slot = rt.scheduler.admit(1) catch { e => { close_common(move rt); fail e } }
         let fl = ready_flight(req, slot, http.ConnId { slot: 0, gen: 1 }, .OpenAi)
         fl.max_tokens = 3
         fl.queued_toks = [2, 3]
         rt.active_flight.push_linear(move fl)
-        let rt_s = Shared.new_mutex(move rt)
-        defer drop_server_runtime_shared(move rt_s)
+        let rt_s = test_slots(move rt)?
+        defer server_slots_close(move rt_s)
         let (srv, h) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200 })?
         defer h.release()
         let port = srv.port()
@@ -1639,7 +1667,8 @@ test "single flight flushes each SSE token over TCP without a ticker" {
                 h.shutdown()
                 ok
             }
-            let ran = provide { HexEngineHttpExchange(rt_s.share(), "", .Some(h.share())) } {
+            let wake: Option<http.ServerHandle> = .Some(h.share())
+            let ran = provide { HexEngineHttpExchange(rt_s, "", move wake, .None, .None) } {
                 provide { QueuedStream(ack.share()), http.Ticker.None, http.WorkerLane.None, http.PipeLane.None, http.SseHub.None } {
                     let result: Option<()> = try srv.run()
                     result.is_some()

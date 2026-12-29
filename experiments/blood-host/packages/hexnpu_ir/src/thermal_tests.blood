@@ -158,3 +158,18 @@ test "active accelerator ignores unrelated heat and guards CPU emergencies" {
     r.cpu_c = 96
     assert thermal_eval_domain(r, th, .NpuCoStream).state == .Guard
 }
+
+test "shared heat budget requires two busy units and clamps the ramp" {
+    let both = SocThermalState { npu_busy: true, gpu_busy: true }
+    assert soc_dual_backoff_ms(both) == 0
+    let hot = SocThermalState { cpu_c: 88, ..both }
+    assert soc_dual_backoff_ms(SocThermalState { npu_busy: false, ..hot }) == 0
+    assert soc_dual_backoff_ms(SocThermalState { gpu_busy: false, ..hot }) == 0
+    assert soc_dual_backoff_ms(hot) == 50
+    assert soc_dual_backoff_ms(SocThermalState { cpu_c: 93, ..both }) == 100
+    assert soc_dual_backoff_ms(SocThermalState { cpu_c: std.i32.MAX, ..both }) == 150
+    assert soc_dual_backoff_ms(SocThermalState { npu_c: 67, gpu_c: 60, ..both }) == 0
+    assert soc_dual_backoff_ms(SocThermalState { npu_c: 66, gpu_c: 61, ..both }) == 0
+    assert soc_dual_backoff_ms(SocThermalState { npu_c: 67, gpu_c: 61, ..both }) == 50
+    assert soc_dual_backoff_ms(SocThermalState { npu_c: 100, gpu_c: 85, ..both }) == 150
+}

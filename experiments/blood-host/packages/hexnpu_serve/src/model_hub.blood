@@ -339,18 +339,17 @@ priv struct HubModelList {
     data: Vec<HubModelCard>,
 }
 
-pub fn format_openai_models_json(models: [DiscoveredModel], active_model_id: str) -> str {
+pub fn format_openai_models_json(
+    models: [DiscoveredModel], active_model_id: str, registered: [(DiscoveredModel, bool)] = [],
+) -> str {
     let data: Vec<HubModelCard> = Vec.with_capacity(models.len())
     let active_stripped = strip_gguf_ext(active_model_id)
     for m in models {
+        if (registered.any { pair => pair.0.id == m.id || pair.0.path == m.path }) { continue }
         let is_active = !active_model_id.is_empty() && (m.id == active_model_id || m.id == active_stripped)
-        data.push(HubModelCard {
-            id: m.id.clone(), object: "model", created: 0, owned_by: "hexengine",
-            active: is_active, selectable: is_chat_selectable_model(m),
-            size_bytes: m.size_bytes,
-            kind: m.kind.clone(), backend_hint: m.backend_hint.clone(),
-        })
+        data.push(model_card(m, is_active))
     }
+    for (model, active) in registered { data.push(model_card(model, active)) }
     std.json.encode(HubModelList { object: "list", data })
 }
 

@@ -1,0 +1,139 @@
+namespace hexnpu_serve
+
+@derive(Copy)
+priv enum StepJob {
+    Decode(u64),
+    Wave,
+    Idle(u64),
+}
+
+priv fn release_idle(mut rt: UnitCommon, mut dev: UnitDevice, now_ms: u64)
+    needs { hexnpu_cdsp.Runtime, ChatDevices, std.sys.Stdio } {
+    if !rt.active_flight.is_empty() || !should_release_idle_cdsp(.IdleActive, rt.last_activity_ms, now_ms, rt.idle_timeout_ms) { return }
+    let released = release_chat_engine(mut rt, mut dev)
+    if dev.active_asr.try_pop() is .Some(asr) {
+        ChatDevices.close_asr(dev.slots[0], move asr)
+        rt.asr_active = false
+        released = true
+    }
+    if released {
+        clear_all_kv_state(mut rt)
+        rt.idle_releases += 1
+        server_log("[hexnpu-server] Idle timeout, released Hexagon CDSP\n")
+    }
+}
+
+priv fn run_step(slots: ServerSlots, unit: TargetBackend, job: StepJob) needs { RequestRuntime } {
+    let .Some((rt, dev)) = take_unit(slots, unit, true) else { return }
+    defer restore_unit(slots, unit, move rt, move dev)
+    if job is .Idle(now) {
+        release_idle(mut rt, mut dev, now)
+        return
+    }
+    set_thermal_busy(slots, unit, true)
+    defer set_thermal_busy(slots, unit, false)
+    if job is .Decode(fid) {
+        let index = rt.active_flight.find_index { fl => fl.flight_id == fid }
+        if index is .Some(i) && rt.active_flight.try_remove(i) is .Some(fl) {
+            if waiting_for_wave(fl) {
+                fl.terminal = flight_boundary(fl)
+                if fl.terminal == .Running { server_decode_next(mut rt, mut dev, mut fl) }
+            }
+            rt.active_flight.push_linear(move fl)
+        }
+    } else {
+        let _ = dispatch_ready_wave(mut rt, mut dev, std.sys.Clock.now())
+    }
+    rt.last_activity_ms = std.sys.Clock.now() / 1_000_000
+}
+
+priv fn step_worker(slots: ServerSlots, unit: TargetBackend, queue: std.sync.Channel<StepJob>, h: http.ServerHandle)
+    needs { RequestRuntime } {
+    while (try queue.recv()) is .Ok(job) {
+        run_step(slots, unit, job)
+        h.wake()
+    }
+}
+
+// Reserve one job per device before publishing it. The consumer always
+// sees a restored engine. No sends or wake calls run under a tracked lock.
+priv fn submit_step(slots: ServerSlots, unit: TargetBackend, tx: std.sync.Sink<StepJob>, job: StepJob) -> bool {
+    if tx.try_send(job) is .Ok(_) { return true }
+    let waiters = if unit == .Gpu {
+        Shared.with_mutex(slots.gpu) { mut g => g.state.pending = false; detach_waiters(mut g.state) }
+    } else {
+        Shared.with_mutex(slots.npu) { mut n => n.state.pending = false; detach_waiters(mut n.state) }
+    }
+    wake_unit(move waiters)
+    false
+}
+
+priv fn pull_unit(
+    slots: ServerSlots, fid: u64, step_tx: Option<std.sync.Sink<StepJob>>, wake_h: Option<http.ServerHandle>, mut out: std.bytes.Bytes,
+) -> http.PullStep needs { RequestRuntime } {
+    let unit = flight_unit(fid)
+    let .Some((rt, dev)) = take_unit(slots, unit) else { return .Wait }
+    let live = step_tx.is_some() && wake_h.is_some()
+    let now = std.sys.Clock.now()
+    let (chunk, step, woke) = pull_chat(mut rt, mut dev, fid, now, live)
+    let job: Option<StepJob> = .None
+    if live {
+        if wave_ready(rt, now) { job = .Some(.Wave) }
+        else if rt.max_cc == 1 && step == .Wait { job = .Some(.Decode(fid)) }
+    }
+    restore_unit(slots, unit, move rt, move dev, job.is_some())
+    out.push_str(chunk)
+    if job is .Some(work) && step_tx is .Some(tx) {
+        if !submit_step(slots, unit, tx, work) { return .Abort }
+    }
+    if wake_h is .Some(h) && (woke || step == .More) {
+        h.wake()
+        if step == .More { return .Wait }
+    }
+    step
+}
+
+priv fn close_flight(
+    slots: ServerSlots, id: u64, meta: http.RequestMeta, tx: Option<std.sync.Sink<StepJob>>, wake_h: Option<http.ServerHandle>,
+) needs { RequestRuntime } {
+    let unit = flight_unit(id)
+    let .Some((rt, dev)) = take_unit(slots, unit, false, .Some(id)) else { return }
+    let now = std.sys.Clock.now()
+    if (rt.active_flight.any { fl => fl.flight_id == id && flight_matches_request(fl.request_id, fl.conn_id, meta.request_id, meta.conn_id) }) {
+        cancel_flight(mut rt, id, now / 1_000_000)
+    }
+    let live = tx.is_some() && wake_h.is_some()
+    let pending = live && wave_ready(rt, now)
+    let woke = !live && dispatch_ready_wave(mut rt, mut dev, now)
+    restore_unit(slots, unit, move rt, move dev, pending)
+    if pending && tx is .Some(sender) { let _ = submit_step(slots, unit, sender, .Wave) }
+    if woke && wake_h is .Some(h) { h.wake() }
+}
+
+priv fn idle_tick(slots: ServerSlots, now_ms: u64, tx: Option<std.sync.Sink<StepJob>>) -> bool needs { RequestRuntime } {
+    let n = unit_info(slots, .Npu)
+    if n.busy { return false }
+    let idle = n.active && n.health.active_flights == 0 && should_release_idle_cdsp(.IdleActive, n.last_ms, now_ms, n.idle_ms)
+    if !idle && (n.health.max_cc <= 1 || n.health.active_flights == 0) { return false }
+    let .Some((rt, dev)) = take_unit(slots, .Npu) else { return false }
+    let now = std.sys.Clock.now()
+    let ready = wave_ready(rt, now)
+    if tx is .Some(sender) && (ready || idle) {
+        restore_unit(slots, .Npu, move rt, move dev, true)
+        let _ = submit_step(slots, .Npu, sender, if ready { .Wave } else { .Idle(now_ms) })
+        return false
+    }
+    defer restore_unit(slots, .Npu, move rt, move dev)
+    if ready { return dispatch_ready_wave(mut rt, mut dev, now) }
+    if idle { release_idle(mut rt, mut dev, now_ms) }
+    false
+}
+
+priv layer IdleReleaseTicker(slots: ServerSlots, wake_h: http.ServerHandle, move tx: Option<std.sync.Sink<StepJob>>)
+    : http.Ticker needs { RequestRuntime } {
+    defer release_step_tx(move tx)
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        if idle_tick(slots, now_ms, tx) { wake_h.wake() }
+        .Continue
+    }
+}

@@ -67,19 +67,64 @@ priv linear struct ResidentGpu {
 
 // Keep the driver boundary injectable. Tokenization, KV admission, sampling
 // and wire protocols all run above it, including in socket-free tests.
-priv service ChatDevices {
+priv shareable service ChatDevices {
     fn open_npu(slot: hexnpu_cdsp.CdspSlot, path: str, root: str, opts: hexnpu_cdsp.CompileOptions)
         -> hexnpu_cdsp.ActiveServerEngine fails { hexnpu_cdsp.NpuError }
+    fn close_npu(slot: hexnpu_cdsp.CdspSlot, move eng: hexnpu_cdsp.ActiveServerEngine)
+    fn prefill_npu(mut eng: hexnpu_cdsp.ActiveServerEngine, ids: [u32], reuse: u64, base: u32, command: hexnpu_ir.RingState,
+        mut input: [f32], mut output: [f32]) fails { hexnpu_cdsp.NpuError }
+    fn step_npu(mut eng: hexnpu_cdsp.ActiveServerEngine, input: [f32], rows: u32, pos: u32, mut output: [f32])
+        fails { hexnpu_cdsp.NpuError }
+    fn wave_npu(mut eng: hexnpu_cdsp.ActiveServerEngine, input: [f32], bases: [u32], positions: [u32], mut output: [f32])
+        fails { hexnpu_cdsp.NpuError }
+    fn open_asr(slot: hexnpu_cdsp.CdspSlot, path: str, fmt: hexnpu_ir.KvFmt, policy: hexnpu_ir.QuantPolicy)
+        -> hexnpu_cdsp.ActiveAsrEngine fails { hexnpu_cdsp.NpuError }
+    fn close_asr(slot: hexnpu_cdsp.CdspSlot, move eng: hexnpu_cdsp.ActiveAsrEngine)
+    fn transcribe(mut eng: hexnpu_cdsp.ActiveAsrEngine, req: ParsedTranscriptionReq)
+        -> hexnpu_cdsp.AsrResult fails { hexnpu_cdsp.NpuError }
     fn open_gpu(path: str, opts: hexnpu_cdsp.CompileOptions) -> ResidentGpu fails { hexnpu_cdsp.NpuError }
     fn step_gpu(mut sess: hexnpu_gpu.AdrenoSession, input: [f32], mut output: [f32], pos: u32, rows: u32)
         fails { hexnpu_cdsp.NpuError }
     fn close_gpu(move sess: hexnpu_gpu.AdrenoSession)
 }
 
-priv layer LiveChatDevices: ChatDevices needs { std.sys.Fs, std.tasks.Tasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+priv layer LiveChatDevices: ChatDevices needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
     fn open_npu(slot: hexnpu_cdsp.CdspSlot, path: str, root: str, opts: hexnpu_cdsp.CompileOptions)
         -> hexnpu_cdsp.ActiveServerEngine fails { hexnpu_cdsp.NpuError } {
         hexnpu_cdsp.active_engine_open(slot, path, root, opts)?
+    }
+
+    fn close_npu(slot: hexnpu_cdsp.CdspSlot, move eng: hexnpu_cdsp.ActiveServerEngine) {
+        hexnpu_cdsp.active_engine_close(slot, move eng)
+    }
+
+    fn prefill_npu(mut eng: hexnpu_cdsp.ActiveServerEngine, ids: [u32], reuse: u64, base: u32, command: hexnpu_ir.RingState,
+        mut input: [f32], mut output: [f32]) fails { hexnpu_cdsp.NpuError } {
+        hexnpu_cdsp.active_engine_prefill_slot_conv(mut eng, ids, reuse, base, command, mut input, mut output)?
+    }
+
+    fn step_npu(mut eng: hexnpu_cdsp.ActiveServerEngine, input: [f32], rows: u32, pos: u32, mut output: [f32])
+        fails { hexnpu_cdsp.NpuError } {
+        hexnpu_cdsp.active_engine_step_batch(mut eng, input, rows, pos, mut output)?
+    }
+
+    fn wave_npu(mut eng: hexnpu_cdsp.ActiveServerEngine, input: [f32], bases: [u32], positions: [u32], mut output: [f32])
+        fails { hexnpu_cdsp.NpuError } {
+        hexnpu_cdsp.active_engine_step_multi_seq(mut eng, input, bases, positions, mut output)?
+    }
+
+    fn open_asr(slot: hexnpu_cdsp.CdspSlot, path: str, fmt: hexnpu_ir.KvFmt, policy: hexnpu_ir.QuantPolicy)
+        -> hexnpu_cdsp.ActiveAsrEngine fails { hexnpu_cdsp.NpuError } {
+        hexnpu_cdsp.active_asr_open_policy(slot, path, fmt, policy)?
+    }
+
+    fn close_asr(slot: hexnpu_cdsp.CdspSlot, move eng: hexnpu_cdsp.ActiveAsrEngine) {
+        hexnpu_cdsp.active_asr_close(slot, move eng)
+    }
+
+    fn transcribe(mut eng: hexnpu_cdsp.ActiveAsrEngine, req: ParsedTranscriptionReq)
+        -> hexnpu_cdsp.AsrResult fails { hexnpu_cdsp.NpuError } {
+        hexnpu_cdsp.active_asr_transcribe_bytes(mut eng, req.wav_bytes, req.language, req.transcript_style, 0)?
     }
 
     fn open_gpu(path: str, opts: hexnpu_cdsp.CompileOptions) -> ResidentGpu fails { hexnpu_cdsp.NpuError } {
@@ -100,33 +145,48 @@ priv layer LiveChatDevices: ChatDevices needs { std.sys.Fs, std.tasks.Tasks, hex
     }
 }
 
-priv fn close_chat_engine(slot: hexnpu_cdsp.CdspSlot, move engine: ChatEngine) needs { hexnpu_cdsp.Runtime, ChatDevices } {
+priv fn close_gpu_engine(move eng: ResidentGpu) needs { hexnpu_cdsp.Runtime, ChatDevices } {
+    let ResidentGpu { sess, vocab, .. } = eng
+    ChatDevices.close_gpu(move sess)
+    hexnpu_cdsp.compiled_vocab_close(move vocab)
+}
+
+priv fn close_chat_engine(slots: [hexnpu_cdsp.CdspSlot], move engine: ChatEngine) needs { hexnpu_cdsp.Runtime, ChatDevices } {
     match move engine {
-        .Npu(eng) => hexnpu_cdsp.active_engine_close(slot, move eng)
-        .Gpu(eng) => {
-            let ResidentGpu { sess, vocab, .. } = eng
-            ChatDevices.close_gpu(move sess)
-            hexnpu_cdsp.compiled_vocab_close(move vocab)
-        }
+        .Npu(eng) => ChatDevices.close_npu(slots[0], move eng)
+        .Gpu(eng) => close_gpu_engine(move eng)
     }
 }
 
+priv fn check_pair(npu: str, gpu: str, ctx: u32, gpu_ctx: u32, asr: bool) -> Result<(), str> needs { std.sys.Fs } {
+    let ram = available_ram()
+    let n = model_fit_input(npu, ctx, ram, true, .UnknownArm64)
+    let g = model_fit_input(gpu, gpu_ctx, ram, false, .UnknownArm64)
+    let pair = hexnpu_ir.evaluate_dual_fit(n, g, ram)
+    if !pair.fits { return .Err(pair.reason) }
+    if asr && hexnpu_ir.classify_arch_family(n.arch) != .CohereAsr {
+        return .Err("--asr-model requires a Cohere speech model")
+    }
+    .Ok(())
+}
+
 priv fn open_chat_engine(
-    rt: ServerRuntime, path: str, arch: str, reload: bool,
+    rt: UnitCommon, slots: [hexnpu_cdsp.CdspSlot], path: str, arch: str, reload: bool, requested: TargetBackend,
 ) -> (ChatEngine, hexnpu_cdsp.CompileOptions) needs { std.sys.Fs, std.sys.Stdio, ChatDevices } fails { ChatOpenError } {
     let opts = rt.configured
     if !reload { opts.ctx_len = rt.compile_opts.ctx_len }
-    let bytes = if rt.requested == .Auto {
+    let bytes = if requested == .Auto {
         let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
             std.sys.IoError { .. } => fail ChatOpenError { backend: .Npu, cause: .GgufFailed(-2) }
         }
         info.len
     } else { 0u64 }
-    let choice = choose_optimal_backend(rt.requested, bytes, opts.ctx_len, BackendHints {})
+    let choice = choose_optimal_backend(requested, bytes, opts.ctx_len, BackendHints {})
     if choice.recommended_kv_q4 && opts.recipe_mode == .Auto && !opts.kv_explicit { opts.kv_fmt = .Q4_0 }
     let npu_only = hexnpu_ir.npu_only_arch(arch)
-    if npu_only && rt.requested == .Gpu { fail ChatOpenError { backend: .Gpu, cause: .GgufFailed(-37) } }
+    if npu_only && requested == .Gpu { fail ChatOpenError { backend: .Gpu, cause: .GgufFailed(-37) } }
     if choice.backend == .Npu || npu_only {
+        if slots.is_empty() { fail ChatOpenError { backend: .Npu, cause: .InvalidHex2(-90) } }
         // On model switches keep the existing CDSP context step-down. A
         // missing driver or catalog cannot be fixed by shrinking KV.
         let base = opts.ctx_len
@@ -137,7 +197,7 @@ priv fn open_chat_engine(
         }
         for ctx in contexts {
             let cand = hexnpu_cdsp.CompileOptions { ctx_len: ctx, ..opts }
-            match try { ChatDevices.open_npu(rt.slot, path, rt.cache_root, cand.for_arch(arch))? } {
+            match try { ChatDevices.open_npu(slots[0], path, rt.cache_root, cand.for_arch(arch))? } {
                 .Ok(eng) => return (.Npu(move eng), cand)
                 .Err(e) => {
                     last = e
@@ -145,7 +205,15 @@ priv fn open_chat_engine(
                 }
             }
         }
-        if npu_only || !retry_on_gpu(rt.requested, choice.backend, last) { fail ChatOpenError { backend: .Npu, cause: last } }
+        if npu_only || !retry_on_gpu(requested, choice.backend, last) { fail ChatOpenError { backend: .Npu, cause: last } }
+        // With automatic routing the pair is known only after the CDSP
+        // open failed. Validate the speech plus GPU budget before upload.
+        if !rt.asr_gguf_path.is_empty() {
+            if check_pair(rt.asr_gguf_path, path, opts.ctx_len, opts.ctx_len, true) is .Err(message) {
+                std.sys.Stdio.eprintln("[hexnpu-server] $message")
+                fail ChatOpenError { backend: .Gpu, cause: .GgufFailed(-37) }
+            }
+        }
         log_gpu_fallback(last)
     }
     opts.cc = 1
@@ -153,7 +221,7 @@ priv fn open_chat_engine(
     (.Gpu(move eng), opts)
 }
 
-priv fn install_chat_engine(mut rt: ServerRuntime, move engine: ChatEngine, opts: hexnpu_cdsp.CompileOptions)
+priv fn install_chat_engine(mut rt: UnitCommon, mut dev: UnitDevice, move engine: ChatEngine, opts: hexnpu_cdsp.CompileOptions)
     needs { hexnpu_cdsp.Runtime, ChatDevices } fails { ChatOpenError } {
     rt.eagle3 = .None
     rt.backend = if engine is .Gpu(_) { .Gpu } else { .Npu }
@@ -170,7 +238,7 @@ priv fn install_chat_engine(mut rt: ServerRuntime, move engine: ChatEngine, opts
             rt.wave_pos = Vec.filled(m, 0u32)
         } else if !eng.sess.has_conv && rt.spec_mode == .Eagle3 && !rt.eagle3_path.is_empty() {
             let draft = hexnpu_cdsp.active_engine_load_eagle3(eng, rt.eagle3_path) catch { e => {
-                close_chat_engine(rt.slot, move engine)
+                close_chat_engine(dev.slots, move engine)
                 fail ChatOpenError { backend: .Npu, cause: e }
             }}
             rt.eagle3 = .Some(move draft)
@@ -178,7 +246,7 @@ priv fn install_chat_engine(mut rt: ServerRuntime, move engine: ChatEngine, opts
     }
     rt.compile_opts = opts
     rt.slot_cap = compute_slot_cap(opts.ctx_len, rt.max_cc)
-    rt.active_eng.push_linear(move engine)
+    dev.active_eng.push_linear(move engine)
 }
 
 priv fn prefill_gpu(

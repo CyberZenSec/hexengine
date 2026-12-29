@@ -1357,13 +1357,14 @@ int hex2_vk_step(hex2_vk_ctx_t *ctx, const float *x_in, float *x_out,
                 uint32_t q_norm_off, k_norm_off, rope_freq_off;
                 uint32_t kv_base_u32, kv_stride_u32, kv_rows, flags;
                 float    eps;
+                uint32_t seq_off;
             } pp = {
                 m_tokens, pos, ctx->hdr.n_heads, ctx->hdr.n_kv_heads, ctx->hdr.head_dim,
                 ctx->hdr.rope_dim ? ctx->hdr.rope_dim : ctx->hdr.head_dim,
                 ctx->slot_off[HEX2_SLOT_Q], ctx->slot_off[HEX2_SLOT_K], ctx->slot_off[HEX2_SLOT_V],
                 ins->aux0 >> 2, ins->aux1 >> 2, ctx->hdr.sram_rope_freq_off >> 2,
                 ctx->layer_kv_off_u32[l], ctx->kv_stride_u32, kv_rows, prep_flags,
-                ctx->hdr.rms_eps,
+                ctx->hdr.rms_eps, 0U,
             };
             ctx->fn.CmdPushConstants(ctx->cmd, ctx->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                      0, sizeof(pp), &pp);
@@ -1393,12 +1394,14 @@ int hex2_vk_step(hex2_vk_ctx_t *ctx, const float *x_in, float *x_out,
                 uint32_t kv_base_u32, kv_stride_u32, kv_rows, sliding_window;
                 uint32_t flags, gate_off;
                 float    scale;
+                uint32_t seq_off;
+                float    attn_softcap;
             } ap = {
                 m_tokens, pos, ctx->hdr.n_heads, ctx->hdr.n_kv_heads, ctx->hdr.head_dim,
                 ctx->slot_off[HEX2_SLOT_Q], ctx->slot_off[HEX2_SLOT_OUT],
                 ctx->layer_kv_off_u32[l], ctx->kv_stride_u32, kv_rows, sw,
                 attn_flags, 0U,
-                1.0f / sqrtf((float)ctx->hdr.head_dim),
+                1.0f / sqrtf((float)ctx->hdr.head_dim), 0U, 0.0f,
             };
             ctx->fn.CmdPushConstants(ctx->cmd, ctx->pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT,
                                      0, sizeof(ap), &ap);

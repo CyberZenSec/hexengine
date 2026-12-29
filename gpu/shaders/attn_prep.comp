@@ -7,6 +7,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer SramBuf  { float sram[]; };
 layout(set = 0, binding = 1) buffer          SlotsBuf { float slots[]; };
+layout(set = 0, binding = 1) readonly buffer SlotsUintBuf { uint slots_u[]; };
 layout(set = 1, binding = 0) buffer          KvBuf    { uint  kv[]; };
 
 layout(push_constant) uniform PC {
@@ -27,6 +28,7 @@ layout(push_constant) uniform PC {
     uint  kv_rows;
     uint  flags; /* bit0:NEOX, bit1:QK_NORM, bit2:NO_ROPE, bit3:RING, bits[5:4]:kv_type (0=Q8_0,1=Q4_0,2=FP16) */
     float eps;
+    uint  seq_off;
 } pc;
 
 shared float sh[256];
@@ -114,7 +116,15 @@ void main() {
     const bool no_rope = (pc.flags & 4u) != 0u;
     const bool ring    = (pc.flags & 8u) != 0u;
     const uint kv_type = (pc.flags >> 4) & 3u;
-    const uint pos     = pc.pos0 + m;
+    uint pos, slot;
+    if (pc.seq_off == 0u) {
+        pos = pc.pos0 + m;
+        slot = ring ? (pos % pc.kv_rows) : pos;
+    } else {
+        const uint row_base = slots_u[pc.seq_off + m];
+        pos = slots_u[pc.seq_off + 64u + m];
+        slot = row_base + pos;
+    }
 
     /* Load Q or K head into shared memory */
     const uint src_base = is_q ? (pc.q_off + m * q_dim + h * hd)
@@ -157,7 +167,6 @@ void main() {
             slots[src_base + d] = sh[d];
         }
     } else {
-        const uint slot = ring ? (pos % pc.kv_rows) : pos;
         const uint head_u32 = (kv_type == 2u) ? (hd >> 1)
                             : (kv_type == 1u) ? ((hd >> 5) * 5u)
                                               : ((hd >> 5) * 9u);

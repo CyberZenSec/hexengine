@@ -379,9 +379,17 @@ test "dense GGUF routes runnable families and rejects unsupported operations on 
         let plan = plan_dense_gguf(dense_arch_fixture(arch, 2), caps, dense_loop_options())?
         assert plan.ir_proof.n_matmuls == 7 && plan.jobs.len() == 7
     }
-    for arch in ["gemma2", "gemma3", "command-r"] {
+    for arch in ["gemma2", "gemma3"] {
+        // The generic fixture lacks Gemma's post norms.
+        assert (try plan_dense_gguf(dense_arch_fixture(arch, 2), caps, dense_loop_options())).is_err()
+        let bytes = gemma_fixture(arch)
+        let tensors: Map<str, GgufTensorLoc> = Map.new()
+        gguf_index_shard_bytes(0, bytes, mut tensors)?
+        for npu in [true, false] { assert parse_dense_gguf_meta(bytes, tensors, npu)?.contract.act == .GeGlu }
+    }
+    for arch in ["lfm2", "lfm3", "command-r"] {
         let bytes = dense_arch_fixture(arch, 2)
-        assert (try plan_dense_gguf(bytes, caps, dense_loop_options())).is_err()
+        if arch == "command-r" { assert (try plan_dense_gguf(bytes, caps, dense_loop_options())).is_err() }
         let tensors: Map<str, GgufTensorLoc> = Map.new()
         gguf_index_shard_bytes(0, bytes, mut tensors)?
         assert (try parse_dense_gguf_meta(bytes, tensors, false)) is .Err(NpuError.GgufFailed(-37))
@@ -725,7 +733,7 @@ test "LFM3 compiles causal, local and ShortConv layers with padded gates and opt
     assert plan_dense_gguf(lfm_fixture(7, 4, true, true, 0), caps, opts)?.sram.layers[0].post_attn == 0
 }
 
-priv fn gemma_fixture(arch: str, period: u32 = 0, post: bool = true) -> std.bytes.Bytes {
+pub fn gemma_fixture(arch: str, period: u32 = 0, post: bool = true) -> std.bytes.Bytes {
     let w = std.bytes.Bytes.new()
     let data = std.bytes.Bytes.new()
     let g3 = arch == "gemma3"

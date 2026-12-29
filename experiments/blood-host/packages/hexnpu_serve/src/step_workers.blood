@@ -110,30 +110,42 @@ priv fn close_flight(
     if woke && wake_h is .Some(h) { h.wake() }
 }
 
-priv fn idle_tick(slots: ServerSlots, now_ms: u64, tx: Option<std.sync.Sink<StepJob>>) -> bool needs { RequestRuntime } {
-    let n = unit_info(slots, .Npu)
-    if n.busy { return false }
-    let idle = n.active && n.health.active_flights == 0 && should_release_idle_cdsp(.IdleActive, n.last_ms, now_ms, n.idle_ms)
-    if !idle && (n.health.max_cc <= 1 || n.health.active_flights == 0) { return false }
-    let .Some((rt, dev)) = take_unit(slots, .Npu) else { return false }
+priv fn tick_unit(slots: ServerSlots, unit: TargetBackend, now_ms: u64, tx: Option<std.sync.Sink<StepJob>>) -> bool
+    needs { RequestRuntime } {
+    let info = unit_info(slots, unit)
+    if info.busy { return false }
+    let idle = unit == .Npu && info.active && info.health.active_flights == 0 &&
+        should_release_idle_cdsp(.IdleActive, info.last_ms, now_ms, info.idle_ms)
+    if !idle && (info.health.max_cc <= 1 || info.health.active_flights == 0) { return false }
+    let .Some((rt, dev)) = take_unit(slots, unit) else { return false }
     let now = std.sys.Clock.now()
     let ready = wave_ready(rt, now)
     if tx is .Some(sender) && (ready || idle) {
-        restore_unit(slots, .Npu, move rt, move dev, true)
-        let _ = submit_step(slots, .Npu, sender, if ready { .Wave } else { .Idle(now_ms) })
+        restore_unit(slots, unit, move rt, move dev, true)
+        let _ = submit_step(slots, unit, sender, if ready { .Wave } else { .Idle(now_ms) })
         return false
     }
-    defer restore_unit(slots, .Npu, move rt, move dev)
+    defer restore_unit(slots, unit, move rt, move dev)
     if ready { return dispatch_ready_wave(mut rt, mut dev, now) }
     if idle { release_idle(mut rt, mut dev, now_ms) }
     false
 }
 
-priv layer IdleReleaseTicker(slots: ServerSlots, wake_h: http.ServerHandle, move tx: Option<std.sync.Sink<StepJob>>)
-    : http.Ticker needs { RequestRuntime } {
-    defer release_step_tx(move tx)
+priv fn idle_tick(
+    slots: ServerSlots, now_ms: u64, npu_tx: Option<std.sync.Sink<StepJob>>, gpu_tx: Option<std.sync.Sink<StepJob>>,
+) -> bool needs { RequestRuntime } {
+    let n = tick_unit(slots, .Npu, now_ms, npu_tx)
+    let g = tick_unit(slots, .Gpu, now_ms, gpu_tx)
+    n || g
+}
+
+priv layer IdleReleaseTicker(
+    slots: ServerSlots, wake_h: http.ServerHandle, move npu_tx: Option<std.sync.Sink<StepJob>>, move gpu_tx: Option<std.sync.Sink<StepJob>>,
+): http.Ticker needs { RequestRuntime } {
+    defer release_step_tx(move npu_tx)
+    defer release_step_tx(move gpu_tx)
     fn on_tick(now_ms: u64) -> http.TickAction {
-        if idle_tick(slots, now_ms, tx) { wake_h.wake() }
+        if idle_tick(slots, now_ms, npu_tx, gpu_tx) { wake_h.wake() }
         .Continue
     }
 }

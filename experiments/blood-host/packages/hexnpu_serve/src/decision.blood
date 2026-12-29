@@ -411,7 +411,7 @@ priv fn decision_step(
             let result = try {
                 for (start, end) in spans {
                     if start == end { continue }
-                    prefill_gpu(mut eng, work.active[..end], start, mut work.hidden) catch { e => fail decision_device_error(true, e) }
+                    prefill_gpu(mut eng, work.active[..end], start, work.base, mut work.hidden) catch { e => fail decision_device_error(true, e) }
                 }
                 decision_rows(eng.vocab, mut eng.sk, work.hidden, ids, policy, sequence, true)?
             }

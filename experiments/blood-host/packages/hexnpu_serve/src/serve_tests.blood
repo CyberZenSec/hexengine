@@ -1163,7 +1163,7 @@ test "ticker wakes a parked SSE stream at 250 us when its sibling never pulls" {
         let wake: Option<http.ServerHandle> = .Some(handle.share())
         let tick = handle.share()
         defer tick.release()
-        provide { HexEngineHttpExchange(state, "", move wake, .None, .None), IdleReleaseTicker(state, tick, .None),
+        provide { HexEngineHttpExchange(state, "", move wake, .None, .None), IdleReleaseTicker(state, tick, .None, .None),
                   http.SseHub.None, http.WorkerLane.None, http.PipeLane.None, PartialWavePoll(move handle, start) } {
             let out = std.bytes.Bytes.new()
             assert http.Exchange.pull(a, http.FlightId.new(1), mut out) == .Wait

@@ -26,8 +26,20 @@ float sigmoid_f(float x) { return 1.0 / (1.0 + exp(-x)); }
 vec4  sigmoid_v(vec4 x)  { return 1.0 / (1.0 + exp(-x)); }
 float silu_f(float x)    { return x * sigmoid_f(x); }
 vec4  silu_v(vec4 x)     { return x * sigmoid_v(x); }
-float gelu_f(float x)    { return x * sigmoid_f(1.5957691216 * x * (1.0 + 0.044715 * x * x)); }
-vec4  gelu_v(vec4 x)     { return x * sigmoid_v(1.5957691216 * x * (1.0 + 0.044715 * x * x)); }
+
+float gelu_f(float x) {
+    if (x <= -10.0) return 0.0;
+    if (x >= 10.0) return x;
+    float z = clamp(1.5957691216 * x * (1.0 + 0.044715 * x * x), -80.0, 80.0);
+    return x * sigmoid_f(z);
+}
+
+vec4 gelu_v(vec4 x) {
+    vec4 cx = clamp(x, vec4(-10.0), vec4(10.0));
+    vec4 z = clamp(1.5957691216 * cx * (vec4(1.0) + 0.044715 * cx * cx), vec4(-80.0), vec4(80.0));
+    vec4 y = x * sigmoid_v(z);
+    return mix(mix(y, vec4(0.0), lessThanEqual(x, vec4(-10.0))), x, greaterThanEqual(x, vec4(10.0)));
+}
 
 void main() {
     const uint total = pc.M * pc.N;

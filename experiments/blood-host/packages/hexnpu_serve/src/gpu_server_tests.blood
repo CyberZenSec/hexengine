@@ -91,6 +91,9 @@ priv struct DeviceTrace {
     opens: u64 = 0,
     closes: u64 = 0,
     steps: u64 = 0,
+    gpu_cc: u16 = 0,
+    ring_kv: bool = false,
+    gpu_rows: Vec<(u32, u32)> = [],
     fail_at: Option<u32> = .None,
     nan_at: Option<u32> = .None,
     tokens: Vec<u64> = [2, 2, 2, 0],
@@ -118,6 +121,18 @@ priv fn mock_npu_step(trace: Shared<Mutex<DeviceTrace>>, pos: u32, mut output: [
     if id == 128 { fail .StepFailed(-5) }
     for f in mut output { f = 0.0 }
     output[id] = 100.0
+}
+
+priv fn mock_gpu_row(trace: Shared<Mutex<DeviceTrace>>, base: u32, pos: u32, mut output: [f32])
+    fails { hexnpu_cdsp.NpuError } {
+    let (id, value) = Shared.with_mutex(trace) { mut t =>
+        t.gpu_rows.push((base, pos))
+        let id = t.tokens.get_cloned(pos.to_u64()) ?? 0
+        (if t.fail_at == .Some(pos) { 128u64 } else { id }, if t.nan_at == .Some(pos) { std.f32.NAN } else { 100.0f32 })
+    }
+    if id == 128 { fail .StepFailed(-5) }
+    for f in mut output { f = 0.0 }
+    output[id] = value
 }
 
 priv layer TestChatDevices(move trace: Shared<Mutex<DeviceTrace>>): ChatDevices
@@ -180,7 +195,6 @@ priv layer TestChatDevices(move trace: Shared<Mutex<DeviceTrace>>): ChatDevices
     }
 
     fn open_gpu(path: str, opts: hexnpu_cdsp.CompileOptions) -> ResidentGpu fails { hexnpu_cdsp.NpuError } {
-        assert opts.cc == 1
         Shared.with_mutex(trace) { t =>
             assert t.opens == t.closes
             if t.single_chat { assert t.npu_opens == t.npu_closes }
@@ -192,22 +206,30 @@ priv layer TestChatDevices(move trace: Shared<Mutex<DeviceTrace>>): ChatDevices
             fail .InitFailed(-71)
         }}
         let sk = hexnpu_cdsp.compiled_vocab_build_sketch(vocab, 256)
-        Shared.with_mutex(trace) { mut t => t.opens += 1 }
-        ResidentGpu { sess, vocab, sk, monitor: hexnpu_cdsp.thermal_monitor_init(4), ring_kv: false }
+        let ring_kv = Shared.with_mutex(trace) { mut t => t.opens += 1; t.gpu_cc = opts.cc; t.ring_kv }
+        ResidentGpu { sess, vocab, sk, monitor: hexnpu_cdsp.thermal_monitor_init(4), ring_kv }
     }
 
     fn step_gpu(mut sess: hexnpu_gpu.AdrenoSession, input: [f32], mut output: [f32], pos: u32, rows: u32)
         fails { hexnpu_cdsp.NpuError } {
         assert rows > 0 && rows <= 32 && rows <= sess.max_seq - pos
         assert input.len() == rows.to_u64() * 128 && output.len() == input.len()
-        let (id, value) = Shared.with_mutex(trace) { mut t =>
-            t.steps += 1
-            let id = t.tokens.get_cloned(pos.to_u64() + rows.to_u64() - 1) ?? 0
-            (if t.fail_at == .Some(pos) { 128u64 } else { id }, if t.nan_at == .Some(pos) { std.f32.NAN } else { 100.0f32 })
+        Shared.with_mutex(trace) { mut t => t.steps += 1 }
+        for i in 0..rows.to_u64() {
+            mock_gpu_row(trace, 0, pos + i.to_u32(), mut output[i * 128..(i + 1) * 128])?
         }
-        if id == 128 { fail .StepFailed(-5) }
-        for f in mut output { f = 0.0 }
-        output[output.len() - 128 + id] = value
+        sess.step_count += 1
+    }
+
+    fn wave_gpu(mut sess: hexnpu_gpu.AdrenoSession, input: [f32], bases: [u32], positions: [u32], mut output: [f32])
+        fails { hexnpu_cdsp.NpuError } {
+        assert !bases.is_empty() && bases.len() == positions.len() && bases.len() <= hexnpu_gpu.ADRENO_MAX_TOKENS
+        assert input.len() == bases.len() * 128 && output.len() == input.len()
+        Shared.with_mutex(trace) { mut t => t.steps += 1; assert !t.ring_kv }
+        for i in 0..bases.len() {
+            assert bases[i] < sess.max_seq && positions[i] < sess.max_seq - bases[i]
+            mock_gpu_row(trace, bases[i], positions[i], mut output[i * 128..(i + 1) * 128])?
+        }
         sess.step_count += 1
     }
 
@@ -268,7 +290,7 @@ test "resident GPU serves both HTTP protocols and releases weights before reload
                 provide { HexEngineHttpExchange(shared, "", .None, .None, .None) } {
                     let api = http.TestServer.new()?
                     let h = std.json.decode_bytes<HealthReply>(api.get("/health").body)?
-                    assert h.backend == "gpu" && h.max_cc == 1 && !h.cdsp_active && h.model == "first"
+                    assert h.backend == "gpu" && h.max_cc == 4 && !h.cdsp_active && h.model == "first"
                     let models = std.json.decode_bytes<HubModelList>(api.get("/v1/models").body)?
                     assert models.data.len() == 3
                     assert models.data.any { m => m.id == "first" && m.active && m.backend_hint == "gpu" }
@@ -415,8 +437,8 @@ test "resident GPU releases slots after disconnect, step errors and failed picks
                         let _ = gpu_chat(api, path, r#","stream":true"#)
                     }
                     assert std.json.decode_bytes<HealthReply>(api.get("/health").body)?.active_flights == 0
-                    assert Shared.with_mutex(trace) { t => t.steps == 1 }
-                    assert Shared.with_mutex(shared.gpu) { g => !g.state.common.view_linear()[0].active_kv_tokens.is_empty() }
+                    assert Shared.with_mutex(trace) { t => t.steps == 2 }
+                    assert Shared.with_mutex(shared.gpu) { g => !g.state.common.view_linear()[0].slot_kv_tokens[0].is_empty() }
                     // A bad first pick precedes the SSE headers. A later one aborts the open stream.
                     for at in [0u32, 1] {
                         Shared.with_mutex(trace) { mut t => t.nan_at = .Some(at) }
@@ -427,7 +449,7 @@ test "resident GPU releases slots after disconnect, step errors and failed picks
                             assert Shared.with_mutex(shared.gpu) { g =>
                                 let rt: view UnitCommon = g.state.common.view_linear()[0]
                                 rt.scheduler.is_slot_free(0) && rt.active_flight.is_empty() &&
-                                rt.active_kv_tokens.is_empty() && rt.prefix_trie.len() == 0
+                                rt.slot_kv_tokens[0].is_empty() && rt.prefix_trie.len() == 0
                             }
                         }
                     }
@@ -450,6 +472,32 @@ test "resident GPU releases slots after disconnect, step errors and failed picks
                 }
             }
             assert Shared.with_mutex(trace) { t => t.opens == 1 && t.closes == 1 }
+        }
+    }
+}
+
+test "Gemma 2 and 3 GPU compilation preserves scaled embeddings, final softcap and SWA rings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        assert gpu_gguf_ext(gpu_fixture(false, "gemma2"), "gemma2", 2)?.sliding_window == [4096u32, 0]
+        if !hexnpu_gpu.test_has_adreno() { return }
+        let dir = std.r#test.TempDir.with_prefix("gpu_gemma_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Ok(args) = parse_run(["serve", "--ctx", "512", "--cc", "4"]) else { assert false; return }
+        let .Ok(opts) = compile_options(args) else { assert false; return }
+        for arch in ["gemma2", "gemma3"] {
+            let path = std.path.join(dir.path(), "$arch.gguf")
+            std.sys.Fs.write(path, hexnpu_cdsp.gemma_fixture(arch).into_vec())?
+            let CompiledGgufGpu { sess, vocab, ring_kv, .. } = compile_gguf_to_adreno(path, opts)?
+            defer hexnpu_gpu.adreno_session_close(move sess)
+            defer hexnpu_cdsp.compiled_vocab_close(move vocab)
+            assert ring_kv && vocab.hdr.head_dim == 256 && vocab.emb_scale == 16.0 && vocab.final_logit_softcap == 2.0
+            let input = [0.0f32; 256]
+            let output = [0.0f32; 256]
+            hexnpu_cdsp.compiled_vocab_read_emb(vocab, 0, mut input)?
+            assert input[0] == 16.0
+            assert (try hexnpu_gpu.adreno_session_step_multi_seq(mut sess, input, mut output, [0], [0])) is .Err(.StepFailed(-5))
+            let _ = hexnpu_gpu.adreno_session_step(mut sess, input, mut output, 0, 1)?
+            for x in output { assert std.f32.is_finite(x) }
         }
     }
 }

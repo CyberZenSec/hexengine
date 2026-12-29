@@ -113,7 +113,7 @@ priv fn publish_flights(owners: Shared<Vec<FlightOwner>>, rt: UnitCommon) {
     let gpu = rt.backend == .Gpu
     owners.with { entries =>
         let start = if gpu { 16u64 } else { 0u64 }
-        let end = if gpu { 17u64 } else { rt.scheduler.capacity() }
+        let end = std.num.min(start + rt.scheduler.capacity(), entries.len())
         for i in start..end {
             publish_owner(entries[i], rt.active_flight.view_linear(), i - start)
         }
@@ -217,7 +217,7 @@ priv fn assemble_slots(
     let thermal = n.thermal.share()
     Shared.release_mutex(std.mem.replace(mut g.thermal, thermal.share()))
     let entries: Vec<FlightOwner> = []
-    for _ in 0..17 { entries.push(FlightOwner { id: std.sync.Atomic.new(0), conn: std.sync.Atomic.new(0), request: std.sync.Atomic.new(0) }) }
+    for _ in 0..32 { entries.push(FlightOwner { id: std.sync.Atomic.new(0), conn: std.sync.Atomic.new(0), request: std.sync.Atomic.new(0) }) }
     let owners = Shared.new(move entries)
     publish_flights(owners, n)
     publish_flights(owners, g)

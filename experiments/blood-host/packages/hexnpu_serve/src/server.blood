@@ -115,7 +115,7 @@ priv fn prefill_and_pick(
         }
         .Gpu(eng) => {
             let result = try {
-                prefill_gpu(mut eng, ids, reuse, mut hidden)?
+                prefill_gpu(mut eng, ids, reuse, base, mut hidden)?
                 server_pick_token(eng.vocab, mut eng.sk, hidden, mut sampler, mut grammars, tok)
             }
             engines.push_linear(.Gpu(move eng))
@@ -296,13 +296,8 @@ priv fn server_step_multi_seq_wave(mut rt: UnitCommon, mut dev: UnitDevice, now_
     }
     let m = rt.wave_flights.len()
     if m == 0 { return woke }
-    let engine: Option<hexnpu_cdsp.ActiveServerEngine> = match dev.active_eng.try_pop() {
-        .Some(.Npu(eng)) => .Some(move eng)
-        .Some(.Gpu(g)) => { dev.active_eng.push_linear(.Gpu(move g)); .None }
-        .None => .None
-    }
     rt.last_activity_ms = now_ms
-    let .Some(eng) = move engine else {
+    let .Some(engine) = dev.active_eng.try_pop() else {
         while rt.wave_flights.try_pop() is .Some(fl) {
             fl.terminal = .BackendFailed
             clear_slot_kv(mut rt, fl.kv_slot.to_u64())
@@ -310,35 +305,60 @@ priv fn server_step_multi_seq_wave(mut rt: UnitCommon, mut dev: UnitDevice, now_
         }
         return true
     }
-    let dim = hexnpu_cdsp.active_engine_dim(eng)
     thermal_pause(mut rt, false)
-    let step = try {
-        let wave = rt.wave_flights.view_linear()
-        for r in 0..m {
-            hexnpu_cdsp.active_engine_read_emb(eng, wave[r].last_emitted_tok, mut rt.wave_in[r * dim..(r + 1) * dim])?
+    match move engine {
+        .Npu(eng) => {
+            let dim = hexnpu_cdsp.active_engine_dim(eng)
+            let step = try {
+                read_wave_embeddings(mut rt, eng.vocab, dim)?
+                ChatDevices.wave_npu(mut eng, rt.wave_in[..m * dim],
+                    rt.wave_base[..m], rt.wave_pos[..m], mut rt.wave_out[..m * dim])?
+            }
+            finish_wave(mut rt, eng.vocab, mut eng.sk, dim, step.is_ok())
+            dev.active_eng.push_linear(.Npu(move eng))
         }
-        ChatDevices.wave_npu(mut eng, rt.wave_in[..m * dim],
-            rt.wave_base[..m], rt.wave_pos[..m], mut rt.wave_out[..m * dim])?
+        .Gpu(eng) => {
+            let dim = eng.sess.dim.to_u64()
+            let _ = hexnpu_cdsp.thermal_monitor_step(mut eng.monitor, false)
+            let step = try {
+                read_wave_embeddings(mut rt, eng.vocab, dim)?
+                ChatDevices.wave_gpu(mut eng.sess, rt.wave_in[..m * dim],
+                    rt.wave_base[..m], rt.wave_pos[..m], mut rt.wave_out[..m * dim])?
+            }
+            finish_wave(mut rt, eng.vocab, mut eng.sk, dim, step.is_ok())
+            dev.active_eng.push_linear(.Gpu(move eng))
+        }
     }
-    if step.is_ok() {
+    true
+}
+
+priv fn read_wave_embeddings(mut rt: UnitCommon, vocab: hexnpu_cdsp.CompiledVocab, dim: u64) fails { hexnpu_cdsp.NpuError } {
+    let wave = rt.wave_flights.view_linear()
+    for r in 0..wave.len() {
+        hexnpu_cdsp.compiled_vocab_read_emb(vocab, wave[r].last_emitted_tok, mut rt.wave_in[r * dim..(r + 1) * dim])?
+    }
+}
+
+priv fn finish_wave(
+    mut rt: UnitCommon, vocab: hexnpu_cdsp.CompiledVocab, mut sk: hexnpu_cdsp.SketchLm, dim: u64, ok: bool,
+) needs { std.tasks.Tasks } {
+    if ok {
         rt.batched_steps += 1
-        rt.batched_rows += m
+        rt.batched_rows += rt.wave_flights.len()
     }
     while rt.wave_flights.try_pop() is .Some(fl) {
         let idx = rt.wave_flights.len()
         let slot = fl.kv_slot.to_u64()
-        if step.is_ok() {
+        if ok {
             rt.slot_kv_tokens[slot].push(fl.last_emitted_tok)
             fl.kv_pos += 1
             let row = rt.wave_out[idx * dim..(idx + 1) * dim]
-            let next = server_pick_token(eng.vocab, mut eng.sk, row, mut fl.sampler, mut fl.grammar_list, rt.tok)
+            let next = server_pick_token(vocab, mut sk, row, mut fl.sampler, mut fl.grammar_list, rt.tok)
             flight_pick(mut fl, next)
         } else { fl.terminal = .BackendFailed }
         if fl.terminal.is_failed() { clear_slot_kv(mut rt, slot) }
         rt.active_flight.push_linear(move fl)
     }
-    dev.active_eng.push_linear(.Npu(move eng))
-    true
 }
 
 priv fn flight_grammar_done(fl: SseGenFlight) -> bool {
@@ -437,7 +457,11 @@ priv fn server_decode_next(mut rt: UnitCommon, mut dev: UnitDevice, mut fl: SseG
             let result = try {
                 hexnpu_cdsp.compiled_vocab_read_emb(g.vocab, cur_tok, mut fl.batch_in)?
                 let _ = hexnpu_cdsp.thermal_monitor_step(mut g.monitor, false)
-                ChatDevices.step_gpu(mut g.sess, fl.batch_in, mut fl.batch_out, fl.kv_pos, 1)?
+                if fl.kv_base == 0 {
+                    ChatDevices.step_gpu(mut g.sess, fl.batch_in, mut fl.batch_out, fl.kv_pos, 1)?
+                } else {
+                    ChatDevices.wave_gpu(mut g.sess, fl.batch_in, [fl.kv_base], [fl.kv_pos], mut fl.batch_out)?
+                }
                 server_pick_token(g.vocab, mut g.sk, fl.batch_out, mut fl.sampler, mut fl.grammar_list, rt.tok)
             }
             dev.active_eng.push_linear(.Gpu(move g))
@@ -612,8 +636,8 @@ priv fn boot_slots(
     errdefer close_common(move n)
     let nd = unit_device(true)
     errdefer close_device(move nd)
-    let gopts = hexnpu_cdsp.CompileOptions { ctx_len: gpu_ctx, cc: 1, ..compile_opts }
-    let g = prepare_runtime(gpu_path, "", asr_policy, gopts, idle_ms, .None, 0, 1, prefix_cache,
+    let gopts = hexnpu_cdsp.CompileOptions { ctx_len: gpu_ctx, cc: max_cc_req, ..compile_opts }
+    let g = prepare_runtime(gpu_path, "", asr_policy, gopts, idle_ms, .None, 0, max_cc_req, prefix_cache,
         if gpu_primary { options.alias } else { "" }, options.no_model_switch, .Gpu)?
     errdefer close_common(move g)
     let gd = unit_device(false)
@@ -634,6 +658,12 @@ priv fn boot_slots(
             std.mem.swap(mut n.tok, mut g.tok)
             std.mem.swap(mut n.gv_list, mut g.gv_list)
             std.mem.swap(mut nd.active_eng, mut gd.active_eng)
+            std.mem.swap(mut n.wave_in, mut g.wave_in)
+            std.mem.swap(mut n.wave_out, mut g.wave_out)
+            std.mem.swap(mut n.wave_base, mut g.wave_base)
+            std.mem.swap(mut n.wave_pos, mut g.wave_pos)
+            g.max_cc = n.max_cc
+            g.slot_cap = n.slot_cap
             g.compile_opts = n.compile_opts
             n.compile_opts = n.configured
             n.max_cc = n.scheduler.capacity().to_u16()
@@ -650,8 +680,8 @@ priv fn boot_slots(
     assemble_slots(move n, move nd, move g, move gd, if gpu_primary { .Gpu } else { .Npu })
 }
 
-priv fn tick_interval(n: UnitSnapshot) -> u64 {
-    if n.health.max_cc > 1 { 4 } else { 1000 }
+priv fn tick_interval(n: UnitSnapshot, g: UnitSnapshot) -> u64 {
+    if n.health.max_cc > 1 || g.health.max_cc > 1 { 4 } else { 1000 }
 }
 
 priv fn release_step_tx(move tx: Option<std.sync.Sink<StepJob>>) {
@@ -717,7 +747,7 @@ priv fn serve_bound(
                 defer stop_unit_waits(slots)
                 provide {
                     HexEngineHttpExchange(slots, key, move wake, move nt, move gt),
-                    IdleReleaseTicker(slots, handle, .Some(npu.sink())),
+                    IdleReleaseTicker(slots, handle, .Some(npu.sink()), .Some(gpu.sink())),
                     http.WorkerLane.FromPool(pool), http.PipeLane.None,
                 } {
                     try {
@@ -752,9 +782,10 @@ pub fn run_http_server(
     defer server_slots_close(move slots)
     let pool = new_http_pool()?
     defer pool.release()
-    let n = unit_info(slots, .Npu)
+    let (n, g) = unit_snapshots(slots)
+    let cc = if primary_unit(slots, n) == .Gpu { g.health.max_cc } else { n.health.max_cc }
     let cfg = http.ServerConfig {
-        addr: options.host.bits(), port, tick_ms: .Some(tick_interval(n)),
+        addr: options.host.bits(), port, tick_ms: .Some(tick_interval(n, g)),
         config: http.Config { max_body: 32u64 * 1024u64 * 1024u64 },
     }
     let (server, handle) = http.BoundServer.bind(move cfg) catch { _ => fail HttpStartError.Bind }
@@ -763,7 +794,7 @@ pub fn run_http_server(
     let record = server_record(slots, options.host.text(), bound_port, std.os.current_pid(), std.time.wall_ns() / 1_000_000_000)
     slots.cfg.state_file = publish_state(state_file_path(), record)
     let auth = if options.api_key.is_empty() { "off" } else { "on" }
-    server_log("[hexnpu-server] Listening on http://${options.host.text()}:$bound_port (backend=${record.backend}, auth=$auth, locked=${options.no_model_switch}, cc=${n.health.max_cc}, idle=$idle_ms ms)\n")
+    server_log("[hexnpu-server] Listening on http://${options.host.text()}:$bound_port (backend=${record.backend}, auth=$auth, locked=${options.no_model_switch}, cc=$cc, idle=$idle_ms ms)\n")
     serve_bound(slots, options.api_key, pool, handle, move server, watchers)
     if slots.cfg.state_file is .Some(file) { remove_state(file) }
 }

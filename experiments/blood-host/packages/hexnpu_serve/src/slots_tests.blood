@@ -111,11 +111,11 @@ test "CDSP idle release and ASR handoff leave a live GPU flight resident" {
         provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
             let slots = dual_fixture(dir.path(), true, true, 2)?
             defer server_slots_close(move slots)
-            assert tick_interval(unit_info(slots, .Npu)) == 4
+            assert tick_interval(unit_info(slots, .Npu), unit_info(slots, .Gpu)) == 4
             let (server, h) = http.BoundServer.bind(http.ServerConfig {})?
             defer server.close()
             defer h.release()
-            provide { HexEngineHttpExchange(slots, "", .None, .None, .None), IdleReleaseTicker(slots, h, .None) } {
+            provide { HexEngineHttpExchange(slots, "", .None, .None, .None), IdleReleaseTicker(slots, h, .None, .None) } {
                 let api = http.TestServer.new()?
                 let meta = http.RequestMeta { request_id: 18, route_id: 3, conn_id: http.ConnId { slot: 7, gen: 1 } }
                 let req = mock_request("gpu", true)?
@@ -159,7 +159,7 @@ test "speech plus GPU starts both and rejects explicit unavailable chat units" {
         provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
             let slots = dual_fixture(dir.path(), false, true)?
             defer server_slots_close(move slots)
-            assert tick_interval(unit_info(slots, .Npu)) == 1000
+            assert tick_interval(unit_info(slots, .Npu), unit_info(slots, .Gpu)) == 1000
             provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
                 let api = http.TestServer.new()?
                 let h = health_reply(slots)
@@ -265,6 +265,11 @@ test "single auto switches GPU to NPU and back with one resident model and a new
             defer server_slots_close(move slots)
             let state = std.path.join(dir.path(), "state.json")
             assert read_state(state)?.units == ["gpu"]
+            assert Shared.with_mutex(slots.gpu) { g =>
+                let rt: view UnitCommon = g.state.common.view_linear()[0]
+                rt.max_cc == 4 && rt.slot_cap == 256 && rt.wave_in.len() == 512 && rt.wave_out.len() == 512 &&
+                    rt.wave_base.len() == 4 && rt.wave_pos.len() == 4
+            }
             std.sys.Fs.write(std.path.join(dir.path(), "second.gguf"), gpu_fixture())?
             provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
                 let api = http.TestServer.new()?
@@ -309,7 +314,7 @@ test "a failed auto replacement leaves an already sleeping NPU asleep" {
             std.sys.Fs.write(std.path.join(dir.path(), "broken.gguf"), gpu_fixture())?
             let none: Option<std.sync.Sink<StepJob>> = .None
             defer release_step_tx(move none)
-            assert !idle_tick(slots, 6000, none)
+            assert !idle_tick(slots, 6000, none, none)
             let path = std.path.join(dir.path(), "state.json")
             let sleeping = read_state(path)?
             assert sleeping.model == "first" && sleeping.units.is_empty()
@@ -393,7 +398,7 @@ test "a single explicit or fallback GPU chat model leaves CDSP available for spe
                 assert h.npu_active && h.gpu_active && h.asr_model == "speech"
                 let none: Option<std.sync.Sink<StepJob>> = .None
                 defer release_step_tx(move none)
-                assert !idle_tick(slots, 6000, none)
+                assert !idle_tick(slots, 6000, none, none)
                 let after = health_reply(slots)
                 assert !after.npu_active && after.idle_releases == 1 && after.gpu_active
                 provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
@@ -404,6 +409,86 @@ test "a single explicit or fallback GPU chat model leaves CDSP available for spe
                 assert Shared.with_mutex(trace) { t => t.opens == 1 && t.closes == 0 && t.asr_opens == 2 && t.asr_closes == 1 }
             }
             assert Shared.with_mutex(trace) { t => t.opens == t.closes && t.asr_opens == t.asr_closes && t.npu == (if backend == .Auto { 1 } else { 0 }) }
+        }
+    }
+}
+
+test "GPU ring KV keeps one full-context slot on explicit and fallback opens" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("gpu_ring_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { ring_kv: true })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
+            for backend in [TargetBackend.Gpu, .Auto] {
+                let slots = single_fixture(dir.path(), backend, 1024, 4)?
+                defer server_slots_close(move slots)
+                assert health_reply(slots).max_cc == 1 && health_reply(slots).gpu_active
+                assert Shared.with_mutex(slots.gpu) { g =>
+                    let rt: view UnitCommon = g.state.common.view_linear()[0]
+                    rt.slot_cap == 1024 && rt.wave_base.is_empty()
+                }
+                provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
+                    let api = http.TestServer.new()?
+                    assert gpu_chat(api, "/v1/chat/completions", r#","stream":true"#).body_text()?.contains("[DONE]")
+                    assert health_reply(slots).batched_steps == 0
+                }
+            }
+            assert Shared.with_mutex(trace) { t => t.gpu_cc == 4 && t.opens == 2 && t.closes == 2 }
+        }
+    }
+}
+
+test "GPU ticker dispatches a partial wave after 250 us and keeps idle weights resident" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("gpu_tick_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { tokens: Vec.filled(64, 2) })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Clock.Test } {
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Gpu)?
+            let cap = rt.slot_cap
+            let slots = gpu_slots(move rt, move dev)?
+            defer server_slots_close(move slots)
+            let (n, g) = unit_snapshots(slots)
+            assert n.health.max_cc == 1 && g.health.max_cc == 4 && tick_interval(n, g) == 4
+            let none: Option<std.sync.Sink<StepJob>> = .None
+            defer release_step_tx(move none)
+            provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
+                let body = r#"{"messages":[{"content":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],"max_tokens":2,"stream":true}"#
+                for worker in [false, true] {
+                    let queue = std.sync.Channel.new<StepJob>(1)
+                    defer queue.release()
+                    let tx: Option<std.sync.Sink<StepJob>> = if worker { .Some(queue.sink()) } else { .None }
+                    defer release_step_tx(move tx)
+                    let a = http.RequestMeta { route_id: 3, request_id: 1, conn_id: http.ConnId { slot: 1, gen: 1 } }
+                    let b = http.RequestMeta { route_id: 3, request_id: 2, conn_id: http.ConnId { slot: 2, gen: 1 } }
+                    let .Pull { .. } = handle_request(slots, "", a, mock_request("gpu", true)?) else { assert false; return }
+                    let .Pull { flight, .. } = handle_request(slots, "", b, mock_post("/v1/chat/completions", body)?) else { assert false; return }
+                    let out = std.bytes.Bytes.new()
+                    assert http.Exchange.pull(b, flight, mut out) == .Wait
+                    std.sys.Clock.Test.advance(std.time.nanos(249_000))
+                    assert !idle_tick(slots, 0, none, tx) && queue.try_recv().is_err()
+                    std.sys.Clock.Test.advance(std.time.nanos(1000))
+                    assert idle_tick(slots, 0, none, tx) == !worker
+                    if worker {
+                        assert queue.try_recv() is .Ok(.Wave)
+                        run_step(slots, .Gpu, .Wave)
+                    }
+                    assert http.Exchange.pull(b, flight, mut out) == .Done && out.to_str()?.contains("[DONE]")
+                    http.Exchange.on_close(a, .PeerClosed)
+                }
+                // The buffered request reuses slot 1 for its last prompt row and decode.
+                let api = http.TestServer.new()?
+                let req = http.TestReq.post("/v1/chat/completions").body_json(body.replace("true", "false"))
+                assert api.call(req).status == 200
+                let rows = Shared.with_mutex(trace) { t => t.gpu_rows.clone() }
+                for i in 0..37u64 { assert rows[1 + i] == (cap, i.to_u32()) }
+                assert rows[rows.len() - 2] == (cap, 35u32) && rows[rows.len() - 1] == (cap, 36u32)
+            }
+            assert !idle_tick(slots, std.u64.MAX, none, none)
+            let after = health_reply(slots)
+            assert after.gpu_active && after.gpu_flights == 0 && after.batched_steps == 2 && after.batched_rows == 2
         }
     }
 }

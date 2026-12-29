@@ -310,7 +310,7 @@ pub fn verify_npu_ir_for(
             }
             NpuOp.Attention { layer, flags, n, k, q_norm_off, k_norm_off } => {
                 let modes = HEX2_ATT_NEOX | HEX2_ATT_QK_NORM | HEX2_ATT_NO_ROPE | HEX2_ATT_BIDIR
-                verify_flags(at, HEX2_OP_ATTENTION, flags, 0, modes | HEX2_ATT_SWA | (if gpu { 0 } else { HEX2_ATT_SCALE_EMBD }))?
+                verify_flags(at, HEX2_OP_ATTENTION, flags, 0, modes | HEX2_ATT_SWA | HEX2_ATT_SCALE_EMBD)?
                 if !gpu && (((flags & HEX2_ATT_SWA) != 0 && (ext.sliding_window == 0 || (flags & HEX2_ATT_BIDIR) != 0)) ||
                     n == 0 || n > 8192 || k == 0 || n % k != 0 || k % head_dim != 0 ||
                     ((flags & HEX2_ATT_SCALE_EMBD) != 0 && dim < n / head_dim)) {
@@ -392,7 +392,7 @@ pub fn verify_npu_ir_for(
                 n_matmuls += 1u32
             }
             NpuOp.SwiGlu { layer, flags, n, k } => {
-                let last_mode = if gpu { HEX2_SWIGLU_SIGMOID_MUL } else { HEX2_SWIGLU_GEGLU }
+                let last_mode = HEX2_SWIGLU_GEGLU
                 if (flags & 0xFFF0) != 0 || (flags & 0xF) > last_mode || (flags == HEX2_SWIGLU_GEGLU && k != 0) {
                     return .Err(IrError.UnsupportedFlag { pc: pc.to_u32(), op: HEX2_OP_SWIGLU, flags })
                 }

@@ -441,15 +441,15 @@ priv fn gpu_sim_submit_step(
                     let _ = sess.lru.touch(gpu.CacheKey.from_u64(3u64))
                     gpu.Gpu.set_compute_pipeline(mut pass, sess.pipe_matmul)?
                 }
-                GpuPipeKind.AttnPrep => {
+                GpuPipeKind.AttnPrep { .. } => {
                     let _ = sess.lru.touch(gpu.CacheKey.from_u64(4u64))
                     gpu.Gpu.set_compute_pipeline(mut pass, sess.pipe_attn_prep)?
                 }
-                GpuPipeKind.Attention => {
+                GpuPipeKind.Attention { .. } => {
                     let _ = sess.lru.touch(gpu.CacheKey.from_u64(5u64))
                     gpu.Gpu.set_compute_pipeline(mut pass, sess.pipe_attention)?
                 }
-                GpuPipeKind.SwiGlu => {
+                GpuPipeKind.SwiGlu { .. } => {
                     let _ = sess.lru.touch(gpu.CacheKey.from_u64(6u64))
                     gpu.Gpu.set_compute_pipeline(mut pass, sess.pipe_swiglu)?
                 }
@@ -635,6 +635,42 @@ test "Gpu.Sim: proves full transformer dispatch schedule, SSBO bindings, out-of-
         assert gpu.SimGpuTape.live_bind_groups() == 0u64
         assert gpu.SimGpuTape.live_encoders() == 0u64
         assert gpu.SimGpuTape.in_flight_fences() == 0u64
+    }
+}
+
+test "Gpu.Sim schedules four local KV rows and GeGLU, then releases every buffer" {
+    provide { gpu.Gpu.Sim } {
+        let ops: Vec<hexnpu_ir.NpuOp> = [
+            .Attention { layer: 0, flags: hexnpu_ir.HEX2_ATT_SCALE_EMBD, n: 256, k: 256, q_norm_off: 0, k_norm_off: 0 },
+            .SwiGlu { layer: 0, flags: hexnpu_ir.HEX2_SWIGLU_GEGLU, n: 512, k: 0 },
+            .Halt { layer: 0 },
+        ]
+        let layout = plan_slot_layout(128, 512, 1, 1, 256, ops)
+        let seq_off = (128u32 + 4 * 512 + 256) * ADRENO_MAX_TOKENS
+        assert layout.slots_bytes == seq_off.to_u64() * 4 + 512
+        let .Ok(w) = plan_weight_chunks(ops, 0, 0, ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+        let .Ok(kv) = plan_kv_chunks(1, 1, 256, 1024, GPU_KV_Q8_0, gpu_ext_cfg_default(1), ADRENO_MAX_SSBO_RANGE) else { assert false; return }
+        let .Ok(plan) = plan_step_schedule(ops, w, kv, 128, 512, 1, 1, 0, 4, seq_off) else { assert false; return }
+        assert plan.dispatches[0].pipe == .AttnPrep { seq_off } && plan.dispatches[0].gy == 4
+        assert plan.dispatches[1].pipe == .Attention { seq_off } && plan.dispatches[1].barrier_before
+        assert plan.dispatches[2].pipe == .SwiGlu { mode: 5 } && plan.dispatches[2].gx == 2
+        let sess = gpu_sim_open(1, 4096, layout, w, kv)?
+        {
+            defer { let _ = gpu_sim_close(move sess) }
+            let table = std.bytes.Bytes.new()
+            for base in [0u32, 256, 512, 768] { table.push_u32_le(base) }
+            table.resize(256, 0)
+            for pos in [13u32, 3, 19, 7] { table.push_u32_le(pos) }
+            gpu.Gpu.write_buffer(mut sess.slots_buf, seq_off.to_u64() * 4, table)?
+            let (gf, lf) = gpu_sim_submit_step(mut sess, plan, [0u8; 2048])?
+            let _ = gpu_sim_complete_step(mut sess, gf, lf)?
+            let trace = gpu.SimGpuTape.ops()
+            assert trace.any { op => op is .WriteBuffer { offset, len: 272, .. } && offset == layout.slots_bytes - 512 }
+            assert trace.any { op => op is .Dispatch { x: 2, y: 4, z: 1 } }
+            assert trace.any { op => op is .Dispatch { x: 1, y: 4, z: 1 } }
+            assert trace.any { op => op is .Dispatch { x: 2, y: 1, z: 1 } }
+        }
+        assert gpu.SimGpuTape.live_buffers() == 0 && gpu.SimGpuTape.in_flight_fences() == 0
     }
 }
 

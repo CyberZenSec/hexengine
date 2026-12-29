@@ -166,6 +166,7 @@ pub service SamplerService {
 
 pub service LmHeadService {
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError }
+    fn select_batch_verify(hidden: [f32], m: u64, draft: [u32], stops: [u32]) -> Vec<u32> fails { SamplerError }
 }
 
 pub service TelemetrySink {
@@ -472,6 +473,31 @@ pub layer PureSamplerLayer(move samp_s: std.sync.Shared<std.sync.Mutex<Sampler>>
     }
 }
 
+// Compute scores eagerly, but only let the sampler see committed rows.
+priv fn verify_rows(
+    m: u64, draft: [u32], stops: [u32], pick: u64 -> u32 fails E,
+) -> Vec<u32> fails E {
+    let targets: Vec<u32> = Vec.with_capacity(m)
+    for r in 0..m {
+        if !record_target(mut targets, draft, stops, pick(r)?) { break }
+    }
+    targets
+}
+
+priv fn pick_sketch(
+    a: LmHeadAssets, hidden: [f32], pairs: [hexnpu_ir.LogitPair],
+) -> u32 needs { SamplerService, std.tasks.Tasks } fails { SamplerError } {
+    SamplerService.pick_and_accept(pairs) catch {
+        SamplerError.EmptyInput => {
+            let logits = vocabulary_logits(a.vocab, a.sk, hidden)
+            let full: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(logits.len())
+            for i in 0..logits.len() { full.push(hexnpu_ir.LogitPair { id: i.to_u32(), logit: logits[i] }) }
+            SamplerService.pick_and_accept(full)?
+        }
+        e => fail e
+    }
+}
+
 pub layer Sketch2BitLmHead(
     move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>,
 ): LmHeadService needs { SamplerService, std.tasks.Tasks, std.os.Libc } {
@@ -479,22 +505,38 @@ pub layer Sketch2BitLmHead(
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
         std.sync.Shared.with_mutex(assets_s) { mut a =>
             let nc = compiled_vocab_sketch_topk(a.vocab, mut a.sk, hidden)
-            SamplerService.pick_and_accept(a.sk.top_pairs[..nc]) catch {
-                SamplerError.EmptyInput => {
-                    let logits = vocabulary_logits(a.vocab, a.sk, hidden)
-                    let full: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(logits.len())
-                    for i in 0..logits.len() { full.push(hexnpu_ir.LogitPair { id: i.to_u32(), logit: logits[i] }) }
-                    SamplerService.pick_and_accept(full)?
-                }
-                e => fail e
+            pick_sketch(a, hidden, a.sk.top_pairs[..nc])?
+        }
+    }
+    fn select_batch_verify(hidden: [f32], m: u64, draft: [u32], stops: [u32]) -> Vec<u32> fails { SamplerError } {
+        if m == 0 { return [] }
+        std.sync.Shared.with_mutex(assets_s) { mut a =>
+            let d = a.sk.dim
+            if d == 0 || m > hidden.len() / d { fail SamplerError.EmptyInput }
+            let n = compiled_vocab_sketch_scan_batch(a.vocab, mut a.sk, hidden, m)
+            let targets: Vec<u32> = Vec.with_capacity(m)
+            for r in 0..m {
+                let row_h = hidden[r * d..(r + 1) * d]
+                let nc = compiled_vocab_sketch_rerank_row(a.vocab, mut a.sk, row_h, r, n)
+                let id = pick_sketch(a, row_h, a.sk.top_pairs[..nc])?
+                if !record_target(mut targets, draft, stops, id) { break }
             }
+            targets
         }
     }
 }
 
+priv fn checked_exact_batch(v: CompiledVocab, hidden: [f32], m: u64) -> (u64, Vec<u32>) needs { std.tasks.Tasks, ArmOryonIsa } fails { SamplerError } {
+    let d = v.hdr.dim.to_u64()
+    if d == 0 || m > hidden.len() / d { fail SamplerError.EmptyInput }
+    let ids = compiled_vocab_exact_argmax_batch(v, hidden, m)
+    if ids.len() < m { fail SamplerError.EmptyInput }
+    (d, ids)
+}
+
 pub layer ExactInt8LmHead(
     move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>,
-): LmHeadService needs { SamplerService, std.tasks.Tasks, std.os.Libc } {
+): LmHeadService needs { SamplerService, std.tasks.Tasks, std.os.Libc, ArmOryonIsa } {
     defer drop_lm_assets_shared(move assets_s)
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
         let tok = std.sync.Shared.with_mutex(assets_s) { mut a =>
@@ -503,6 +545,19 @@ pub layer ExactInt8LmHead(
         SamplerService.accept_only(tok)
         tok
     }
+    fn select_batch_verify(hidden: [f32], m: u64, draft: [u32], stops: [u32]) -> Vec<u32> fails { SamplerError } {
+        if m == 0 { return [] }
+        let (_, ids) = std.sync.Shared.with_mutex(assets_s) { a => checked_exact_batch(a.vocab, hidden, m)? }
+        verify_rows(m, draft, stops) { r => SamplerService.accept_only(ids[r]); ids[r] }
+    }
+}
+
+priv fn gate_token(fast: u32, exact: u32, fallback: bool, counter: std.sync.Shared<std.sync.Atomic<u64>>) -> u32 needs { SamplerService } {
+    if fast == exact { return fast }
+    std.sync.Shared.with(counter) { mm => let _ = mm.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    if !fallback { return fast }
+    SamplerService.replace_last_accepted(exact)
+    exact
 }
 
 // WRAPPING LAYER: Audits or enforces 100% Exact INT8 parity around ANY fast `LmHeadService`!
@@ -510,26 +565,24 @@ pub layer OracleGateLayer(
     move assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>,
     move mm_s: std.sync.Shared<std.sync.Atomic<u64>>,
     fallback_to_exact: bool,
-): LmHeadService needs { LmHeadService, SamplerService, std.tasks.Tasks, std.os.Libc } {
+): LmHeadService needs { LmHeadService, SamplerService, std.tasks.Tasks, std.os.Libc, ArmOryonIsa } {
     defer drop_lm_assets_shared(move assets_s)
     defer drop_mm_shared(move mm_s)
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
-        let fast_tok = LmHeadService.select_next(hidden)?
-        let exact_tok = std.sync.Shared.with_mutex(assets_s) { mut a =>
-            compiled_vocab_exact_argmax(a.vocab, mut a.ex, hidden)
-        }
-        let chosen = if exact_tok != fast_tok {
-            std.sync.Shared.with(mm_s) { mm => let _ = mm.fetch_add(1u64, std.sync.Ordering.AcqRel) }
-            if fallback_to_exact {
-                SamplerService.replace_last_accepted(exact_tok)
-                exact_tok
-            } else {
-                fast_tok
-            }
-        } else {
-            fast_tok
-        }
-        chosen
+        let fast = LmHeadService.select_next(hidden)?
+        let exact = std.sync.Shared.with_mutex(assets_s) { mut a => compiled_vocab_exact_argmax(a.vocab, mut a.ex, hidden) }
+        gate_token(fast, exact, fallback_to_exact, mm_s)
+    }
+    fn select_batch_verify(hidden: [f32], m: u64, draft: [u32], stops: [u32]) -> Vec<u32> fails { SamplerError } {
+        if m == 0 { return [] }
+        let (d, ids) = std.sync.Shared.with_mutex(assets_s) { a => checked_exact_batch(a.vocab, hidden, m)? }
+        // Enforcement can change the prefix. Replace each pick before the inner head samples again.
+        let fast: Vec<u32> = if fallback_to_exact { [] } else { LmHeadService.select_batch_verify(hidden, m, draft, stops)? }
+        verify_rows(m, draft, stops) { r =>
+            if !fallback_to_exact && r >= fast.len() { fail SamplerError.EmptyInput }
+            let tok = if fallback_to_exact { LmHeadService.select_next(hidden[r * d..(r + 1) * d])? } else { fast[r] }
+            gate_token(tok, ids[r], fallback_to_exact, mm_s)
+        }?
     }
 }
 
@@ -876,14 +929,10 @@ pub fn generate_stream_spec(
         verify_ns += (tv1 - tv0)
         verify_dsp_us += sm.dsp_us
 
-        let target_toks: Vec<u32> = Vec.with_capacity(m)
         let tl0 = std.perf.now_ns()
-        let r: u64 = 0u64
-        while r < m {
-            let t_r = LmHeadService.select_next(batch_out[r * dim..(r + 1u64) * dim])?
-            if !record_target(mut target_toks, draft, stop_ids, t_r) { break }
-            r += 1
-        }
+        let target_toks: Vec<u32> = if m > 1 {
+            LmHeadService.select_batch_verify(batch_out[..m * dim], m, draft, stop_ids)?
+        } else { [LmHeadService.select_next(batch_out[..dim])?] }
         let tl1 = std.perf.now_ns()
         lm_ns += (tl1 - tl0)
 

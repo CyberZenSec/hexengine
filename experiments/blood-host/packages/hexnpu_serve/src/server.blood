@@ -70,9 +70,9 @@ priv struct FlightSampler {
 
 priv fn server_pick_token(
     vocab: hexnpu_cdsp.CompiledVocab, mut sk: hexnpu_cdsp.SketchLm, hidden: [f32], mut sampler: FlightSampler,
-    mut grammars: Vec<hexnpu_tok.GrammarSession>, tok: hexnpu_tok.BpeTokenizer,
+    mut grammars: Vec<hexnpu_tok.GrammarSession>, tok: hexnpu_tok.BpeTokenizer, prepared_n: u64 = 0,
 ) -> Option<u32> needs { std.tasks.Tasks } {
-    let .Some((id, logits)) = sampler.state.pick_vocab(vocab, mut sk, hidden, mut grammars) else { return .None }
+    let .Some((id, logits)) = sampler.state.pick_vocab(vocab, mut sk, hidden, mut grammars, prepared_n) else { return .None }
     if !logits.is_empty() { sampler.records.push(token_logprob(tok, logits, id, sampler.top_n)) }
     .Some(id)
 }
@@ -504,10 +504,15 @@ priv fn decode_npu(
         }
     }
 
+    // Forced drafts already skip scoring except for the bonus row.
+    let n = if m > 1 && !forced && fl.sampler.state.uses_sketch() {
+        hexnpu_cdsp.compiled_vocab_sketch_scan_batch(eng.vocab, mut eng.sk, fl.batch_out[..m * dim], m)
+    } else { 0u64 }
     fl.targets.clear()
     for r in 0..m {
         let row = fl.batch_out[r * dim..(r + 1) * dim]
-        let next = server_pick_token(eng.vocab, mut eng.sk, row, mut fl.sampler, mut fl.grammar_list, rt.tok)
+        let nc = if n > 0 { hexnpu_cdsp.compiled_vocab_sketch_rerank_row(eng.vocab, mut eng.sk, row, r, n) } else { 0u64 }
+        let next = server_pick_token(eng.vocab, mut eng.sk, row, mut fl.sampler, mut fl.grammar_list, rt.tok, nc)
         let .Some(id) = next else {
             if fl.grammar_list.is_empty() { fail hexnpu_cdsp.NpuError.StepFailed(-41) }
             // No legal continuation. Commit the already matched rows and their taps.

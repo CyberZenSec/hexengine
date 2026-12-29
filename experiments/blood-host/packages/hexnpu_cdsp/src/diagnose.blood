@@ -232,14 +232,30 @@ pub layer HiddenAuditLmWrap(
 ): LmHeadService needs { LmHeadService } {
     defer drop_audit_shared(move audit_s)
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
-        let ha = audit_hidden_outliers(hidden)
-        std.sync.Shared.with_mutex(audit_s) { mut acc =>
-            acc.nan_count += ha.nan_count
-            acc.inf_count += ha.inf_count
-            acc.spike_count += ha.spike_count
-            if ha.amax > acc.max_amax { acc.max_amax = ha.amax }
-        }
+        audit_row(audit_s, hidden)
         LmHeadService.select_next(hidden)?
+    }
+    fn select_batch_verify(hidden: [f32], m: u64, draft: [u32], stops: [u32]) -> Vec<u32> fails { SamplerError } {
+        if m == 0 { return [] }
+        if hidden.len() < m || hidden.len() % m != 0 { fail SamplerError.EmptyInput }
+        let ids = LmHeadService.select_batch_verify(hidden, m, draft, stops)?
+        let d = hidden.len() / m
+        for r in 0..m {
+            if r >= ids.len() { fail SamplerError.EmptyInput }
+            audit_row(audit_s, hidden[r * d..(r + 1) * d])
+            if (r < draft.len() && ids[r] != draft[r]) || id_in_stops(stops, ids[r]) { break }
+        }
+        ids
+    }
+}
+
+priv fn audit_row(audit_s: std.sync.Shared<std.sync.Mutex<HiddenAuditAcc>>, hidden: [f32]) {
+    let ha = audit_hidden_outliers(hidden)
+    std.sync.Shared.with_mutex(audit_s) { mut acc =>
+        acc.nan_count += ha.nan_count
+        acc.inf_count += ha.inf_count
+        acc.spike_count += ha.spike_count
+        if ha.amax > acc.max_amax { acc.max_amax = ha.amax }
     }
 }
 

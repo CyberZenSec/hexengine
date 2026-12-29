@@ -17,6 +17,11 @@ shareable extern service ArmOryonIsa {
     fn wfet_wait_ge_seq(addr: u64, want_seq: u32, timeout_ticks: u32) -> u32 = "oryon_wfet_wait_ge_seq"
     fn wfet_wait_eq(addr: u64, want: u32, timeout_ticks: u32) -> u32 = "oryon_wfet_wait_eq"
     fn wfet_wait_ne_u32(@ptr p: [u32], old_val: u32, timeout_ticks: u32) -> u32 = "oryon_wfet_wait_ne_u32"
+    fn has_sme() -> i32 = "oryon_has_sme"
+    fn sme_b8_batch_argmax_chunk(
+        @ptr a_pack: [i8], @ptr b8_chunk: [u8], @ptr s8_chunk: [u8], @ptr s0: [f32], @ptr s1: [f32],
+        @ptr mut best_val: [f32], @ptr mut best_id: [u32], m: i32, k4: i32, n_rb: i32, row_base: u32, vocab_size: u32,
+    ) = "oryon_sme_b8_batch_argmax_chunk"
     fn sme_smopa_i8(@ptr a_pack: [i8], @ptr b_pack: [i8], @ptr mut c_out: [i32], k4: u64) = "oryon_sme_smopa_i8"
     fn sme_fmopa_f32(@ptr a_pack: [f32], @ptr b_pack: [f32], @ptr mut c_out: [f32], k: u64) = "oryon_sme_fmopa_f32"
     fn i8mm_smmla(@ptr a: [i8], @ptr b: [i8], @ptr mut c: [i32], k8: u64) = "oryon_i8mm_smmla"

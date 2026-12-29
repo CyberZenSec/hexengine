@@ -429,6 +429,7 @@ priv fn run_with_lm_stack_gpu(
     mm_s: std.sync.Shared<std.sync.Atomic<u64>>,
     cancel: std.tasks.CancelToken,
 ) -> hexnpu_cdsp.SpecRunSummary needs {
+    hexnpu_cdsp.ArmOryonIsa,
     hexnpu_cdsp.EmbedService,
     hexnpu_cdsp.ComputeBackend,
     hexnpu_cdsp.SamplerService,

@@ -485,3 +485,66 @@ test "verify: ArmOryonIsa SME smopa/fmopa, i8mm SMMLA/USMMLA, BF16, FCMA RoPE, r
         assert ArmOryonIsa.madv_dontneed(small, 0u64, 4u64) == 0i32
     }
 }
+
+test "batched INT8 argmax chunk guards invalid dimensions" {
+    provide { ArmOryonIsa } {
+        for (m, k4, blocks) in [(0i32, 1i32, 1i32), (2, -1, 1), (2, 1, 0)] {
+            let vals = [7.0f32; 2]
+            let ids = [9u32; 2]
+            ArmOryonIsa.sme_b8_batch_argmax_chunk([0i8; 64], [0u8; 64], [0u8; 64], [1.0f32; 2], [1.0f32; 2],
+                mut vals, mut ids, m, k4, blocks, 0, 16)
+            if m == 0 { assert vals == [7.0f32; 2] && ids == [9u32; 2] }
+            else { assert vals == [-1.0e30f32; 2] && ids == [0u32; 2] }
+        }
+    }
+}
+
+test "verify: batched INT8 argmax and both sketch shortlists match single rows" {
+    provide { ArmOryonIsa, std.tasks.PoolTasks } {
+        verify.property(verify.TrialOptions { seed: 328, trials: 4, name: "batch_lm_head" }) { mut t =>
+            let dim = 128u64
+            let b8 = Vec.filled(256 * dim, 0u8)
+            let raw: Vec<u8> = Vec.with_capacity(b8.len() * 4)
+            let s8: Vec<u8> = [0] // Exercise unaligned scale loads.
+            let seed = t.pick(100000)
+            for i in 0..b8.len() {
+                seed = lcg_next(seed)
+                b8[i] = (seed >> 56).to_u8()
+                raw.push_u32_le(std.f32.to_bits(b8[i].to_i8().to_f32() * 0.01f32))
+            }
+            for i in 0..256 { s8.push_u32_le(std.f32.to_bits(if i >= 250 { 1000.0f32 } else { 0.01f32 + t.pick(17).to_f32() * 0.001f32 })) }
+            let h = Vec.filled(65 * dim, 0.0f32)
+            for i in 0..64 * dim { h[i] = (t.pick(2001).to_f32() - 1000.0f32) * 0.001f32 }
+            for r in 0..32 { h[(2 * r + 1) * dim + t.pick(dim)] = -100000.0f32 }
+            for rows in [256u64, 240] {
+                let v = rows - 6
+                for m in [0u64, 1, 2, 4, 6, 8, 9, 16, 32, 64, 65] {
+                    let ids = blood_lm_argmax_batch_zerocopy(b8, s8[1..], h, m, dim, v, rows)
+                    if ids != lm_neon_rows(b8, s8[1..], h, m, dim, v, rows, 0.0) { return false }
+                }
+                if blood_lm_argmax_batch_zerocopy(b8, s8[1..], h, 4, dim, v, rows, 2.0) !=
+                    lm_neon_rows(b8, s8[1..], h, 4, dim, v, rows, 2.0) { return false }
+            }
+            let tail = b8[..240 * dim]
+            let sk = sketch_lm_build_zerocopy(tail, s8[1..], dim, 234, 37)
+            let gg = sketch_lm_build_from_gguf(raw, 0, hexnpu_ir.GGML_T_F32, dim * 4, dim, 250, 250)
+            let single = sketch_lm_build_zerocopy(tail, s8[1..], dim, 234, 37)
+            let single_gg = sketch_lm_build_from_gguf(raw, 0, hexnpu_ir.GGML_T_F32, dim * 4, dim, 250, 250)
+            for m in [2u64, 4, 8] {
+                let a = sketch_lm_scan_batch(mut sk, tail, h, m)
+                let b = sketch_lm_scan_batch(mut gg, [], h, m)
+                if a == 0 || b == 0 { return false }
+                for r in 0..m {
+                    let x = h[r * dim..(r + 1) * dim]
+                    let na = sketch_lm_rerank_row_zerocopy(mut sk, tail, r, a)
+                    let nb = sketch_lm_rerank_row_from_gguf(mut gg, raw, 0, hexnpu_ir.GGML_T_F32, dim * 4, x, r, b)
+                    if na != sketch_lm_topk_zerocopy(mut single, tail, x) ||
+                        nb != sketch_lm_topk_from_gguf(mut single_gg, raw, 0, hexnpu_ir.GGML_T_F32, dim * 4, x) { return false }
+                    if sk.top_pairs[..na] != single.top_pairs[..na] || gg.top_pairs[..nb] != single_gg.top_pairs[..nb] { return false }
+                }
+                if sk.top_pairs.len() != 37 || gg.top_pairs.len() != 250 || gg.rerank_chunks.len() != 32 { return false }
+            }
+            true
+        }
+    }
+}

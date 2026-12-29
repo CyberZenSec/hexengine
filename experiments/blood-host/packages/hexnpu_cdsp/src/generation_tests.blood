@@ -108,16 +108,34 @@ priv layer MockComputeBackend(dim: u64): ComputeBackend {
 }
 
 // Pure deterministic mock LM-head + mock oracle wrapper for hardware-free VM verification!
+priv fn mock_pick(bias_tok: u32, hidden: [f32]) -> u32 needs { SamplerService } fails { SamplerError } {
+    let h0 = if hidden.len() > 0u64 { hidden[0] } else { 0.0f32 }
+    let base_id = (bias_tok + (std.f32.abs(h0) * 100.0f32).to_u32()) % 1000u32
+    let cands: Vec<hexnpu_ir.LogitPair> = [
+        hexnpu_ir.LogitPair { id: base_id, logit: 4.0f32 },
+        hexnpu_ir.LogitPair { id: base_id + 1u32, logit: 2.0f32 },
+    ]
+    SamplerService.pick_and_accept(cands)?
+}
+
 priv layer MockLmHead(bias_tok: u32): LmHeadService needs { SamplerService } {
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
-        let h0 = if hidden.len() > 0u64 { hidden[0] } else { 0.0f32 }
-        let base_id = (bias_tok + (std.f32.abs(h0) * 100.0f32).to_u32()) % 1000u32
-        let cands: Vec<hexnpu_ir.LogitPair> = [
-            hexnpu_ir.LogitPair { id: base_id, logit: 4.0f32 },
-            hexnpu_ir.LogitPair { id: base_id + 1u32, logit: 2.0f32 },
-        ]
-        SamplerService.pick_and_accept(cands)?
+        mock_pick(bias_tok, hidden)?
     }
+    fn select_batch_verify(hidden: [f32], m: u64, draft: [u32], stops: [u32]) -> Vec<u32> fails { SamplerError } {
+        if m == 0 { return [] }
+        let d = hidden.len() / m
+        verify_rows(m, draft, stops) { r => mock_pick(bias_tok, hidden[r * d..(r + 1) * d])? }?
+    }
+}
+
+priv fn mock_gate(expected_tok: u32, mismatches_m: std.sync.Mutex<u64>, fallback_to_expected: bool, hidden: [f32]) -> u32 needs { LmHeadService, SamplerService } fails { SamplerError } {
+    let fast_tok = LmHeadService.select_next(hidden)?
+    if fast_tok == expected_tok { return fast_tok }
+    mismatches_m.with { mut mm => mm += 1 }
+    if !fallback_to_expected { return fast_tok }
+    SamplerService.replace_last_accepted(expected_tok)
+    expected_tok
 }
 
 priv layer MockOracleGateLayer(
@@ -126,19 +144,12 @@ priv layer MockOracleGateLayer(
     fallback_to_expected: bool,
 ): LmHeadService needs { LmHeadService, SamplerService } {
     fn select_next(hidden: [f32]) -> u32 fails { SamplerError } {
-        let fast_tok = LmHeadService.select_next(hidden)?
-        let chosen = if fast_tok != expected_tok {
-            mismatches_m.with { mut mm => mm += 1u64 }
-            if fallback_to_expected {
-                SamplerService.replace_last_accepted(expected_tok)
-                expected_tok
-            } else {
-                fast_tok
-            }
-        } else {
-            fast_tok
-        }
-        chosen
+        mock_gate(expected_tok, mismatches_m, fallback_to_expected, hidden)?
+    }
+    fn select_batch_verify(hidden: [f32], m: u64, draft: [u32], stops: [u32]) -> Vec<u32> fails { SamplerError } {
+        if m == 0 { return [] }
+        let d = hidden.len() / m
+        verify_rows(m, draft, stops) { r => mock_gate(expected_tok, mismatches_m, fallback_to_expected, hidden[r * d..(r + 1) * d])? }?
     }
 }
 
@@ -444,11 +455,18 @@ test "verify: M4a generate_stream_spec (Suffix64) is 100% bit-exact identical to
 }
 
 // The forced-key fixture needs scores for the whole seven-token vocabulary.
+priv fn mock_json_pick() -> u32 needs { SamplerService } fails { SamplerError } {
+    let pairs: Vec<hexnpu_ir.LogitPair> = []
+    for id in 0u32..7u32 { pairs.push(hexnpu_ir.LogitPair { id, logit: if id == 1 { 2.0 } else { 1.0 } }) }
+    SamplerService.pick_and_accept(pairs)?
+}
+
 priv layer MockJsonHead: LmHeadService needs { SamplerService } {
     fn select_next(_hidden: [f32]) -> u32 fails { SamplerError } {
-        let pairs: Vec<hexnpu_ir.LogitPair> = []
-        for id in 0u32..7u32 { pairs.push(hexnpu_ir.LogitPair { id, logit: if id == 1 { 2.0 } else { 1.0 } }) }
-        SamplerService.pick_and_accept(pairs)?
+        mock_json_pick()?
+    }
+    fn select_batch_verify(_hidden: [f32], m: u64, draft: [u32], stops: [u32]) -> Vec<u32> fails { SamplerError } {
+        verify_rows(m, draft, stops) { _ => mock_json_pick()? }?
     }
 }
 
@@ -725,4 +743,72 @@ test "draft depth and KV rollback stop at rejected rows without additional picks
     let eos = commit_draft(draft, targets, [0], 5, 4, 128, false, mut stats)?
     assert eos.emitted.is_empty() && eos.stop == .StopToken
     assert eos.new_kv_len == 6 && stats.accepted_tokens == 1
+}
+
+priv fn check_batch_bounds() needs { LmHeadService } fails { SamplerError } {
+    assert LmHeadService.select_batch_verify([], 0, [], [])?.is_empty()
+    assert (try LmHeadService.select_batch_verify([0.0f32; 255], 2, [1], [])) is .Err(SamplerError.EmptyInput)
+}
+
+test "hidden audit handles empty and partial batches before sampling" {
+    let audit = HiddenAuditAcc { nan_count: 0, inf_count: 0, spike_count: 0, max_amax: 0.0 }
+    provide { PureSamplerLayer(Shared.new_mutex(sampler_new(default_greedy_params()))), MockLmHead(1), HiddenAuditLmWrap(Shared.new_mutex(audit)) } {
+        check_batch_bounds()?
+    }
+}
+
+test "batch oracle and sampler stop at the committed prefix" {
+    provide { std.tasks.PoolTasks, std.os.Libc, ArmOryonIsa } {
+        let .Some(hdr) = hexnpu_ir.parse_hex2_header([0u8; 168]) else { assert false; return }
+        hdr.dim = 128
+        hdr.vocab_size = 128
+        hdr.vocab_rows = 128
+        let b8 = Vec.filled(128 * 128, 0u8)
+        b8[4] = 1
+        b8[8] = 2
+        b8[64 * 128 + 8] = 2 // Exact tie across chunks. The sketch only sees token 1.
+        let s8: Vec<u8> = []
+        for _ in 0..128 { s8.push_u32_le(std.f32.to_bits(1.0f32)) }
+        let vocab = CompiledVocab { hdr, b8, s8, emb: [], gguf_src: Vec.new_linear(), hex2_src: Vec.new_linear() }
+        let scales = Vec.filled(128, 0.0f32)
+        scales[1] = 1.0
+        let sk = sketch_lm_init_scratch(128, 128, 1, Vec.filled(128 * 32, 0), Vec.filled(128, 0.0), scales)
+        let assets = Shared.new_mutex(lm_assets_from_compiled(move vocab, move sk, exact_lm_scratch_new(128, 128)))
+        defer drop_lm_assets_shared(move assets)
+        let h = Vec.filled(384, 0.0f32)
+        h[0] = 1.0
+        h[128] = 2.0
+        h[256] = 100000.0
+        let sampler = Shared.new_mutex(sampler_new(SamplerParams { repeat_last_n: 8, repeat_penalty: 1.2, ..default_greedy_params() }))
+        defer Shared.release_mutex(move sampler)
+        let mm = Shared.new_atomic(0u64)
+        defer drop_mm_shared(move mm)
+        let first_logit = Shared.with_mutex(assets) { mut a =>
+            let req = RequestSampler.new(hexnpu_tok.SamplerConfig { temperature: 0.0 }, false, [])
+            let grammar: Vec<hexnpu_tok.GrammarSession> = Vec.new_linear()
+            let n = compiled_vocab_sketch_scan_batch(a.vocab, mut a.sk, h, 3)
+            let nc = compiled_vocab_sketch_rerank_row(a.vocab, mut a.sk, h[..128], 0, n)
+            assert req.uses_sketch() && req.pick_vocab(a.vocab, mut a.sk, h[..128], mut grammar, nc) is .Some(p) && p.0 == 1
+            grammar.drain_with { move g => hexnpu_tok.grammar_session_close(move g) }
+            a.sk.top_pairs[0].logit
+        }
+        provide { PureSamplerLayer(sampler.share()), Sketch2BitLmHead(assets.share()) } {
+            check_batch_bounds()?
+            provide { OracleGateLayer(assets.share(), mm.share(), false) } {
+                check_batch_bounds()?
+                assert LmHeadService.select_batch_verify(h, 3, [1, 1], [1])? == [1u32, 0, 0]
+            }
+            // Stopping on row zero must leave its reranked logit in the one-row buffer.
+            assert Shared.with_mutex(assets) { a => a.sk.top_pairs[0].logit } == first_logit
+            provide { OracleGateLayer(assets.share(), mm.share(), true) } {
+                assert LmHeadService.select_batch_verify(h, 3, [2, 1], [])? == [2u32, 2, 0]
+            }
+        }
+        provide { PureSamplerLayer(sampler.share()), ExactInt8LmHead(assets.share()) } {
+            check_batch_bounds()?
+            assert LmHeadService.select_batch_verify(h, 3, [1, 1], [])? == [2u32, 0, 0]
+        }
+        assert Shared.with(mm) { v => v.load(std.sync.Ordering.Acquire) } == 3
+        Shared.with_mutex(sampler) { s => assert s.ring_len == 4 && s.ring.slice(0, 4) == [1u32, 2, 2, 2] }
+    }
 }

@@ -26,9 +26,13 @@
 #include <time.h>
 #include <unistd.h>
 #ifndef __ANDROID__
-#include <arm_sme.h>
 #include <sys/auxv.h>
+#ifndef ORYON_USE_SME
 #define ORYON_USE_SME 1
+#endif
+#if ORYON_USE_SME
+#include <arm_sme.h>
+#endif
 #elif __ANDROID_API__ < 34
 #include <spawn.h>
 
@@ -50,15 +54,23 @@ int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, co
 #define ORYON_USE_SME 0
 #endif
 
+#if ORYON_USE_SME
+__attribute__((target("+sme"), noinline))
+static bool oryon_svl_512(void) { return svcntsb() == 64; }
+#endif
+
 int32_t oryon_has_sme(void) {
 #if ORYON_USE_SME
     static int32_t cached = -1;
     int32_t v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
     if (v < 0) {
-        v = (getauxval(AT_HWCAP2) & HWCAP2_SME) != 0 ? 1 : 0;
+        const unsigned long mask = HWCAP2_SME | HWCAP2_SME_I8I32 | HWCAP2_SME_F32F32;
+        v = (getauxval(AT_HWCAP2) & mask) == mask;
+        const char *f = getenv("HEX2_FORCE_NEON");
+        if (f && f[0] == '1' && f[1] == '\0') v = 0;
         __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
     }
-    return v;
+    return v && oryon_svl_512(); /* Streaming length is per thread. */
 #else
     return 0;
 #endif
@@ -229,6 +241,126 @@ static void oryon_neon_smopa_i8(const int8_t *a, const int8_t *b, int32_t *c, ui
             vst1q_s32(c + row * 16 + col, acc);
         }
     }
+}
+
+/* Two activation rows per token share the native 16-column b8 panel. */
+static inline __attribute__((always_inline)) void b8_update(
+    const float logits[16], float *best, uint32_t *id, uint32_t base, uint32_t vocab
+)
+#if ORYON_USE_SME
+__arm_streaming_compatible
+#endif
+{
+    for (uint32_t c = 0; c < 16 && base + c < vocab; ++c) {
+        if (logits[c] > *best || (logits[c] == *best && base + c < *id)) {
+            *best = logits[c];
+            *id = base + c;
+        }
+    }
+}
+
+#if ORYON_USE_SME
+/* ZA tile selectors must be immediate operands. */
+__attribute__((target("+sme"), always_inline))
+static inline svfloat32_t b8_row(int tile, int r) __arm_streaming __arm_in("za") {
+    const svbool_t p = svptrue_b32();
+    const svint32_t z = svdup_n_s32(0);
+    switch (tile) {
+        case 0: return svcvt_f32_s32_x(p, svread_hor_za32_s32_m(z, p, 0, r));
+        case 1: return svcvt_f32_s32_x(p, svread_hor_za32_s32_m(z, p, 1, r));
+        case 2: return svcvt_f32_s32_x(p, svread_hor_za32_s32_m(z, p, 2, r));
+        default: return svcvt_f32_s32_x(p, svread_hor_za32_s32_m(z, p, 3, r));
+    }
+}
+
+__attribute__((target("+sme"), noinline))
+__arm_locally_streaming __arm_new("za")
+static void oryon_sme_b8_batch_argmax_chunk_hw(
+    const int8_t *a, const int8_t *b, const uint8_t *s8, const float *s0, const float *s1,
+    float *best, uint32_t *id, int M, int k4, int n_rb, uint32_t base, uint32_t vocab
+) {
+    const svbool_t p = svptrue_b8(), p32 = svptrue_b32();
+    const size_t stride = (size_t)k4 * 64;
+    for (int rb = 0; rb < n_rb; rb += 4) {
+        const int nt = n_rb - rb < 4 ? n_rb - rb : 4;
+        for (int m0 = 0; m0 < M; m0 += 8) {
+            svzero_za();
+            for (size_t k = 0; k < stride; k += 64) {
+                const svint8_t va = svld1_s8(p, a + (m0 / 8) * stride + k);
+                const int8_t *w = b + rb * stride + k;
+                svmopa_za32_s8_m(0, p, p, va, svld1_s8(p, w));
+                if (nt > 1) svmopa_za32_s8_m(1, p, p, va, svld1_s8(p, w + stride));
+                if (nt > 2) svmopa_za32_s8_m(2, p, p, va, svld1_s8(p, w + 2 * stride));
+                if (nt > 3) svmopa_za32_s8_m(3, p, p, va, svld1_s8(p, w + 3 * stride));
+            }
+            for (int t = 0; t < nt; ++t) {
+                const svfloat32_t scale = svreinterpret_f32_u8(svld1_u8(p, s8 + (size_t)(rb + t) * 64));
+                for (int r = 0; r < 8 && m0 + r < M; ++r) {
+                    const int m = m0 + r;
+                    const svfloat32_t lo = svmul_n_f32_x(p32, b8_row(t, r), s0[m]);
+                    const svfloat32_t sum = svmla_n_f32_x(p32, lo, b8_row(t, 8 + r), s1[m]);
+                    const svfloat32_t v = svmul_f32_x(p32, sum, scale);
+                    if (svmaxnmv_f32(p32, v) < best[m]) continue;
+                    float logits[16];
+                    svst1_f32(p32, logits, v);
+                    b8_update(logits, best + m, id + m, base + (rb + t) * 16U, vocab);
+                }
+            }
+        }
+    }
+}
+#endif
+
+__attribute__((target("+dotprod")))
+static void oryon_neon_b8_batch_argmax_chunk(
+    const int8_t *a, const int8_t *b, const uint8_t *s8, const float *s0, const float *s1,
+    float *best, uint32_t *id, int M, int k4, int n_rb, uint32_t base, uint32_t vocab
+) {
+    const size_t stride = (size_t)k4 * 64;
+    for (int rb = 0; rb < n_rb; ++rb) {
+        // Load each weight vector once for two tokens and both residuals.
+        for (int m0 = 0; m0 < M; m0 += 2) {
+            const int8_t *q = a + (m0 / 8) * stride + (m0 % 8) * 4;
+            int32x4_t d0[2][4] = {}, d1[2][4] = {};
+            for (size_t k = 0; k < stride; k += 64) {
+                const int8x8_t x = vld1_s8(q + k), y = vld1_s8(q + k + 32);
+                for (int c = 0; c < 4; ++c) {
+                    const int8x16_t w = vld1q_s8(b + rb * stride + k + c * 16);
+                    d0[0][c] = vdotq_lane_s32(d0[0][c], w, x, 0);
+                    d1[0][c] = vdotq_lane_s32(d1[0][c], w, y, 0);
+                    d0[1][c] = vdotq_lane_s32(d0[1][c], w, x, 1);
+                    d1[1][c] = vdotq_lane_s32(d1[1][c], w, y, 1);
+                }
+            }
+            for (int r = 0; r < 2 && m0 + r < M; ++r) {
+                const int m = m0 + r;
+                float logits[16];
+                for (int c = 0; c < 4; ++c) {
+                    const float32x4_t sc = vreinterpretq_f32_u8(vld1q_u8(s8 + (size_t)rb * 64 + c * 16));
+                    const float32x4_t lo = vmulq_n_f32(vcvtq_f32_s32(d0[r][c]), s0[m]);
+                    const float32x4_t sum = vfmaq_n_f32(lo, vcvtq_f32_s32(d1[r][c]), s1[m]);
+                    vst1q_f32(logits + c * 4, vmulq_f32(sum, sc));
+                }
+                b8_update(logits, best + m, id + m, base + rb * 16U, vocab);
+            }
+        }
+    }
+}
+
+void oryon_sme_b8_batch_argmax_chunk(
+    const int8_t *a_pack, const uint8_t *b8_chunk, const uint8_t *s8_chunk, const float *s0, const float *s1,
+    float *best_val, uint32_t *best_id, int32_t M, int32_t k4, int32_t n_rb, uint32_t base, uint32_t vocab
+) {
+    if (M <= 0 || best_val == nullptr || best_id == nullptr) return;
+    for (int32_t m = 0; m < M; ++m) { best_val[m] = -1.0e30f; best_id[m] = 0U; }
+    if (k4 <= 0 || n_rb <= 0 || a_pack == nullptr || b8_chunk == nullptr || s8_chunk == nullptr || s0 == nullptr || s1 == nullptr) return;
+#if ORYON_USE_SME
+    if (oryon_has_sme()) {
+        oryon_sme_b8_batch_argmax_chunk_hw(a_pack, (const int8_t *)b8_chunk, s8_chunk, s0, s1, best_val, best_id, M, k4, n_rb, base, vocab);
+        return;
+    }
+#endif
+    oryon_neon_b8_batch_argmax_chunk(a_pack, (const int8_t *)b8_chunk, s8_chunk, s0, s1, best_val, best_id, M, k4, n_rb, base, vocab);
 }
 
 static void oryon_neon_fmopa_f32(const float *a, const float *b, float *c, uint64_t k) {
@@ -1036,7 +1168,7 @@ static inline void sme_sgemm_tile_16x64(
  *      with 160 KiB stack working set (zero malloc, thread-safe for 18C pools). */
 __attribute__((target("+sme"), noinline))
 __arm_locally_streaming __arm_new("za")
-void blood_sme_sgemm_f32_ldc(
+static void oryon_sme_sgemm_f32_ldc_hw(
     const float *A,
     const float *B_t,
     const float *bias,
@@ -1149,19 +1281,6 @@ void blood_sme_sgemm_f32_ldc(
             }
         }
     }
-}
-
-void blood_sme_sgemm_f32(
-    const float *A,
-    const float *B_t,
-    const float *bias,
-    float *C,
-    int M,
-    int N,
-    int K,
-    int apply_relu
-) {
-    blood_sme_sgemm_f32_ldc(A, B_t, bias, C, M, N, K, N, apply_relu);
 }
 
 /* 14b. 512-bit SME INT8->INT32 GEMM (`svmopa_za32_s8_m`, `16x16xK4` outer product). */
@@ -1425,7 +1544,7 @@ static inline void sme_i8_tile_32x32(
 
 __attribute__((target("+sme"), noinline))
 __arm_locally_streaming __arm_new("za")
-void blood_sme_gemm_i8_s32_ldc(
+static void oryon_sme_gemm_i8_s32_ldc_hw(
     const int8_t *A,
     const int8_t *B_t,
     int32_t *C,
@@ -1523,24 +1642,13 @@ void blood_sme_gemm_i8_s32_ldc(
     }
 }
 
-void blood_sme_gemm_i8_s32(
-    const int8_t *A,
-    const int8_t *B_t,
-    int32_t *C,
-    int M,
-    int N,
-    int K
-) {
-    blood_sme_gemm_i8_s32_ldc(A, B_t, C, M, N, K, N);
-}
-
 /* 14c. 512-bit SME row-scaled quantized INT8->FP32 matmul (`a_scale[M]`, `b_scale[N]`, optional `bias[N]`):
  *      `C[m, n] = a_scale[m] * b_scale[n] * sum_k(A[m, k] * B_t[n, k]) + bias[n]`.
  *      Accumulates exact INT32 in L1-resident `64x64` scratch across full `K`, then fuses
  *      FP32 dequant + bias on the single output store (zero heap allocs, zero `C` reloads!). */
 __attribute__((target("+sme"), noinline))
 __arm_locally_streaming __arm_new("za")
-void blood_sme_matmul_q8_f32_ldc(
+static void oryon_sme_matmul_q8_f32_ldc_hw(
     const int8_t *A,
     const float *a_scale,
     const int8_t *B_t,
@@ -1620,20 +1728,6 @@ void blood_sme_matmul_q8_f32_ldc(
     }
 }
 
-void blood_sme_matmul_q8_f32(
-    const int8_t *A,
-    const float *a_scale,
-    const int8_t *B_t,
-    const float *b_scale,
-    const float *bias,
-    float *C,
-    int M,
-    int N,
-    int K
-) {
-    blood_sme_matmul_q8_f32_ldc(A, a_scale, B_t, b_scale, bias, C, M, N, K, N);
-}
-
 /* 14d. Batched `Q4_0 x Q8_0 -> FP32` SME helper (`M >= 12` prefill/batch crossover vs NEON `sdot`).
  *      Matches `costream.blood` split layout: `w_q[N, nb*16]`, `w_s[N, nb]` (fp16 u16),
  *      `x_q[M, nb*32]`, `x_s[M, nb]`, `out[M, N]`. */
@@ -1645,7 +1739,7 @@ static inline float oryon_f16_to_f32_u16(uint16_t h) {
 
 __attribute__((target("+sme"), noinline))
 __arm_locally_streaming __arm_new("za")
-void blood_sme_q4_0_q8_0_gemm(
+static void oryon_sme_q4_0_q8_0_gemm_hw(
     const int8_t *w_q,
     const uint16_t *w_s,
     const int8_t *x_q,
@@ -1910,7 +2004,7 @@ void oryon_sme_sgemm_f32_ldc(
 ) {
 #if ORYON_USE_SME
     if (oryon_has_sme()) {
-        blood_sme_sgemm_f32_ldc(A, B_t, bias, C, M, N, K, ldc, apply_relu);
+        oryon_sme_sgemm_f32_ldc_hw(A, B_t, bias, C, M, N, K, ldc, apply_relu);
         return;
     }
 #endif
@@ -1924,42 +2018,98 @@ void oryon_sme_sgemm_f32(
     oryon_sme_sgemm_f32_ldc(A, B_t, bias, C, M, N, K, N, apply_relu);
 }
 
-#if ORYON_USE_SME
+__attribute__((target("+dotprod")))
+static int32_t oryon_neon_dot_i8(const int8_t *a, const int8_t *b, int k) {
+    int32x4_t acc = vdupq_n_s32(0);
+    int i = 0;
+    for (; i <= k - 16; i += 16) acc = vdotq_s32(acc, vld1q_s8(a + i), vld1q_s8(b + i));
+    uint32_t sum = vaddvq_s32(acc);
+    for (; i < k; ++i) sum += a[i] * b[i];
+    return (int32_t)sum;
+}
+
 void oryon_sme_gemm_i8_s32_ldc(
     const int8_t *A, const int8_t *B_t, int32_t *C,
     int M, int N, int K, int ldc
 ) {
-    blood_sme_gemm_i8_s32_ldc(A, B_t, C, M, N, K, ldc);
+#if ORYON_USE_SME
+    if (oryon_has_sme()) {
+        oryon_sme_gemm_i8_s32_ldc_hw(A, B_t, C, M, N, K, ldc);
+        return;
+    }
+#endif
+    if (!A || !B_t || !C || K <= 0 || ldc < N) return;
+    for (int i = 0; i < M; ++i) for (int j = 0; j < N; ++j)
+        C[(size_t)i * ldc + j] = oryon_neon_dot_i8(A + (size_t)i * K, B_t + (size_t)j * K, K);
 }
 
 void oryon_sme_gemm_i8_s32(
     const int8_t *A, const int8_t *B_t, int32_t *C,
     int M, int N, int K
 ) {
-    blood_sme_gemm_i8_s32(A, B_t, C, M, N, K);
+    oryon_sme_gemm_i8_s32_ldc(A, B_t, C, M, N, K, N);
 }
 
 void oryon_sme_matmul_q8_f32_ldc(
     const int8_t *A, const float *a_scale, const int8_t *B_t, const float *b_scale,
     const float *bias, float *C, int M, int N, int K, int ldc
 ) {
-    blood_sme_matmul_q8_f32_ldc(A, a_scale, B_t, b_scale, bias, C, M, N, K, ldc);
+#if ORYON_USE_SME
+    if (oryon_has_sme()) {
+        oryon_sme_matmul_q8_f32_ldc_hw(A, a_scale, B_t, b_scale, bias, C, M, N, K, ldc);
+        return;
+    }
+#endif
+    if (!A || !B_t || !C || !a_scale || !b_scale || K <= 0 || ldc < N) return;
+    for (int i = 0; i < M; ++i) for (int j = 0; j < N; ++j) {
+        const int32_t dot = oryon_neon_dot_i8(A + (size_t)i * K, B_t + (size_t)j * K, K);
+        C[(size_t)i * ldc + j] = dot * (a_scale[i] * b_scale[j]) + (bias ? bias[j] : 0.0f);
+    }
 }
 
 void oryon_sme_matmul_q8_f32(
     const int8_t *A, const float *a_scale, const int8_t *B_t, const float *b_scale,
     const float *bias, float *C, int M, int N, int K
 ) {
-    blood_sme_matmul_q8_f32(A, a_scale, B_t, b_scale, bias, C, M, N, K);
+    oryon_sme_matmul_q8_f32_ldc(A, a_scale, B_t, b_scale, bias, C, M, N, K, N);
 }
 
+#if ORYON_USE_SME
 void oryon_sme_q4_0_q8_0_gemm(
     const int8_t *w_q, const uint16_t *w_s, const int8_t *x_q, const float *x_s,
     float *out, int M, int N, int nb
 ) {
-    blood_sme_q4_0_q8_0_gemm(w_q, w_s, x_q, x_s, out, M, N, nb);
+    if (oryon_has_sme()) {
+        oryon_sme_q4_0_q8_0_gemm_hw(w_q, w_s, x_q, x_s, out, M, N, nb);
+        return;
+    }
+    if (!w_q || !w_s || !x_q || !x_s || !out || nb <= 0) return;
+    for (int i = 0; i < M; ++i) for (int j = 0; j < N; ++j) {
+        float acc = 0;
+        for (int k = 0; k < nb; ++k) {
+            const size_t w = (size_t)j * nb + k, x = (size_t)i * nb + k;
+            int8_t unpacked[32];
+            for (int t = 0; t < 16; ++t) {
+                const uint8_t v = w_q[w * 16 + t];
+                unpacked[t] = (v & 15) - 8;
+                unpacked[t + 16] = (v >> 4) - 8;
+            }
+            acc += oryon_neon_dot_i8(unpacked, x_q + x * 32, 32) * (oryon_f16_to_f32_u16(w_s[w]) * x_s[x]);
+        }
+        out[(size_t)i * N + j] = acc;
+    }
 }
 
+/* Keep the original ELF symbols on the same runtime dispatch as the FFI. */
+#define BLOOD_SME_ALIAS(name) extern typeof(oryon_sme_##name) blood_sme_##name __attribute__((alias("oryon_sme_" #name)))
+BLOOD_SME_ALIAS(sgemm_f32_ldc);
+BLOOD_SME_ALIAS(sgemm_f32);
+BLOOD_SME_ALIAS(gemm_i8_s32_ldc);
+BLOOD_SME_ALIAS(gemm_i8_s32);
+BLOOD_SME_ALIAS(matmul_q8_f32_ldc);
+BLOOD_SME_ALIAS(matmul_q8_f32);
+BLOOD_SME_ALIAS(q4_0_q8_0_gemm);
+#undef BLOOD_SME_ALIAS
 #endif
 
 void oryon_rmsnorm_f32_rpres(

@@ -1,13 +1,14 @@
 namespace hexnpu_cdsp
 
 // ============================================================================
-// 100% Pure Blood Zero-Copy Rotated 2-Bit FWHT Sketch LM-Head + Exact INT8 Rescorer!
+// Zero-copy 2-bit FWHT sketch and exact INT8 LM head with batched SME dispatch.
 //   - Reads `b8_bytes: [u8]` and `s8_bytes: [u8]` ZERO-COPY directly from `std.ReadMap.view_of()`!
 //     (Eliminates the 256 MiB zero-push loop & vocab memcpy completely!)
 //   - Tightened `requires` bounds proofs + pre-sliced inner loops (verified with `blood profile --prove`).
 //   - Zero heap allocations on the decode hot path (`@budget(max_heap_allocs: 0)` ready).
 // ============================================================================
 
+pub const LMSK_SME_BATCH_MIN_M: u64 = 2u64
 pub const LMSK_EXACT_CH: u64 = 8u64
 pub const LMSK_AMAX: i32 = 21i32
 pub const LMSK_K_CHUNK: u64 = 24u64
@@ -28,8 +29,17 @@ pub struct ChunkRes {
 
 // Preallocated per-chunk rerank scratch (ZERO per-token heap allocations during top-K FP32 rerank!)
 pub struct RerankChunk {
-    pub pairs: [hexnpu_ir.LogitPair; 16],
+    pub pairs: [hexnpu_ir.LogitPair; 8],
     pub row_tmp: Vec<f32>,
+}
+
+priv struct SketchExact {
+    line: [u64; 8] = [0u64; 8],
+    sub: [u64; 8] = [0u64; 8],
+    activation: [i32; 8] = [0i32; 8],
+    ratio: f32 = 0.0,
+    a0: f32 = 0.0,
+    a1: f32 = 0.0,
 }
 
 pub struct SketchLm {
@@ -49,8 +59,7 @@ pub struct SketchLm {
     pub res: Vec<f32>,
     pub hrot: Vec<f32>,
     pub tab_u8: Vec<u8>,
-    pub ex_ch: Vec<u64>,
-    pub ex_a: Vec<i8>,
+    priv exact: Vec<SketchExact>,
     pub chunk_res: Vec<ChunkRes>,
     pub rerank_chunks: Vec<RerankChunk>,
     pub cand_v: Vec<f32>,
@@ -178,6 +187,27 @@ priv fn blood_lm_block16_bytes(
     BestTok { val: bv, id: bi }
 }
 
+@inline(always)
+priv fn quant_i8_pair(h: [f32], dim: u64, mut q0: [i8], mut q1: [i8], mut res: [f32]) -> (f32, f32) {
+    let s0 = blood_quant_i8(h, mut q0, dim)
+    for d in 0..dim { res[d] = h[d] - s0 * q0[d].to_f32() }
+    (s0, blood_quant_i8(res, mut q1, dim))
+}
+
+@inline(always) @overflow(wrap)
+priv fn lm_broadcast(
+    h: [f32], dim: u64, mut q0: [i8], mut q1: [i8], mut res: [f32], mut a0_bcast: [i8], mut a1_bcast: [i8],
+) -> (f32, f32) {
+    let scales = quant_i8_pair(h, dim, mut q0, mut q1, mut res)
+    for k in 0..dim / 4 {
+        for i in 0..16 {
+            a0_bcast[16 * k + i] = q0[4 * k + i % 4]
+            a1_bcast[16 * k + i] = q1[4 * k + i % 4]
+        }
+    }
+    scales
+}
+
 @overflow(wrap)
 pub fn blood_lm_argmax_zerocopy(
     b8_bytes: [u8],
@@ -202,33 +232,7 @@ pub fn blood_lm_argmax_zerocopy(
     if b8_bytes.len() < n_rb * k4 * 64u64 || s8_bytes.len() < vocab_rows * 4u64 { return 0u32 }
     if chunk_best.len() < n_chunks { return 0u32 }
 
-    let s0 = blood_quant_i8(h, mut q0, dim)
-    let d: u64 = 0u64
-    while d < dim {
-        res[d] = h[d] - s0 * q0[d].to_f32()
-        d += 1u64
-    }
-    let s1 = blood_quant_i8(res, mut q1, dim)
-
-    let ki: u64 = 0u64
-    while ki < k4 {
-        let base_k = ki * 4u64
-        let base_b = ki * 16u64
-        let g: u64 = 0u64
-        while g < 4u64 {
-            let p = base_b + g * 4u64
-            a0_bcast[p] = q0[base_k]
-            a0_bcast[p + 1u64] = q0[base_k + 1u64]
-            a0_bcast[p + 2u64] = q0[base_k + 2u64]
-            a0_bcast[p + 3u64] = q0[base_k + 3u64]
-            a1_bcast[p] = q1[base_k]
-            a1_bcast[p + 1u64] = q1[base_k + 1u64]
-            a1_bcast[p + 2u64] = q1[base_k + 2u64]
-            a1_bcast[p + 3u64] = q1[base_k + 3u64]
-            g += 1u64
-        }
-        ki += 1u64
-    }
+    let (s0, s1) = lm_broadcast(h, dim, mut q0, mut q1, mut res, mut a0_bcast, mut a1_bcast)
 
     let blk_bytes = k4 * 64u64
     std.tasks.par_for_chunks_mut(mut chunk_best, 1u64) { ci, mut sl =>
@@ -264,6 +268,91 @@ pub fn blood_lm_argmax_zerocopy(
         c += 1u64
     }
     best.id
+}
+
+priv struct BatchBest {
+    vals: [f32; 64],
+    ids: [u32; 64],
+}
+
+priv fn lm_neon_rows(
+    b8: [u8], s8: [u8], h: [f32], m: u64, dim: u64, vocab: u64, rows: u64, cap: f32,
+) -> Vec<u32> needs { std.tasks.Tasks } {
+    let ex = exact_lm_scratch_new(dim, rows)
+    let ids: Vec<u32> = Vec.with_capacity(m)
+    for r in 0..m {
+        ids.push(exact_lm_argmax_scratch(mut ex, b8, s8, h[r * dim..(r + 1) * dim], dim, vocab, rows, cap))
+    }
+    ids
+}
+
+pub fn blood_lm_argmax_batch_zerocopy(
+    b8_bytes: [u8], s8_bytes: [u8], h_batch: [f32], m: u64, dim: u64, vocab_size: u64, vocab_rows: u64, cap: f32 = 0.0,
+) -> Vec<u32> needs { std.tasks.Tasks, ArmOryonIsa } {
+    if m == 0 || dim == 0 || m > h_batch.len() / dim { return [] }
+    if dim < 4 || dim > 0x7FFFFFFF || vocab_rows > 0xFFFFFFFF ||
+        vocab_size > vocab_rows || vocab_rows < 16 || vocab_rows > b8_bytes.len() / dim ||
+        vocab_rows > s8_bytes.len() / 4 { return Vec.filled(m, 0u32) }
+    if m < LMSK_SME_BATCH_MIN_M || cap > 0.0 || ArmOryonIsa.has_sme() == 0 {
+        return lm_neon_rows(b8_bytes, s8_bytes, h_batch, m, dim, vocab_size, vocab_rows, cap)
+    }
+    lm_packed_rows(b8_bytes, s8_bytes, h_batch, m, dim, vocab_size, vocab_rows)
+}
+
+priv fn lm_packed_rows(
+    b8: [u8], s8: [u8], h: [f32], m: u64, dim: u64, vocab: u64, rows: u64,
+) -> Vec<u32> needs { std.tasks.Tasks, ArmOryonIsa } {
+    let k4 = dim / 4
+    let stride = k4 * 64
+    let pack = Vec.filled((m + 7) / 8 * stride, 0i8)
+    let q0 = Vec.filled(dim, 0i8)
+    let q1 = Vec.filled(dim, 0i8)
+    let res = Vec.filled(dim, 0.0f32)
+    let s0 = Vec.filled(m, 0.0f32)
+    let s1 = Vec.filled(m, 0.0f32)
+    for r in 0..m {
+        let (a, b) = quant_i8_pair(h[r * dim..(r + 1) * dim], dim, mut q0, mut q1, mut res)
+        s0[r] = a
+        s1[r] = b
+        // Each 64-byte K slice holds eight primary rows and eight residuals.
+        for k in 0..k4 {
+            let off = (r / 8 * k4 + k) * 64 + r % 8 * 4
+            for j in 0..4 {
+                pack[off + j] = q0[k * 4 + j]
+                pack[off + 32 + j] = q1[k * 4 + j]
+            }
+        }
+    }
+
+    let blocks = rows / 16
+    // Four chunks per core, rounded up to whole four-tile strips.
+    let target = 18u64 * 4
+    let chunk = 4 * ((blocks + 4 * target - 1) / (4 * target))
+    let n = (blocks + chunk - 1) / chunk
+    let parts = Vec.filled(n * ((m + 63) / 64), BatchBest { vals: [0.0f32; 64], ids: [0u32; 64] })
+    std.tasks.par_for_chunks_mut(mut parts, 1) { ci, mut sl =>
+        let rb = ci % n * chunk
+        let end = std.num.min(rb + chunk, blocks)
+        let r = ci / n * 64
+        let part = BatchBest { vals: [0.0f32; 64], ids: [0u32; 64] }
+        ArmOryonIsa.sme_b8_batch_argmax_chunk(
+            pack[r / 8 * stride..], b8[rb * stride..end * stride], s8[rb * 64..end * 64], s0[r..], s1[r..],
+            mut part.vals, mut part.ids, std.num.min(64, m - r).to_i32(), k4.to_i32(),
+            (end - rb).to_i32(), (rb * 16).to_u32(), vocab.to_u32(),
+        )
+        sl[0] = part
+    }
+    let ids = Vec.filled(m, 0u32)
+    for r in 0..m {
+        let best = -1.0e30f32
+        for i in 0..n {
+            let part: view BatchBest = parts[r / 64 * n + i]
+            let v = part.vals[r % 64]
+            let id = part.ids[r % 64]
+            if v > best || (v == best && id < ids[r]) { best = v; ids[r] = id }
+        }
+    }
+    ids
 }
 
 // Zero-copy 16-row block exact two-row INT8 LM-head kernel with additive FP32 `bias[v]` (for ASR tied LM head + `head.bias`)!
@@ -339,33 +428,7 @@ pub fn blood_lm_argmax_zerocopy_bias(
     if b8_bytes.len() < n_rb * k4 * 64u64 || s8_bytes.len() < vocab_rows * 4u64 || bias.len() < vocab_rows { return 0u32 }
     if chunk_best.len() < n_chunks { return 0u32 }
 
-    let s0 = blood_quant_i8(h, mut q0, dim)
-    let d: u64 = 0u64
-    while d < dim {
-        res[d] = h[d] - s0 * q0[d].to_f32()
-        d += 1u64
-    }
-    let s1 = blood_quant_i8(res, mut q1, dim)
-
-    let ki: u64 = 0u64
-    while ki < k4 {
-        let base_k = ki * 4u64
-        let base_b = ki * 16u64
-        let g: u64 = 0u64
-        while g < 4u64 {
-            let p = base_b + g * 4u64
-            a0_bcast[p] = q0[base_k]
-            a0_bcast[p + 1u64] = q0[base_k + 1u64]
-            a0_bcast[p + 2u64] = q0[base_k + 2u64]
-            a0_bcast[p + 3u64] = q0[base_k + 3u64]
-            a1_bcast[p] = q1[base_k]
-            a1_bcast[p + 1u64] = q1[base_k + 1u64]
-            a1_bcast[p + 2u64] = q1[base_k + 2u64]
-            a1_bcast[p + 3u64] = q1[base_k + 3u64]
-            g += 1u64
-        }
-        ki += 1u64
-    }
+    let (s0, s1) = lm_broadcast(h, dim, mut q0, mut q1, mut res, mut a0_bcast, mut a1_bcast)
 
     let blk_bytes = k4 * 64u64
     std.tasks.par_for_chunks_mut(mut chunk_best, 1u64) { ci, mut sl =>
@@ -487,19 +550,7 @@ priv struct BuildPart {
 }
 
 priv fn empty_chunk_res() -> ChunkRes {
-    ChunkRes {
-        cnt: 0u64,
-        vals: [
-            -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32,
-            -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32,
-            -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32,
-        ],
-        ids: [
-            0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-            0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-            0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        ],
-    }
+    ChunkRes { cnt: 0, vals: [-1.0e30f32; 24], ids: [0u32; 24] }
 }
 
 // Build 2-bit FWHT sketch ZERO-COPY from mmap'd `b8_bytes: [u8]` & `s8_bytes: [u8]` in parallel!
@@ -654,53 +705,9 @@ pub fn sketch_lm_build_zerocopy(
         ci += 1u64
     }
 
-    let q0: Vec<i8> = Vec.with_capacity(dim)
-    let q1: Vec<i8> = Vec.with_capacity(dim)
-    let res: Vec<f32> = Vec.with_capacity(dim)
-    let hrot: Vec<f32> = Vec.with_capacity(dim)
-    i = 0u64
-    while i < dim { q0.push(0i8); q1.push(0i8); res.push(0.0f32); hrot.push(0.0f32); i += 1u64 }
-
-    let tab_u8: Vec<u8> = Vec.with_capacity(g_nib * 16u64)
-    i = 0u64
-    while i < g_nib * 16u64 { tab_u8.push(128u8); i += 1u64 }
-
-    let ex_ch: Vec<u64> = Vec.with_capacity(LMSK_EXACT_CH)
-    let ex_a: Vec<i8> = Vec.with_capacity(LMSK_EXACT_CH)
-    i = 0u64
-    while i < LMSK_EXACT_CH { ex_ch.push(0u64); ex_a.push(0i8); i += 1u64 }
-
-    let chunk_res: Vec<ChunkRes> = Vec.with_capacity(LMSK_N_CHUNKS)
-    i = 0u64
-    while i < LMSK_N_CHUNKS { chunk_res.push(empty_chunk_res()); i += 1u64 }
-
-    let kg = if k_global < vocab_size { k_global } else { vocab_size }
-    let rerank_chunks = make_rerank_chunks(kg, dim)
-    let cand_v: Vec<f32> = Vec.with_capacity(kg)
-    let top_ids: Vec<u32> = Vec.with_capacity(kg)
-    let top_pairs: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(kg)
-    i = 0u64
-    while i < kg {
-        cand_v.push(-1.0e30f32)
-        top_ids.push(0u32)
-        top_pairs.push(hexnpu_ir.LogitPair { id: 0u32, logit: -1.0e30f32 })
-        i += 1u64
-    }
-
-    SketchLm {
-        meta: hexnpu_ir.SketchCacheMeta {
-            magic: 0x534B4331u32,
-            dim: dim,
-            vocab_size: vocab_size,
-            g_nib: g_nib,
-            nblk: nblk,
-            k_global: kg,
-        },
-        dim: dim, vocab_size: vocab_size, g_nib: g_nib, nblk: nblk, npad: npad, k_global: kg,
-        codes: codes, alpha: alpha, s8p: s8p,
-        q0: q0, q1: q1, res: res, hrot: hrot, tab_u8: tab_u8, ex_ch: ex_ch, ex_a: ex_a,
-        chunk_res: chunk_res, rerank_chunks: rerank_chunks, cand_v: cand_v, top_ids: top_ids, top_pairs: top_pairs,
-    }
+    let sk = sketch_lm_init_scratch(dim, vocab_size, k_global, move codes, move alpha, move s8p)
+    sk.meta.magic = 0x534B4331u32
+    sk
 }
 
 // Low-RSS streaming single-pass 2-bit FWHT Sketch builder for huge mmap'd `.hex2` `SEG_VOCAB`
@@ -727,7 +734,7 @@ pub fn sketch_lm_build_zerocopy_streaming(
 
     let fs: [f32; 7] = [0.40f32, 0.44f32, 0.48f32, 0.50f32, 0.52f32, 0.56f32, 0.60f32]
     let batch_blks: u64 = 128u64 // 4096 rows (~26 MiB b8, ~6.8 MiB transient codes) per batch
-    let task_blks: u64 = 8u64    // 16 parallel tasks per batch across 18 Oryon cores
+    let task_blks: u64 = 4u64    // 32 dynamic chunks per full batch across 18 Oryon cores
 
     let b0_outer: u64 = 0u64
     while b0_outer < nblk {
@@ -867,11 +874,11 @@ priv fn sketch_prepare(
     g_nib: u64,
     mut hrot: [f32],
     mut tab_u8: [u8],
-    mut ex_ch: [u64],
-    mut ex_a: [i8],
-) -> f32
-    requires h.len >= dim && q0.len >= dim && hrot.len >= dim && tab_u8.len >= g_nib * 16u64 && ex_ch.len >= LMSK_EXACT_CH && ex_a.len >= LMSK_EXACT_CH
+    mut exact: SketchExact,
+)
+    requires h.len >= dim && q0.len >= dim && hrot.len >= dim && tab_u8.len >= g_nib * 16u64
 {
+    let ex_ch = [0u64; 8]
     let mag: [f32; 8] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
     let j: u64 = 0u64
     while j < LMSK_EXACT_CH {
@@ -906,14 +913,21 @@ priv fn sketch_prepare(
     j = 0u64
     while j < LMSK_EXACT_CH {
         let ch = ex_ch[j]
-        ex_a[j] = q0[ch]
+        exact.line[j] = (ch / 4) * 64
+        exact.sub[j] = ch % 4
+        exact.activation[j] = q0[ch].to_i32()
         hrot[ch] = 0.0f32
         j += 1u64
     }
+    exact.ratio = sketch_lut(mut hrot, dim, g_nib, mut tab_u8, a1)
+}
+
+@overflow(wrap)
+priv fn sketch_lut(mut hrot: [f32], dim: u64, g_nib: u64, mut tab_u8: [u8], a1: f32) -> f32 {
     fwht128_blocks(mut hrot, dim)
 
     let amax: f32 = 0.0f32
-    k = 0u64
+    let k = 0u64
     while k < dim {
         let a = std.f32.abs(hrot[k])
         if a > amax { amax = a }
@@ -1123,15 +1137,14 @@ priv fn insert_topk_fixed(mut vals: [f32], mut ids: [u32], cnt: u64, cap: u64, v
 
 // Merge sorted per-chunk candidates in id-range order before exact reranking.
 @inline(always)
-priv fn merge_topk_chunks(mut sk: SketchLm) -> u64 {
+priv fn merge_topk_chunks(mut sk: SketchLm, row: u64 = 0, m: u64 = 1) -> u64 {
     let kg = sk.k_global
     let vals = sk.cand_v.items.slice_mut(0, sk.cand_v.len())
-    let ids = sk.top_ids.items.slice_mut(0, sk.top_ids.len())
-    let chunks = sk.chunk_res[..LMSK_N_CHUNKS]
+    let ids = sk.top_ids.items.slice_mut(row * kg, (row + 1) * kg)
     let count: u64 = 0
     let threshold: f32 = -1.0e30f32
-    for ci in 0..chunks.len() {
-        let chunk: view ChunkRes = chunks[ci]
+    for ci in 0..LMSK_N_CHUNKS {
+        let chunk: view ChunkRes = sk.chunk_res[ci * m + row]
         for j in 0..chunk.cnt {
             let v = chunk.vals[j]
             if count == kg && v <= threshold { break }
@@ -1143,123 +1156,129 @@ priv fn merge_topk_chunks(mut sk: SketchLm) -> u64 {
     count
 }
 
+// Keep the same 64 vocabulary partitions for decode and verification. Each
+// worker scores a block against all M tables before advancing through codes.
 @overflow(wrap)
-pub fn sketch_lm_topk_zerocopy(mut sk: SketchLm, b8_bytes: [u8], h: [f32]) -> u64 needs { std.tasks.Tasks } {
+priv fn sketch_scan(mut sk: SketchLm, b8: [u8], h: [f32], m: u64) -> u64 needs { std.tasks.Tasks } {
     let dim = sk.dim
     let g_nib = sk.g_nib
-    let k4 = dim / 4u64
+    let blk_bytes = g_nib * 16
     let nblk = sk.nblk
-    let vocab_size = sk.vocab_size
+    let vocab = sk.vocab_size
+    let pure = b8.is_empty()
+    if m == 0 || dim == 0 || dim % 128 != 0 || m > h.len() / dim || sk.k_global == 0 { return 0 }
+    if !pure && b8.len() / dim / 16 < (vocab + 15) / 16 { return 0 }
 
-    let a0 = blood_quant_i8(h, mut sk.q0, dim)
-    let d: u64 = 0u64
-    while d < dim {
-        sk.res[d] = h[d] - a0 * sk.q0[d].to_f32()
-        d += 1u64
+    // Grow scratch only on a larger verify step. M=1 is preallocated at load.
+    if sk.tab_u8.len() < m * blk_bytes { sk.tab_u8 = Vec.filled(m * blk_bytes, 128u8) }
+    if !pure && sk.q0.len() < m * dim {
+        sk.q0 = Vec.filled(m * dim, 0i8)
+        sk.q1 = Vec.filled(m * dim, 0i8)
+        sk.exact = Vec.filled(m, SketchExact {})
     }
-    let a1 = blood_quant_i8(sk.res, mut sk.q1, dim)
-    let ex_ratio = sketch_prepare(h, sk.q0, a0, dim, g_nib, mut sk.hrot, mut sk.tab_u8, mut sk.ex_ch, mut sk.ex_a)
+    while sk.chunk_res.len() < m * LMSK_N_CHUNKS { sk.chunk_res.push(empty_chunk_res()) }
+    if sk.top_ids.len() < m * sk.k_global {
+        sk.top_ids = Vec.filled(m * sk.k_global, 0u32)
+    }
+    for r in 0..m {
+        let lo = r * dim
+        let x = h[lo..lo + dim]
+        let tab = sk.tab_u8.items.slice_mut(r * blk_bytes, (r + 1) * blk_bytes)
+        if pure {
+            sketch_prepare_pure(x, dim, g_nib, mut sk.hrot, mut tab)
+        } else {
+            let q0 = sk.q0.items.slice_mut(lo, lo + dim)
+            let q1 = sk.q1.items.slice_mut(lo, lo + dim)
+            let (a0, a1) = quant_i8_pair(x, dim, mut q0, mut q1, mut sk.res)
+            sk.exact[r].a0 = a0
+            sk.exact[r].a1 = a1
+            sketch_prepare(x, q0, a0, dim, g_nib, mut sk.hrot, mut tab, mut sk.exact[r])
+        }
+    }
 
-    let ex_line: [u64; 8] = [
-        (sk.ex_ch[0] >> 2u64) * 64u64, (sk.ex_ch[1] >> 2u64) * 64u64,
-        (sk.ex_ch[2] >> 2u64) * 64u64, (sk.ex_ch[3] >> 2u64) * 64u64,
-        (sk.ex_ch[4] >> 2u64) * 64u64, (sk.ex_ch[5] >> 2u64) * 64u64,
-        (sk.ex_ch[6] >> 2u64) * 64u64, (sk.ex_ch[7] >> 2u64) * 64u64,
-    ]
-    let ex_sub: [u64; 8] = [
-        sk.ex_ch[0] & 3u64, sk.ex_ch[1] & 3u64, sk.ex_ch[2] & 3u64, sk.ex_ch[3] & 3u64,
-        sk.ex_ch[4] & 3u64, sk.ex_ch[5] & 3u64, sk.ex_ch[6] & 3u64, sk.ex_ch[7] & 3u64,
-    ]
-    let ex_a_arr: [i32; 8] = [
-        sk.ex_a[0].to_i32(), sk.ex_a[1].to_i32(), sk.ex_a[2].to_i32(), sk.ex_a[3].to_i32(),
-        sk.ex_a[4].to_i32(), sk.ex_a[5].to_i32(), sk.ex_a[6].to_i32(), sk.ex_a[7].to_i32(),
-    ]
-
-    let chunk_blks = (nblk + LMSK_N_CHUNKS - 1u64) / LMSK_N_CHUNKS
-    let blk_bytes = g_nib * 16u64
-    let b8_blk_stride = k4 * 64u64
-
-    let codes_v = sk.codes.view_of()
-    let tab_v = sk.tab_u8.view_of()
-    let alpha_v = sk.alpha.view_of()
-    let s8p_v = sk.s8p.view_of()
-
-    std.tasks.par_for_chunks_mut(mut sk.chunk_res, 1u64) { cidx, mut sl =>
-        let b0 = cidx * chunk_blks
-        let b1 = if b0 + chunk_blks < nblk { b0 + chunk_blks } else { nblk }
-        let sc: [f32; 32] = [
-            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
-            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
-            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
-            0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
-        ]
-        let lvals: [f32; 24] = [
-            -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32,
-            -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32,
-            -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32,
-        ]
-        let lids: [u32; 24] = [
-            0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-            0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-            0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
-        ]
-        let cnt: u64 = 0u64
-        let thr: f32 = -1.0e30f32
-
-        let b = b0
-        while b < b1 {
-            let off = b * blk_bytes
-            let row0 = b * 32u64
-            let b8_0 = (2u64 * b) * b8_blk_stride
-            let b8_1 = b8_0 + b8_blk_stride
-            let bmax = sketch_score_block32(
-                codes_v[off..off + blk_bytes],
-                tab_v,
-                b8_bytes[b8_0..b8_0 + b8_blk_stride],
-                b8_bytes[b8_1..b8_1 + b8_blk_stride],
-                alpha_v[row0..row0 + 32u64],
-                s8p_v[row0..row0 + 32u64],
-                ex_line,
-                ex_sub,
-                ex_a_arr,
-                ex_ratio,
-                g_nib,
-                mut sc,
-            )
-            if bmax > thr || cnt < LMSK_K_CHUNK {
-                let rmax = if row0 + 32u64 < vocab_size { 32u64 } else { vocab_size - row0 }
-                let r: u64 = 0u64
-                while r < rmax {
-                    if sc[r] > thr || cnt < LMSK_K_CHUNK {
-                        let res_t = insert_topk_fixed(mut lvals, mut lids, cnt, LMSK_K_CHUNK, sc[r], (row0 + r).to_u32())
-                        cnt = res_t.0
-                        thr = res_t.1
-                    }
-                    r += 1u64
+    let chunk_blks = (nblk + LMSK_N_CHUNKS - 1) / LMSK_N_CHUNKS
+    let codes = sk.codes.view_of()
+    let alpha = sk.alpha.view_of()
+    let tabs = sk.tab_u8.view_of()
+    let s8 = sk.s8p.view_of()
+    let exact = sk.exact.view_of()
+    let chunks = sk.chunk_res.items.slice_mut(0, m * LMSK_N_CHUNKS)
+    std.tasks.par_for_chunks_mut(mut chunks, m) { ci, mut sl =>
+        for part in mut sl { part.cnt = 0 }
+        let sc = [0.0f32; 32]
+        let start = ci * chunk_blks
+        for b in start..std.num.min(start + chunk_blks, nblk) {
+            let w = codes[b * blk_bytes..(b + 1) * blk_bytes]
+            let base = b * 32
+            let scales = alpha[base..base + 32]
+            for r in 0..m {
+                let tab = tabs[r * blk_bytes..(r + 1) * blk_bytes]
+                let peak = if pure {
+                    sketch_score_block32_pure(w, tab, scales, g_nib, mut sc)
+                } else {
+                    let ex: view SketchExact = exact[r]
+                    let off = base * dim
+                    // The last 16-row panel may have no partner. Its duplicate is masked by take.
+                    let hi = if base + 16 < vocab { off + 16 * dim } else { off }
+                    sketch_score_block32(w, tab, b8[off..off + 16 * dim], b8[hi..hi + 16 * dim],
+                        scales, s8[base..base + 32], ex.line, ex.sub, ex.activation, ex.ratio, g_nib, mut sc)
                 }
+                sketch_collect(mut sl[r], sc, peak, base, std.num.min(32, vocab - base))
             }
-            b += 1u64
         }
-        sl[0] = ChunkRes { cnt: cnt, vals: lvals, ids: lids }
     }
+    // Chunk counts depend only on the partition sizes and K.
+    let count = 0u64
+    for r in 0..m { count = merge_topk_chunks(mut sk, r, m) }
+    count
+}
 
-    let g_cnt = merge_topk_chunks(mut sk)
-    let top_ids_v = sk.top_ids.view_of()
-    let q0_v = sk.q0.view_of()
-    let q1_v = sk.q1.view_of()
-    let s8p_v2 = sk.s8p.view_of()
-    let pairs_slice = sk.top_pairs.items.slice_mut(0u64, g_cnt)
-    std.tasks.par_for_chunks_mut(mut pairs_slice, 16u64) { cidx, mut sl =>
-        let base = cidx * 16u64
-        let j: u64 = 0u64
-        while j < sl.len() {
-            let vid = top_ids_v[base + j]
-            let logit = exact_row_logit_i8_bytes(b8_bytes, s8p_v2, q0_v, q1_v, a0, a1, dim, vid.to_u64())
-            sl[j] = hexnpu_ir.LogitPair { id: vid, logit: logit }
-            j += 1u64
+@inline(always)
+priv fn sketch_collect(mut part: ChunkRes, sc: [f32], peak: f32, base: u64, take: u64) {
+    let threshold = if part.cnt == LMSK_K_CHUNK { part.vals[LMSK_K_CHUNK - 1] } else { -1.0e30f32 }
+    if peak <= threshold && part.cnt == LMSK_K_CHUNK { return }
+    for j in 0..take {
+        if sc[j] > threshold || part.cnt < LMSK_K_CHUNK {
+            let next = insert_topk_fixed(mut part.vals, mut part.ids, part.cnt, LMSK_K_CHUNK, sc[j], (base + j).to_u32())
+            part.cnt = next.0
+            threshold = next.1
         }
     }
-    g_cnt
+}
+
+// Retain IDs for all rows. Each rerank overwrites the same one-row top_pairs buffer.
+pub fn sketch_lm_scan_batch(mut sk: SketchLm, b8: [u8], h: [f32], m: u64) -> u64 needs { std.tasks.Tasks } {
+    sketch_scan(mut sk, b8, h, m)
+}
+
+pub fn sketch_lm_topk_zerocopy(mut sk: SketchLm, b8_bytes: [u8], h: [f32]) -> u64 needs { std.tasks.Tasks } {
+    if b8_bytes.is_empty() { return 0 }
+    let n = sketch_scan(mut sk, b8_bytes, h, 1)
+    sketch_lm_rerank_row_zerocopy(mut sk, b8_bytes, 0, n)
+}
+
+pub fn sketch_lm_rerank_row_zerocopy(
+    mut sk: SketchLm, b8_bytes: [u8], row: u64, n: u64,
+) -> u64 needs { std.tasks.Tasks } {
+    if n == 0 || n > sk.k_global || row >= sk.top_ids.len() / sk.k_global { return 0u64 }
+    let dim = sk.dim
+    if dim == 0 || row >= sk.q0.len() / dim || row >= sk.q1.len() / dim || row >= sk.exact.len() { return 0u64 }
+    let base = row * sk.k_global
+    let ids = sk.top_ids[base..base + n]
+    let q0 = sk.q0[row * dim..(row + 1) * dim]
+    let q1 = sk.q1[row * dim..(row + 1) * dim]
+    let s8 = sk.s8p.view_of()
+    let a0 = sk.exact[row].a0
+    let a1 = sk.exact[row].a1
+    let pairs_slice = sk.top_pairs.items.slice_mut(0, n)
+    std.tasks.par_for_chunks_mut(mut pairs_slice, 8u64) { ci, mut sl =>
+        for j in 0..sl.len() {
+            let vid = ids[ci * 8 + j]
+            let logit = exact_row_logit_i8_bytes(b8_bytes, s8, q0, q1, a0, a1, dim, vid.to_u64())
+            sl[j] = hexnpu_ir.LogitPair { id: vid, logit }
+        }
+    }
+    n
 }
 
 // ============================================================================
@@ -1272,18 +1291,12 @@ pub fn sketch_lm_topk_zerocopy(mut sk: SketchLm, b8_bytes: [u8], h: [f32]) -> u6
 // ============================================================================
 
 priv fn make_rerank_chunks(kg: u64, dim: u64) -> Vec<RerankChunk> {
-    let n_chunks = (kg + 15u64) / 16u64
-    let out: Vec<RerankChunk> = Vec.with_capacity(n_chunks)
-    let ci: u64 = 0u64
-    while ci < n_chunks {
-        let rt: Vec<f32> = Vec.with_capacity(dim)
-        let di: u64 = 0u64
-        while di < dim { rt.push(0.0f32); di += 1u64 }
+    let out: Vec<RerankChunk> = Vec.with_capacity((kg + 7) / 8)
+    for _ in 0..(kg + 7) / 8 {
         out.push(RerankChunk {
-            pairs: [hexnpu_ir.LogitPair { id: 0u32, logit: -1.0e30f32 }; 16],
-            row_tmp: rt,
+            pairs: [hexnpu_ir.LogitPair { id: 0, logit: -1.0e30 }; 8],
+            row_tmp: Vec.filled(dim, 0.0f32),
         })
-        ci += 1u64
     }
     out
 }
@@ -1299,39 +1312,7 @@ pub fn sketch_lm_init_scratch(
     let g_nib = dim / 2u64
     let nblk = (vocab_size + 31u64) / 32u64
     let npad = nblk * 32u64
-    let q0: Vec<i8> = Vec.with_capacity(dim)
-    let q1: Vec<i8> = Vec.with_capacity(dim)
-    let res: Vec<f32> = Vec.with_capacity(dim)
-    let hrot: Vec<f32> = Vec.with_capacity(dim)
-    let i: u64 = 0u64
-    while i < dim { q0.push(0i8); q1.push(0i8); res.push(0.0f32); hrot.push(0.0f32); i += 1u64 }
-
-    let tab_u8: Vec<u8> = Vec.with_capacity(g_nib * 16u64)
-    i = 0u64
-    while i < g_nib * 16u64 { tab_u8.push(128u8); i += 1u64 }
-
-    let ex_ch: Vec<u64> = Vec.with_capacity(LMSK_EXACT_CH)
-    let ex_a: Vec<i8> = Vec.with_capacity(LMSK_EXACT_CH)
-    i = 0u64
-    while i < LMSK_EXACT_CH { ex_ch.push(0u64); ex_a.push(0i8); i += 1u64 }
-
-    let chunk_res: Vec<ChunkRes> = Vec.with_capacity(LMSK_N_CHUNKS)
-    i = 0u64
-    while i < LMSK_N_CHUNKS { chunk_res.push(empty_chunk_res()); i += 1u64 }
-
-    let kg = if k_global < vocab_size { k_global } else { vocab_size }
-    let rerank_chunks = make_rerank_chunks(kg, dim)
-    let cand_v: Vec<f32> = Vec.with_capacity(kg)
-    let top_ids: Vec<u32> = Vec.with_capacity(kg)
-    let top_pairs: Vec<hexnpu_ir.LogitPair> = Vec.with_capacity(kg)
-    i = 0u64
-    while i < kg {
-        cand_v.push(-1.0e30f32)
-        top_ids.push(0u32)
-        top_pairs.push(hexnpu_ir.LogitPair { id: 0u32, logit: -1.0e30f32 })
-        i += 1u64
-    }
-
+    let kg = std.num.min(k_global, vocab_size)
     SketchLm {
         meta: hexnpu_ir.SketchCacheMeta {
             magic: 0x534B4332u32, // "SKC2" (pure FWHT-128 on-demand sketch)
@@ -1343,8 +1324,11 @@ pub fn sketch_lm_init_scratch(
         },
         dim: dim, vocab_size: vocab_size, g_nib: g_nib, nblk: nblk, npad: npad, k_global: kg,
         codes: codes, alpha: alpha, s8p: s8p,
-        q0: q0, q1: q1, res: res, hrot: hrot, tab_u8: tab_u8, ex_ch: ex_ch, ex_a: ex_a,
-        chunk_res: chunk_res, rerank_chunks: rerank_chunks, cand_v: cand_v, top_ids: top_ids, top_pairs: top_pairs,
+        q0: Vec.filled(dim, 0i8), q1: Vec.filled(dim, 0i8), res: Vec.filled(dim, 0.0f32),
+        hrot: Vec.filled(dim, 0.0f32), tab_u8: Vec.filled(g_nib * 16, 128u8), exact: [SketchExact {}],
+        chunk_res: Vec.filled(LMSK_N_CHUNKS, empty_chunk_res()), rerank_chunks: make_rerank_chunks(kg, dim),
+        cand_v: Vec.filled(kg, -1.0e30f32), top_ids: Vec.filled(kg, 0u32),
+        top_pairs: Vec.filled(kg, hexnpu_ir.LogitPair { id: 0, logit: -1.0e30 }),
     }
 }
 
@@ -1502,35 +1486,8 @@ priv fn sketch_prepare_pure(
 )
     requires h.len >= dim && hrot.len >= dim && tab_u8.len >= g_nib * 16u64
 {
-    let k: u64 = 0u64
-    while k < dim { hrot[k] = h[k]; k += 1u64 }
-    fwht128_blocks(mut hrot, dim)
-
-    let amax: f32 = 0.0f32
-    k = 0u64
-    while k < dim {
-        let a = std.f32.abs(hrot[k])
-        if a > amax { amax = a }
-        k += 1u64
-    }
-    let inv: f32 = if amax > 0.0f32 { LMSK_AMAX.to_f32() / amax } else { 0.0f32 }
-    let l0: [i32; 16] = [-3i32, -1i32, 1i32, 3i32, -3i32, -1i32, 1i32, 3i32, -3i32, -1i32, 1i32, 3i32, -3i32, -1i32, 1i32, 3i32]
-    let l1: [i32; 16] = [-3i32, -3i32, -3i32, -3i32, -1i32, -1i32, -1i32, -1i32, 1i32, 1i32, 1i32, 1i32, 3i32, 3i32, 3i32, 3i32]
-
-    let g: u64 = 0u64
-    while g < g_nib {
-        let r0 = std.f32.round_ties_even(hrot[2u64 * g] * inv).to_i32()
-        let r1 = std.f32.round_ties_even(hrot[2u64 * g + 1u64] * inv).to_i32()
-        let iq0 = if r0 < -LMSK_AMAX { -LMSK_AMAX } else if r0 > LMSK_AMAX { LMSK_AMAX } else { r0 }
-        let iq1 = if r1 < -LMSK_AMAX { -LMSK_AMAX } else if r1 > LMSK_AMAX { LMSK_AMAX } else { r1 }
-        let base = g * 16u64
-        let c: u64 = 0u64
-        while c < 16u64 {
-            tab_u8[base + c] = (iq0 * l0[c] + iq1 * l1[c] + 128i32).to_u8()
-            c += 1u64
-        }
-        g += 1u64
-    }
+    for k in 0..dim { hrot[k] = h[k] }
+    let _ = sketch_lut(mut hrot, dim, g_nib, mut tab_u8, 0.0)
 }
 
 // Pure 2-bit FWHT 32-row block scorer: ZERO `b8` accesses!
@@ -1593,96 +1550,34 @@ pub fn exact_row_logit_gguf_f32(
     a[0] + a[1] + a[2] + a[3]
 }
 
-@overflow(wrap)
 pub fn sketch_lm_topk_from_gguf(
-    mut sk: SketchLm,
-    gbytes: [u8],
-    out_off: u64,
-    out_wtype: u32,
-    out_row_bytes: u64,
-    h: [f32],
+    mut sk: SketchLm, gbytes: [u8], out_off: u64, out_wtype: u32, out_row_bytes: u64, h: [f32],
 ) -> u64 needs { std.tasks.Tasks } {
+    let n = sketch_scan(mut sk, [], h, 1)
+    sketch_lm_rerank_row_from_gguf(mut sk, gbytes, out_off, out_wtype, out_row_bytes, h, 0, n)
+}
+
+@overflow(wrap)
+pub fn sketch_lm_rerank_row_from_gguf(
+    mut sk: SketchLm, gbytes: [u8], out_off: u64, out_wtype: u32, out_row_bytes: u64,
+    h_row: [f32], row: u64, n: u64,
+) -> u64 needs { std.tasks.Tasks } {
+    if n == 0 || n > sk.k_global || row >= sk.top_ids.len() / sk.k_global { return 0u64 }
     let dim = sk.dim
-    let g_nib = sk.g_nib
-    let nblk = sk.nblk
-    let vocab_size = sk.vocab_size
-    if h.len() < dim || dim % 16u64 != 0u64 { return 0u64 }
-
-    sketch_prepare_pure(h, dim, g_nib, mut sk.hrot, mut sk.tab_u8)
-
-    let chunk_blks = (nblk + LMSK_N_CHUNKS - 1u64) / LMSK_N_CHUNKS
-    let blk_bytes = g_nib * 16u64
-    let codes_v = sk.codes.view_of()
-    let tab_v = sk.tab_u8.view_of()
-    let alpha_v = sk.alpha.view_of()
-
-    std.tasks.par_for_chunks_mut(mut sk.chunk_res, 1u64) { cidx, mut sl =>
-        let b0 = cidx * chunk_blks
-        let b1 = if b0 + chunk_blks < nblk { b0 + chunk_blks } else { nblk }
-        let sc: [f32; 32] = [0.0f32; 32]
-        let lvals: [f32; 24] = [-1.0e30f32; 24]
-        let lids: [u32; 24] = [0u32; 24]
-        let cnt: u64 = 0u64
-        let thr: f32 = -1.0e30f32
-
-        let b = b0
-        while b < b1 {
-            let off = b * blk_bytes
-            let row0 = b * 32u64
-            let bmax = sketch_score_block32_pure(
-                codes_v[off..off + blk_bytes],
-                tab_v,
-                alpha_v[row0..row0 + 32u64],
-                g_nib,
-                mut sc,
-            )
-            if bmax > thr || cnt < LMSK_K_CHUNK {
-                let rmax = if row0 + 32u64 < vocab_size { 32u64 } else { vocab_size - row0 }
-                let r: u64 = 0u64
-                while r < rmax {
-                    if sc[r] > thr || cnt < LMSK_K_CHUNK {
-                        let res_t = insert_topk_fixed(mut lvals, mut lids, cnt, LMSK_K_CHUNK, sc[r], (row0 + r).to_u32())
-                        cnt = res_t.0
-                        thr = res_t.1
-                    }
-                    r += 1u64
-                }
-            }
-            b += 1u64
-        }
-        sl[0] = ChunkRes { cnt: cnt, vals: lvals, ids: lids }
-    }
-
-    let g_cnt = merge_topk_chunks(mut sk)
-    let top_ids_v = sk.top_ids.view_of()
-    let n_rr = (g_cnt + 15u64) / 16u64
-    let rr_slice = sk.rerank_chunks.items.slice_mut(0u64, n_rr)
-    // P1-2: Zero per-token heap allocations - every chunk reuses its preallocated `row_tmp`!
-    std.tasks.par_for_chunks_mut(mut rr_slice, 1u64) { cidx, mut sl =>
-        let base = cidx * 16u64
-        let take = if g_cnt - base < 16u64 { g_cnt - base } else { 16u64 }
-        let j: u64 = 0u64
-        while j < take {
-            let vid = top_ids_v[base + j]
-            let logit = exact_row_logit_gguf_f32(
-                gbytes, out_off, out_wtype, out_row_bytes, h, dim, vid.to_u64(), mut sl[0].row_tmp,
-            )
-            sl[0].pairs[j] = hexnpu_ir.LogitPair { id: vid, logit: logit }
-            j += 1u64
+    if dim == 0 || h_row.len() < dim { return 0u64 }
+    let base = row * sk.k_global
+    let ids = sk.top_ids[base..base + n]
+    let rr_slice = sk.rerank_chunks.items.slice_mut(0, (n + 7) / 8)
+    std.tasks.par_for_chunks_mut(mut rr_slice, 1) { ci, mut sl =>
+        for i in ci * 8..std.num.min(ci * 8 + 8, n) {
+            let vid = ids[i]
+            let logit = exact_row_logit_gguf_f32(gbytes, out_off, out_wtype, out_row_bytes,
+                h_row, dim, vid.to_u64(), mut sl[0].row_tmp)
+            sl[0].pairs[i % 8] = hexnpu_ir.LogitPair { id: vid, logit }
         }
     }
-    let ci2: u64 = 0u64
-    while ci2 < n_rr {
-        let base = ci2 * 16u64
-        let take = if g_cnt - base < 16u64 { g_cnt - base } else { 16u64 }
-        let j: u64 = 0u64
-        while j < take {
-            sk.top_pairs[base + j] = sk.rerank_chunks[ci2].pairs[j]
-            j += 1u64
-        }
-        ci2 += 1u64
-    }
-    g_cnt
+    for i in 0..n { sk.top_pairs[i] = sk.rerank_chunks[i / 8].pairs[i % 8] }
+    n
 }
 
 // --- HxmfV2 Sketch Cache Serialization (raw bytes -> optionally LZ4-framed on disk) ---

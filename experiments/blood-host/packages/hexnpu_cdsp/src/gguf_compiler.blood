@@ -332,6 +332,10 @@ priv fn cap_logit(x: f32, cap: f32) -> f32 {
 
 pub fn compiled_vocab_sketch_topk(v: CompiledVocab, mut sk: SketchLm, h: [f32]) -> u64 needs { std.tasks.Tasks } {
     let n = raw_vocab_topk(v, mut sk, h)
+    cap_sketch_logits(v, mut sk, n)
+}
+
+priv fn cap_sketch_logits(v: CompiledVocab, mut sk: SketchLm, n: u64) -> u64 {
     if v.final_logit_softcap > 0.0 {
         for i in 0..n { sk.top_pairs[i].logit = cap_logit(sk.top_pairs[i].logit, v.final_logit_softcap) }
     }
@@ -346,27 +350,53 @@ priv fn raw_vocab_topk(v: CompiledVocab, mut sk: SketchLm, h: [f32]) -> u64 need
             mut sk, gbytes, gv[0].out_off, gv[0].out_wtype, gv[0].out_row_bytes, h,
         )
     }
+    sketch_lm_topk_zerocopy(mut sk, compiled_b8_bytes(v), h)
+}
+
+priv fn compiled_b8_bytes(v: CompiledVocab) -> [u8] {
     let hv = v.hex2_src.view_linear()
-    if hv.len() > 0u64 {
-        let hbytes = hv[0].map.view_of()
-        let b8_sl = hbytes[hv[0].b8_off..hv[0].b8_off + hv[0].b8_len]
-        return sketch_lm_topk_zerocopy(mut sk, b8_sl, h)
+    if hv.is_empty() { return v.b8.view_of() }
+    hv[0].map.view_of()[hv[0].b8_off..hv[0].b8_off + hv[0].b8_len]
+}
+
+priv fn compiled_s8_bytes(v: CompiledVocab) -> [u8] {
+    let hv = v.hex2_src.view_linear()
+    if hv.is_empty() { return v.s8.view_of() }
+    hv[0].map.view_of()[hv[0].s8_off..hv[0].s8_off + hv[0].s8_len]
+}
+
+pub fn compiled_vocab_sketch_scan_batch(
+    v: CompiledVocab, mut sk: SketchLm, h: [f32], m: u64,
+) -> u64 needs { std.tasks.Tasks } {
+    if !v.gguf_src.view_linear().is_empty() && sk.meta.magic == 0x534B4332u32 {
+        return sketch_lm_scan_batch(mut sk, [], h, m)
     }
-    sketch_lm_topk_zerocopy(mut sk, v.b8.view_of(), h)
+    let b8 = compiled_b8_bytes(v)
+    if b8.is_empty() { return 0 }
+    sketch_lm_scan_batch(mut sk, b8, h, m)
+}
+
+pub fn compiled_vocab_sketch_rerank_row(
+    v: CompiledVocab, mut sk: SketchLm, h_row: [f32], row: u64, n: u64,
+) -> u64 needs { std.tasks.Tasks } {
+    let gv = v.gguf_src.view_linear()
+    let nc = if !gv.is_empty() && sk.meta.magic == 0x534B4332u32 {
+        sketch_lm_rerank_row_from_gguf(mut sk, gv[0].output_bytes(), gv[0].out_off, gv[0].out_wtype,
+            gv[0].out_row_bytes, h_row, row, n)
+    } else { sketch_lm_rerank_row_zerocopy(mut sk, compiled_b8_bytes(v), row, n) }
+    cap_sketch_logits(v, mut sk, nc)
 }
 
 pub fn compiled_vocab_exact_argmax(v: CompiledVocab, mut ex: ExactLmScratch, h_cur: [f32]) -> u32 needs { std.tasks.Tasks } {
-    let dim = v.hdr.dim.to_u64()
-    let vocab_size = v.hdr.vocab_size.to_u64()
-    let vocab_rows = v.hdr.vocab_rows.to_u64()
-    let hv = v.hex2_src.view_linear()
-    if hv.len() > 0u64 {
-        let hbytes = hv[0].map.view_of()
-        let b8_sl = hbytes[hv[0].b8_off..hv[0].b8_off + hv[0].b8_len]
-        let s8_sl = hbytes[hv[0].s8_off..hv[0].s8_off + hv[0].s8_len]
-        return exact_lm_argmax_scratch(mut ex, b8_sl, s8_sl, h_cur, dim, vocab_size, vocab_rows)
-    }
-    exact_lm_argmax_scratch(mut ex, v.b8.view_of(), v.s8.view_of(), h_cur, dim, vocab_size, vocab_rows, v.final_logit_softcap)
+    exact_lm_argmax_scratch(mut ex, compiled_b8_bytes(v), compiled_s8_bytes(v), h_cur, v.hdr.dim.to_u64(),
+        v.hdr.vocab_size.to_u64(), v.hdr.vocab_rows.to_u64(), v.final_logit_softcap)
+}
+
+pub fn compiled_vocab_exact_argmax_batch(
+    v: CompiledVocab, h: [f32], m: u64,
+) -> Vec<u32> needs { std.tasks.Tasks, ArmOryonIsa } {
+    blood_lm_argmax_batch_zerocopy(compiled_b8_bytes(v), compiled_s8_bytes(v), h, m, v.hdr.dim.to_u64(),
+        v.hdr.vocab_size.to_u64(), v.hdr.vocab_rows.to_u64(), v.final_logit_softcap)
 }
 
 pub fn safe_madv_dontneed(buf: [u8], off: u64, len: u64) needs { ArmOryonIsa } {

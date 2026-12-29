@@ -500,12 +500,12 @@ pub fn active_engine_pick_token(
     mut samp: Sampler,
     mut gs_list: Vec<hexnpu_tok.GrammarSession>,
 ) -> Option<u32> needs { std.tasks.Tasks } {
-    pick_greedy(eng.vocab, mut eng.sk, hidden, mut samp, mut gs_list)
+    pick_greedy(eng.vocab, mut eng.sk, hidden, mut samp, mut gs_list, 0)
 }
 
 priv fn pick_greedy(
     vocab: CompiledVocab, mut sk: SketchLm, hidden: [f32],
-    mut samp: Sampler, mut gs_list: Vec<hexnpu_tok.GrammarSession>,
+    mut samp: Sampler, mut gs_list: Vec<hexnpu_tok.GrammarSession>, prepared_n: u64,
 ) -> Option<u32> needs { std.tasks.Tasks } {
     // P1-1: If a JSON Schema token is uniquely forced right now, skip `sketch_lm_topk_zerocopy` completely!
     if gs_list.len() > 0u64 {
@@ -521,8 +521,8 @@ priv fn pick_greedy(
             gs_list.push_linear(move gs)
         }
     }
-    let nc = compiled_vocab_sketch_topk(vocab, mut sk, hidden)
-    let raw_cands = sk.top_pairs.view_of()[0u64..nc]
+    let nc = if prepared_n > 0 { prepared_n } else { compiled_vocab_sketch_topk(vocab, mut sk, hidden) }
+    let raw_cands = sk.top_pairs[..nc]
     let chosen_opt: Option<u32> = if gs_list.len() > 0u64 {
         match try { gs_list.pop_linear()? } {
             .Ok(gs) => {
@@ -569,13 +569,7 @@ priv fn vocabulary_logits(
             gv[0].output_bytes(), gv[0].out_off, gv[0].out_wtype, gv[0].out_row_bytes, hidden, n, vocab.final_logit_softcap,
         )
     }
-    let hv = vocab.hex2_src.view_linear()
-    if hv.len() > 0 {
-        let bytes = hv[0].map.view_of()
-        let weights = bytes[hv[0].b8_off..hv[0].b8_off + hv[0].b8_len]
-        return int8_vocab_logits(weights, sk.s8p, hidden, n)
-    }
-    int8_vocab_logits(vocab.b8, sk.s8p, hidden, n)
+    int8_vocab_logits(compiled_b8_bytes(vocab), sk.s8p, hidden, n)
 }
 
 pub fn compiled_vocab_all_logits(v: CompiledVocab, sk: SketchLm, hidden: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
@@ -587,9 +581,7 @@ priv fn quantize_vocab_input(hidden: [f32]) -> (Vec<i8>, Vec<i8>, f32, f32) {
     let q0 = Vec.filled(dim, 0i8)
     let q1 = Vec.filled(dim, 0i8)
     let residual = Vec.filled(dim, 0.0f32)
-    let a0 = blood_quant_i8(hidden, mut q0, dim)
-    for i in 0..dim { residual[i] = hidden[i] - a0 * q0[i].to_f32() }
-    let a1 = blood_quant_i8(residual, mut q1, dim)
+    let (a0, a1) = quant_i8_pair(hidden, dim, mut q0, mut q1, mut residual)
     (q0, q1, a0, a1)
 }
 
@@ -615,10 +607,7 @@ pub fn compiled_vocab_score_tokens(
         }
         return rows
     }
-    let hv = v.hex2_src.view_linear()
-    let weights = if hv.is_empty() { v.b8.view_of() } else {
-        hv[0].map.view_of()[hv[0].b8_off..hv[0].b8_off + hv[0].b8_len]
-    }
+    let weights = compiled_b8_bytes(v)
     if sk.s8p.len() < n || (n - 1) / 16 >= weights.len() / dim / 16 { fail .StepFailed(-42) }
     let (q0, q1, a0, a1) = quantize_vocab_input(hidden)
     for tid in token_ids {
@@ -730,13 +719,15 @@ pub fn RequestSampler.pick(
     sampler.pick_vocab(eng.vocab, mut eng.sk, hidden, mut grammars)
 }
 
+pub fn RequestSampler.uses_sketch(sampler: RequestSampler) -> bool { !sampler.exact }
+
 // Both compute devices produce the same hidden rows and use the same LM head.
 pub fn RequestSampler.pick_vocab(
     mut sampler: RequestSampler, vocab: CompiledVocab, mut sk: SketchLm, hidden: [f32],
-    mut grammars: Vec<hexnpu_tok.GrammarSession>,
+    mut grammars: Vec<hexnpu_tok.GrammarSession>, prepared_n: u64 = 0,
 ) -> Option<(u32, Vec<f32>)> needs { std.tasks.Tasks } {
-    if !sampler.exact {
-        let .Some(id) = pick_greedy(vocab, mut sk, hidden, mut sampler.fast, mut grammars) else { return .None }
+    if sampler.uses_sketch() {
+        let .Some(id) = pick_greedy(vocab, mut sk, hidden, mut sampler.fast, mut grammars, prepared_n) else { return .None }
         return .Some((id, []))
     }
 
@@ -818,7 +809,7 @@ priv fn run_with_lm_stack_cdsp(
     assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>,
     mm_s: std.sync.Shared<std.sync.Atomic<u64>>,
     cancel: std.tasks.CancelToken,
-) -> SpecRunSummary needs { EmbedService, ComputeBackend, SamplerService, TelemetrySink, std.tasks.Tasks, std.os.Libc } fails { NpuError } {
+) -> SpecRunSummary needs { EmbedService, ComputeBackend, SamplerService, TelemetrySink, std.tasks.Tasks, std.os.Libc, ArmOryonIsa } fails { NpuError } {
     if !use_sketch {
         provide { ExactInt8LmHead(assets_s.share()) } {
             return run_generation(prompt, dim, n_gen, max_seq, stop_ids, spec_cfg, mut opt_eagle3, opt_grammar, cancel)?
@@ -848,7 +839,7 @@ priv fn run_live_generation(
     assets_s: std.sync.Shared<std.sync.Mutex<LmHeadAssets>>,
     mm_s: std.sync.Shared<std.sync.Atomic<u64>>,
     cancel_tok: std.tasks.CancelToken,
-) -> SpecRunSummary needs { EmbedService, ComputeBackend, SamplerService, TelemetrySink, std.tasks.Tasks, std.os.Libc } fails { NpuError } {
+) -> SpecRunSummary needs { EmbedService, ComputeBackend, SamplerService, TelemetrySink, std.tasks.Tasks, std.os.Libc, ArmOryonIsa } fails { NpuError } {
     if opt_grammar.len() > 0 {
         let gv = opt_grammar.view_linear()
         provide { GrammarMaskSamplerLayer(gv[0].share()) } {

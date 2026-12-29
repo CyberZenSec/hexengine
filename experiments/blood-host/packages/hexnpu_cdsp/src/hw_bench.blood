@@ -102,10 +102,13 @@ pub fn run_live_multi_seq_bench(
             active_engine_close(slot, move eng)
             fail e
         }
+        let n = if cc_u > 1 { compiled_vocab_sketch_scan_batch(eng.vocab, mut eng.sk, batch_out, cc_u) } else { 0u64 }
         s = 0u64
         while s < cc_u {
             let g = sampler_new(SamplerParams { temp: 0.0f32, top_k: 1u32, top_p: 1.0f32, min_p: 0.0f32, repeat_penalty: 1.0f32, repeat_last_n: 0u32, seed: 42u64 })
-            let nt = active_engine_pick_token(mut eng, batch_out[s * dim..(s + 1u64) * dim], mut g, mut empty_gs) ?? 0u32
+            let row = batch_out[s * dim..(s + 1) * dim]
+            let nc = if n > 0 { compiled_vocab_sketch_rerank_row(eng.vocab, mut eng.sk, row, s, n) } else { 0u64 }
+            let nt = pick_greedy(eng.vocab, mut eng.sk, row, mut g, mut empty_gs, nc) ?? 0u32
             cur_toks[s] = nt
             seq_pos[s] = seq_pos[s] + 1u32
             batch_gen[s].push(nt)
@@ -171,54 +174,70 @@ pub fn run_live_multi_seq_bench(
     cdsp_write("  Aggregate speedup:     ${gain}x | Exact parity: ${mismatches}/${total_toks} token mismatches\n")
 }
 
-// Oryon scheduling on the Prime and Perf cores.
+// Both schedulers steal work dynamically. Only par_map_dynamic allocates the result.
 @overflow(wrap)
-pub fn bench_oryon_par_map_dynamic(iters: u32) needs { std.sys.Stdio, std.tasks.Tasks } {
-    // Realistic heterogeneous 256-chunk FWHT-like compute workload (mirrors LM-head & GGUF tile packing!)
-    let n_chunks: u64 = 256u64
-    let work_ids: Vec<u64> = Vec.with_capacity(n_chunks)
-    let out_static: Vec<u64> = Vec.with_capacity(n_chunks)
-    let i: u64 = 0u64
-    while i < n_chunks { work_ids.push(i); out_static.push(0u64); i += 1u64 }
+priv fn bench_work(i: u64) -> u64 {
+    let x = i + 1
+    for _ in 0..8000 { x = (x * 6364136223846793005u64 + 1442695040888963407u64) ^ (x >> 17) }
+    x
+}
 
-    // Warmup
-    std.tasks.par_for_chunks_mut(mut out_static, 1u64) { cidx, mut sl =>
-        let acc: u64 = cidx + 1u64
-        let k: u64 = 0u64
-        while k < 4000u64 { acc = (acc * 6364136223846793005u64 + 1442695040888963407u64) ^ (acc >> 17u64); k += 1u64 }
-        sl[0] = acc
-    }
-
+pub fn bench_oryon_par_map_dynamic(iters: u32) needs { std.sys.Stdio, std.tasks.Tasks, ArmOryonIsa } {
+    let work: Vec<u64> = Vec.with_capacity(256)
+    for i in 0..256 { work.push(i) }
+    let out = Vec.filled(256, 0u64)
+    std.tasks.par_for_chunks_mut(mut out, 1) { i, mut sl => sl[0] = bench_work(i) }
     let t0 = std.perf.now_ns()
-    let it: u32 = 0u32
-    let chk_s: u64 = 0u64
-    while it < iters {
-        std.tasks.par_for_chunks_mut(mut out_static, 1u64) { cidx, mut sl =>
-            let acc: u64 = cidx + 1u64
-            let k: u64 = 0u64
-            while k < 8000u64 { acc = (acc * 6364136223846793005u64 + 1442695040888963407u64) ^ (acc >> 17u64); k += 1u64 }
-            sl[0] = acc
-        }
-        chk_s ^= out_static[0]
-        it += 1u32
+    for _ in 0u32..iters {
+        std.tasks.par_for_chunks_mut(mut out, 1) { i, mut sl => sl[0] = bench_work(i) }
     }
-    let static_ms = (std.perf.now_ns() - t0).to_f64() / (iters.to_f64() * 1.0e6)
-
     let t1 = std.perf.now_ns()
-    it = 0u32
-    let chk_d: u64 = 0u64
-    while it < iters {
-        let dyn_res = std.tasks.par_map_dynamic(work_ids, 2u64) { cidx =>
-            let acc: u64 = cidx + 1u64
-            let k: u64 = 0u64
-            while k < 8000u64 { acc = (acc * 6364136223846793005u64 + 1442695040888963407u64) ^ (acc >> 17u64); k += 1u64 }
-            acc
+    let mapped: Vec<u64> = []
+    for _ in 0u32..iters { mapped = std.tasks.par_map_dynamic(work, 2) { i => bench_work(i) } }
+    let t2 = std.perf.now_ns()
+    let scale = iters.to_f64() * 1.0e6
+    cdsp_write("Oryon scheduler (${iters} iterations, ${std.tasks.Tasks.width()} workers)\n")
+    cdsp_write("  par_for_chunks_mut (chunk=1) ${(t1 - t0).to_f64() / scale} ms/iter\n")
+    cdsp_write("  par_map_dynamic (chunk=2) ${(t2 - t1).to_f64() / scale} ms/iter, match=${out == mapped}\n")
+    bench_lm_rows(128256, 2048)
+    bench_lm_rows(151936, 4096)
+}
+
+priv fn bench_round(x: f64) -> f64 { std.f64.round(x * 1000.0) / 1000.0 }
+
+@overflow(wrap)
+priv fn bench_lm_rows(v: u64, d: u64) needs { std.sys.Stdio, std.tasks.Tasks, ArmOryonIsa } {
+    let b8 = Vec.filled(v * d, 0u8)
+    std.tasks.par_for_chunks_mut(mut b8, 65536) { ci, mut bytes =>
+        let x = ci + 1
+        for j in 0..bytes.len() {
+            x = x * 6364136223846793005u64 + 1
+            bytes[j] = (x >> 56).to_u8()
         }
-        chk_d ^= dyn_res[0]
-        it += 1u32
     }
-    let dyn_ms = (std.perf.now_ns() - t1).to_f64() / (iters.to_f64() * 1.0e6)
-    cdsp_write("=== Oryon Gen-3 (12P + 6E) Parallel Scheduler Paired Benchmark (${iters} iters x ${n_chunks} chunks) ===\n")
-    cdsp_write("  par_for_chunks_mut (static): ${static_ms} ms/iter (chk=${chk_s})\n")
-    cdsp_write("  par_map_dynamic (work-steal): ${dyn_ms} ms/iter (chk=${chk_d})\n")
+    let s8: Vec<u8> = Vec.with_capacity(v * 4)
+    for i in 0..v { s8.push_u32_le(std.f32.to_bits(0.01f32 + (i % 17).to_f32() * 0.001f32)) }
+    let h = Vec.filled(64 * d, 0.0f32)
+    for i in 0..h.len() { h[i] = (b8[i].to_f32() - 128.0f32) / 128.0f32 }
+    let path = if ArmOryonIsa.has_sme() != 0 { "SME" } else { "packed NEON fallback" }
+    cdsp_write("Exact INT8 V=$v D=$d ($path vs NEON, ms/batch and ms/row, mean of 3 after warmup)\n")
+    for m in [1u64, 2, 4, 6, 8, 16, 32, 64] {
+        let mismatches = 0u64
+        let neon = 0u64
+        let packed = 0u64
+        // Exercise the packed leaf even at M=1 to measure the crossover.
+        for rep in 0..4 {
+            let t0 = std.perf.now_ns()
+            let reference = lm_neon_rows(b8, s8, h, m, d, v, v, 0.0)
+            let t1 = std.perf.now_ns()
+            let result = lm_packed_rows(b8, s8, h, m, d, v, v)
+            let t2 = std.perf.now_ns()
+            if rep > 0 { neon += t1 - t0; packed += t2 - t1 }
+            for r in 0..m { if reference[r] != result[r] { mismatches += 1 } }
+        }
+        let a = neon.to_f64() / 3.0e6
+        let b = packed.to_f64() / 3.0e6
+        let width = m.to_f64()
+        cdsp_write("  M=$m $path ${bench_round(b)} / ${bench_round(b / width)}  NEON ${bench_round(a)} / ${bench_round(a / width)}  speedup=${bench_round(a / b)}x  mismatches=$mismatches\n")
+    }
 }

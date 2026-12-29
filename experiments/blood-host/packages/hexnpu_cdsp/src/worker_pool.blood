@@ -310,7 +310,7 @@ pub fn soc_worker_loop(
                             } else {
                                 costream_dot_row(weights.up, r, dim, ws.uxq, ws.uxs, ws.uxsum, ws.uxbsum)
                             }
-                            h_v[r].store(std.f32.to_bits(silu_mul(g, u)), std.sync.Ordering.Relaxed)
+                            h_v[r].store(std.f32.to_bits(gated_mul(sh.geglu, g, u)), std.sync.Ordering.Relaxed)
                             r += 1u64
                         }
                         finish_rows(ctrl, syncs_v[l].done_gu.value, r1 - r0, cpu_r)
@@ -334,7 +334,7 @@ pub fn soc_worker_loop(
                             }
                             let t: u64 = 0u64
                             while t < m_u {
-                                h_v[t * cpu_r + r].store(std.f32.to_bits(silu_mul(g_m[t], u_m[t])), std.sync.Ordering.Relaxed)
+                                h_v[t * cpu_r + r].store(std.f32.to_bits(gated_mul(sh.geglu, g_m[t], u_m[t])), std.sync.Ordering.Relaxed)
                                 t += 1u64
                             }
                             r += 1u64

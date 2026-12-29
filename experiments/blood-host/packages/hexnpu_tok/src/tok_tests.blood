@@ -483,6 +483,29 @@ test "four chat templates emit only trusted delimiters even when users supply ev
     }
 }
 
+test "Gemma emits one BOS, folds instructions into the user turn and opens the model turn" {
+    for arch in ["gemma2", "gemma3"] {
+        let tok = tokenizer_from_gguf_bytes(sp_fixture(["<bos>", "<start_of_turn>", "<end_of_turn>"]))?
+        tok.arch = arch.clone()
+        tok.add_space_prefix = false
+        tok.bos_id = 262
+        let ids = tokenizer_encode_chat(tok, [ChatMessage { role: "system", content: "rules" },
+            ChatMessage { role: "user", content: "hi" }], true)
+        assert tokenizer_decode(tok, ids, false) == "<bos><start_of_turn>user\nrules\n\nhi<end_of_turn>\n<start_of_turn>model\n"
+    }
+}
+
+test "LFM3 generation prompt opens or closes thinking without whitespace" {
+    let vocab = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "Ċ", "user", "assistant", "x"]
+    let tok = tokenizer_from_gguf_bytes(tokenizer_gguf_fixture(vocab, [], true))?
+    tok.arch = "lfm3"
+    let msgs = [ChatMessage { role: "user", content: "x" }]
+    let on = tokenizer_encode_chat(tok, msgs, true)
+    assert on == [0u32, 5, 4, 7, 1, 4, 0, 6, 4, 2]
+    let off = tokenizer_encode_chat_opts(tok, msgs, ChatEncodeOptions { enable_thinking: false })
+    assert tokenizer_decode(tok, off, false) == "<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think>"
+}
+
 test "lfm2 exact Llama 3 pieces, whitespace, special markers and no double BOS" {
     let vocab = ["<|startoftext|>", "<|im_start|>", "<|im_end|>", "user", "Ċ", "can", "'t",
         "Ġ", "123", "4", "Ġ!Ċ", ":ĊĊĊ", "QUESTION", ":Ċ", "assistant", "yes", "Ġ123"]

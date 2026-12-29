@@ -55,6 +55,7 @@ pub struct WorkerScratch {
 
 // Shared read-only weights + `@interior_mut` lock-free atomic banks (borrowed `view` by workers AND main!)
 pub struct CostreamShared {
+    pub geglu: bool = false,
     pub n_layers: u64,
     pub dim: u64,
     pub ffn_dim: u64,
@@ -879,6 +880,12 @@ pub fn silu_mul(g: f32, u: f32) -> f32 {
     (g / (1.0f32 + std.f32.exp(0.0f32 - g))) * u
 }
 
+@inline
+priv fn gated_mul(geglu: bool, g: f32, u: f32) -> f32 {
+    if !geglu { return silu_mul(g, u) }
+    0.5f32 * g * (1.0f32 + std.f32.tanh(0.79788456f32 * g * (1.0f32 + 0.044715f32 * g * g))) * u
+}
+
 priv fn ggml_block_info(wtype: u32) -> (u64, u64) {
     hexnpu_ir.ggml_block_spec(wtype) ?? (0, 0)
 }
@@ -1129,7 +1136,9 @@ pub fn costream_load_gguf_mmap(
         layers.push(Q4LayerWeights { gate, up, down })
         for t in [g, u, d] { safe_madv_dontneed(maps[t.shard.to_u64()].view_of(), t.file_off, t.file_bytes) }
     }
-    costream_build_from_layers(move layers, meta.visits, dim, ffn_dim, cpu_r)
+    let cs = costream_build_from_layers(move layers, meta.visits, dim, ffn_dim, cpu_r)
+    cs.shared.geglu = meta.contract.act == .GeGlu
+    cs
 }
 
 priv fn costream_build_from_layers(
@@ -1702,7 +1711,7 @@ pub fn costream_decode_step_wave_addr_flags(
                 } else {
                     costream_dot_row(weights.up, r, dim, cm.w0.uxq, cm.w0.uxs, cm.w0.uxsum, cm.w0.uxbsum)
                 }
-                h_v[r].store(std.f32.to_bits(silu_mul(g, u)), std.sync.Ordering.Relaxed)
+                h_v[r].store(std.f32.to_bits(gated_mul(sh.geglu, g, u)), std.sync.Ordering.Relaxed)
                 r += 1u64
             }
             finish_rows(ctrl, syncs_v[l].done_gu.value, r1 - r0, cpu_r)
@@ -2003,7 +2012,7 @@ priv fn costream_batch_step_wave_core(
                 }
                 let t: u64 = 0u64
                 while t < m_u {
-                    h_v[t * cpu_r + r].store(std.f32.to_bits(silu_mul(g_m[t], u_m[t])), std.sync.Ordering.Relaxed)
+                    h_v[t * cpu_r + r].store(std.f32.to_bits(gated_mul(sh.geglu, g_m[t], u_m[t])), std.sync.Ordering.Relaxed)
                     t += 1u64
                 }
                 r += 1u64

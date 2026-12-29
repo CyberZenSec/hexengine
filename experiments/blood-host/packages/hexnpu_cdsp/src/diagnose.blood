@@ -341,7 +341,7 @@ priv fn compute_gguf_weight_audit(
     let n_hmx_c: u32 = 0u32
     let n_q6k: u32 = 0u32
     let nl_u = n_layers.to_u64()
-    let kinds: Vec<str> = ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"]
+    let kinds: Vec<str> = ["attn_q", "attn_k", "attn_v", "attn_output", "attn_gate", "shortconv.in_proj", "shortconv.out_proj", "ffn_gate", "ffn_up", "ffn_down"]
     let l: u64 = 0u64
     while l < nl_u {
         let ki: u64 = 0u64
@@ -349,11 +349,12 @@ priv fn compute_gguf_weight_audit(
             let kind = kinds[ki]
             if t_map.lookup("blk.${l}.${kind}.weight") is .Some(ti) {
                 if ti.n_dims >= 2u32 {
-                    if tile_fmt_from_ggml(ti.elem_type) is .Some(tf_orig) {
+                    if dense_tile_fmt(kind, ti.elem_type) is .Some(tf_orig) {
                         let k_e = ti.dims[0]
                         let n_e = ti.dims[1]
                         let rb = diag_ggml_row_bytes_sat(ti.elem_type, k_e)
                         logical = hexnpu_ir.sat_add_u64(logical, hexnpu_ir.sat_mul_u64(n_e, rb))
+                        if kind == "attn_gate" { n_e = (n_e + 31) / 32 * 32 }
                         let (tf_eff, _, _) = select_matmul_tile_fmt_qp(l, nl_u, kind, ti.elem_type, tf_orig, n_e, k_e, qp)
                         let is_ffn_gu = kind == "ffn_gate" || kind == "ffn_up"
                         let is_ffn_dn = kind == "ffn_down"

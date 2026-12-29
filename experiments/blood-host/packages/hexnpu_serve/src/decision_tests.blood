@@ -46,7 +46,7 @@ test "decision contracts close Qwen thinking and resolve single tokens or canoni
         let chat = hexnpu_ir.resolve_decision_contract(arch, false)
         assert chat.dialect == .ChatStructured && chat.force_disable_thinking
     }
-    assert hexnpu_ir.resolve_decision_contract("lfm3", false).dialect == .NativeSystemOne
+    assert hexnpu_ir.resolve_decision_contract("lfm3", false).dialect == .ChatStructured
     assert hexnpu_ir.resolve_decision_contract("raw", true).dialect == .NativeSystemOne
     assert !hexnpu_ir.resolve_decision_contract("", false).force_disable_thinking
     assert hexnpu_ir.resolve_decision_contract("raw", false).dialect == .RawCompletion
@@ -67,6 +67,12 @@ test "decision contracts close Qwen thinking and resolve single tokens or canoni
     let q = DecisionQuestion { id: "1", text: "x", kind: .Choice { options: labels.clone() } }
     let prompt = decision_prompt(tok, contract, "x", q, labels, plan)
     assert hexnpu_tok.tokenizer_decode(tok, prompt, false).ends_with("<think>\n\n</think>\n\n")
+    tok.arch = "lfm3"
+    for native in [false, true] {
+        let c = hexnpu_ir.resolve_decision_contract(tok.arch, native)
+        let ids = decision_prompt(tok, c, "x", q, labels, plan)
+        assert hexnpu_tok.tokenizer_decode(tok, ids, false).ends_with("\n<think></think>")
+    }
 }
 
 priv fn decision_test_tokenizer() -> hexnpu_tok.BpeTokenizer {
@@ -411,7 +417,7 @@ test "native System One matches the template and scores letters, digits and lowe
 
 test "native choices accept auto or canonical scoring and leave a token for duplicate prompts" {
     let tok = decision_test_tokenizer()
-    let contract = hexnpu_ir.resolve_decision_contract("lfm3", false)
+    let contract = hexnpu_ir.resolve_decision_contract("lfm3", true)
     let q = r#"{"type":"choice","question":"x","options":["x","y"]}"#
     let .Ok(req) = parse_decision_request("{\"scoring\":\"auto\",\"questions\":{\"a\":$q,\"b\":$q}}") else { assert false; return }
     let batch = prepare_decisions(tok, req, contract, 128)?
@@ -429,7 +435,7 @@ test "both decision routes score five native choices by code and agree with an i
         let trace = Shared.new_mutex(DeviceTrace { tokens: Vec.filled(512, 3) })
         defer release_trace(move trace)
         provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
-            let rt = gpu_test_runtime(dir.path(), .Gpu)?
+            let rt = gpu_test_runtime(dir.path(), .Gpu, true)?
             rt.tok = decision_test_tokenizer()
             rt.tok.arch = "lfm3"
             rt.prefix_cache_enabled = false

@@ -135,7 +135,7 @@ priv fn moe_dense_ffn(src: MoeSource, mut prog: MoeProgram, layer: u16, dim: u32
     let xn = hexnpu_ir.HEX2_SLOT_XNORM
     moe_matmul(src, mut prog, layer, "${p}_gate$suffix", dim, width, xn, hexnpu_ir.HEX2_SLOT_Q)?
     moe_matmul(src, mut prog, layer, "${p}_up$suffix", dim, width, xn, hexnpu_ir.HEX2_SLOT_K)?
-    prog.ops.push(hexnpu_ir.NpuOp.SwiGlu { layer, flags: hexnpu_ir.HEX2_SWIGLU_SWIGLU, n: width })
+    prog.ops.push(hexnpu_ir.NpuOp.SwiGlu { layer, flags: hexnpu_ir.HEX2_SWIGLU_SWIGLU, n: width, k: 0 })
     moe_matmul(src, mut prog, layer, "${p}_down$suffix", width, dim, xn, hexnpu_ir.HEX2_SLOT_X)?
     prog.max_ffn = std.num.max(prog.max_ffn, width)
     .Ok(())

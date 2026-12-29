@@ -56,7 +56,7 @@ priv fn make_sample_hxmf_manifest(exp: HxmfExpectedKey) -> HxmfV2Manifest {
     while i < 168u64 { hdr.push((i & 0xFFu64).to_u8()); i += 1u64 }
     let m = HxmfV2Manifest {
         magic: HXMF_V2_MAGIC,
-        version: HXMF_V2_VERSION,
+        version: HXMF_V2_VERSION, emb_scale: 48.0, final_logit_softcap: 30.0,
         src_path: exp.src_path.clone(),
         src_size: exp.src_size,
         src_mtime_ns: exp.src_mtime_ns,
@@ -159,9 +159,17 @@ test "verify: M4c HxmfV2Manifest bind.Pack round-trip, decode faults, and valida
     assert (try { hxmf_manifest_validate(bad_magic, exp)? }) is .Err(HxmfCacheError.BadMagic { .. })
 
     let bad_ver = dec.clone()
-    bad_ver.version = 99u32
+    assert dec.emb_scale == 48.0 && dec.final_logit_softcap == 30.0
+    bad_ver.version = 6u32
     assert (try { hxmf_manifest_validate(bad_ver, exp)? }) is .Err(HxmfCacheError.BadVersion { .. })
 
+    let bad_scale = dec.clone()
+    bad_scale.emb_scale = 0.0
+    hxmf_manifest_finalize(mut bad_scale)
+    assert (try hxmf_manifest_validate(bad_scale, exp)) is .Err(.ConfigMismatch)
+    let bad_cap = dec.clone()
+    bad_cap.final_logit_softcap = 0.0
+    assert (try hxmf_manifest_validate(bad_cap, exp)) is .Err(.CorruptChecksum { .. })
     let corrupt = dec.clone()
     corrupt.dsp_bytes += 1u64
     assert (try { hxmf_manifest_validate(corrupt, exp)? }) is .Err(HxmfCacheError.CorruptChecksum { .. })

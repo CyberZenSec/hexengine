@@ -414,7 +414,7 @@ priv fn make_sample_layer_ops(n_layers: u32, dim: u32, ffn_dim: u32, kv_dim: u32
         w_off += gu_bytes
 
         // 7. SwiGlu(Q, K) -> XNORM
-        ops.push(hexnpu_ir.NpuOp.SwiGlu { layer: lu16, flags: 0u16, n: ffn_dim })
+        ops.push(hexnpu_ir.NpuOp.SwiGlu { layer: lu16, flags: 0u16, n: ffn_dim, k: 0 })
 
         // 8. Down projection: XNORM -> X (residual add)
         let dn_bytes = (dim / 32u32).to_u64() * tile_bytes_ffn.to_u64()

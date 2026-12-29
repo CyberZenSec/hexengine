@@ -153,11 +153,14 @@ priv fn blood_lm_block16_bytes(
     k4: u64,
     row_base: u64,
     vocab_size: u64,
-    cur: BestTok,
+    cur: BestTok, cap: f32 = 0.0,
 ) -> BestTok
     requires b8_blk.len >= k4 * 64u64 && a0_bcast.len >= k4 * 16u64 && a1_bcast.len >= k4 * 16u64 && s8_bytes.len >= (row_base + 16u64) * 4u64
 {
     let logits = lm_block16_logits(b8_blk, s8_bytes, a0_bcast, a1_bcast, s0, s1, k4, row_base)
+    if cap > 0.0 {
+        for i in 0..4 { for j in 0..4 { logits[i][j] = cap_logit(logits[i][j], cap) } }
+    }
     let bv = cur.val
     let bi = cur.id
     let j: u64 = 0u64
@@ -188,7 +191,7 @@ pub fn blood_lm_argmax_zerocopy(
     mut res: [f32],
     mut a0_bcast: [i8],
     mut a1_bcast: [i8],
-    mut chunk_best: [BestTok],
+    mut chunk_best: [BestTok], cap: f32 = 0.0,
 ) -> u32 needs { std.tasks.Tasks } {
     let k4 = dim / 4u64
     let n_rb = vocab_rows / 16u64
@@ -245,7 +248,7 @@ pub fn blood_lm_argmax_zerocopy(
                 k4,
                 rb * 16u64,
                 vocab_size,
-                cur,
+                cur, cap,
             )
             rb += 1u64
         }

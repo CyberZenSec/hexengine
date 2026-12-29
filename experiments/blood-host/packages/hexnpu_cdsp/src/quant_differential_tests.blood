@@ -756,6 +756,8 @@ priv fn check_lm_logits(weights: [u8], scales: [u8], bias: [f32]) {
         assert best.id == 15 + n
         assert best.val == (n.to_i32() - 4).to_f32() * 3.0f32
     }
+    let capped = blood_lm_block16_bytes(weights, scales, a0, a1, 1.0, 0.5, 2, 16, 32, start, 0.1)
+    assert capped.id == 20 && capped.val == 0.1f32
     let biased = blood_lm_block16_bytes_bias(weights, scales, bias, a0, a1, 1.0, 0.5, 2, 16, 30, start)
     assert biased.id == 18 && biased.val == 30.0f32
 }

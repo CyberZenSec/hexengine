@@ -41,6 +41,7 @@ typedef enum {
     HEX2_JOB_PF_BITS_OUT    = 25, /* Prefill native HMX: N2X 2-plane / SC & C 3-plane digits -> FP32 or FP16 tiles */
     HEX2_JOB_BIDIR_ATTN     = 26, /* Track C ASR: bidirectional QK-Norm + NeoX-RoPE encoder MHSA (any hd % 32 == 0) */
     HEX2_JOB_SHORTCONV     = 27,
+    HEX2_JOB_PF_PACK       = 28, /* FP32 rows -> FP16 activation tiles */
     HEX2_JOB_QUIT    = 99,
 } hex2_hvx_job_kind_t;
 
@@ -127,8 +128,9 @@ typedef struct {
     uint8_t       *bits_dst_fp16;   /* PF_BITS_OUT: FP16 HMX destination tiles (pf_g / pf_u) */
 
     /* Attention */
-    uint32_t        n_heads, n_kv, hd, neox, qk_norm, no_rope, non_causal, group, kv_fmt;
-    uint32_t        pos0;
+    uint32_t        n_heads, n_kv, hd, rope_dim, neox, qk_norm, no_rope, non_causal, group, kv_fmt;
+    uint32_t        pos0, sliding_window;
+    float           attn_logit_softcap, q_scale;
     uint32_t        multi_seq, multi_seq_staged;
     const uint32_t *seq_base;   /* [M] physical KV start row when multi_seq != 0 */
     const uint32_t *seq_pos;    /* [M] logical RoPE / relative KV offset when multi_seq != 0 */

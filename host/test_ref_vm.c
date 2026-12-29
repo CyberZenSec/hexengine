@@ -965,12 +965,139 @@ static void test_shortconv(void) {
     puts("ShortConv: 2..8 taps, 4 lengths, 4 prefix positions, no-write and commit passed");
 }
 
+static hex2_vm_inst_t q4_mm(buf_t *tiles, const float *w, uint32_t n, uint32_t k, uint16_t src, uint16_t dst) {
+    uint32_t tb;
+    const uint64_t off = pack_tile_q4_0(tiles, n, k, w, NULL, &tb);
+    return mk_inst(HEX2_OP_MATMUL, 0, HEX2_W4G32_Q4_0, src | (dst << 4), n, k, off, tb, 0, 0);
+}
+
+static void test_geglu_post_norm(void) {
+    enum { D = 64, M = 16 };
+    float x[M * D], y[M * D], w[D * D] = {0}, gamma[D];
+    for (unsigned i = 0; i < M * D; ++i) x[i] = ((int)(i % 13) - 6) * 0.015625f;
+    for (unsigned i = 0; i < D; ++i) { w[i * D + i] = 7.0f; gamma[i] = (float)i / D; }
+    buf_t sram = {0}, tiles = {0}, vocab = {0};
+    buf_append(&sram, gamma, sizeof(gamma), 128);
+    hex2_header_t h = { .magic = HEX2_MAGIC, .version = HEX2_VERSION, .n_layers = 1, .dim = D,
+        .ffn_dim = D, .n_heads = 1, .n_kv_heads = 1, .head_dim = D, .max_seq = M,
+        .n_instructions = 5, .rms_eps = 0.01f };
+    hex2_vm_inst_t prog[] = {
+        q4_mm(&tiles, w, D, D, HEX2_SLOT_X, HEX2_SLOT_Q),
+        q4_mm(&tiles, w, D, D, HEX2_SLOT_X, HEX2_SLOT_K),
+        mk_inst(HEX2_OP_SWIGLU, 0, 0, HEX2_SWIGLU_GEGLU, D, 0, 0, 0, 0, 0),
+        q4_mm(&tiles, w, D, D, HEX2_SLOT_XNORM, HEX2_SLOT_Q),
+        mk_inst(HEX2_OP_RMSNORM, 0, 0, 0, 0, D, 0, 0, 0, 0),
+    };
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        hex2_ext_hdr_t ext = { .magic = HEX2_EXT_MAGIC, .size = 128, .post_norm_eps = mode ? 1.0f : 0.0f };
+        prog[4].flags = (HEX2_SLOT_Q << 4) | HEX2_NORM_ADD_TO_X | (mode == 1 ? 0 : HEX2_NORM_POST_EPS);
+        size_t size;
+        uint8_t *image = build_hex2_blob(&h, &ext, prog, 5, NULL, &sram, &tiles, &vocab, &size);
+        hex2_ref_vm_t *vm = hex2_ref_vm_open_mem(image, size, 0, HEX2_KV_Q8_0);
+        assert(vm && !hex2_ref_vm_step(vm, x, y, M, 0));
+        for (unsigned r = 0; r < M; ++r) {
+            float z[D], ss = 0.0f;
+            for (unsigned i = 0; i < D; ++i) {
+                const float g = x[r * D + i] * 7;
+                z[i] = 3.5f * g * g * (1.0f + tanhf(0.79788456f * g * (1.0f + 0.044715f * g * g)));
+                ss += z[i] * z[i];
+            }
+            const float rms = sqrtf(ss / D + (mode == 2 ? 1.0f : h.rms_eps));
+            for (unsigned i = 0; i < D; ++i)
+                assert(fabsf(y[r * D + i] - x[r * D + i] - gamma[i] * z[i] / rms) < 2e-6f);
+        }
+        hex2_ref_vm_close(vm);
+        free(image);
+    }
+    free(sram.data);
+    free(tiles.data);
+    puts("[PASS] GeGLU and FP32 sandwich residual with post epsilon and fallback");
+}
+
+static void test_window_gate(uint32_t fmt, int swa, int per_head, int scale_embd) {
+    enum { D = 64, HD = 256, Q = 2 * HD, W = 256, M = W + 3 };
+    const unsigned stride = per_head ? 32 : Q;
+    float x[M * D] = {0}, y[M * D], replay[4 * D], gamma[D], freq[HD / 2] = {0};
+    float q[Q * D] = {0}, v[HD * D] = {0}, gate[Q * D] = {0}, out[D * Q] = {0};
+    for (unsigned i = 0; i < D; ++i) gamma[i] = i == 2 ? 2.0f : 1.0f;
+    for (unsigned t = 0; t < M; ++t) {
+        float *row = x + t * D;
+        row[0] = 1;
+        row[1] = t < 3 ? 4.0f : (t % 4 == 0 ? 1.0f : -1.0f);
+        row[2] = ((int)(t % 3) - 1) / 8.0f;
+        row[3] = sqrtf(D - 1 - row[1] * row[1] - row[2] * row[2]);
+    }
+    q[0] = q[HD * D] = v[(HD - 1) * D + 1] = 7;
+    for (unsigned i = 0; i < stride; ++i) gate[i * D + 2] = i == (per_head ? 0 : HD - 1) ? 7 : -7;
+    out[HD - 1] = out[2 * Q - 1] = 7;
+    buf_t sram = {0}, tiles = {0}, vocab = {0};
+    buf_append(&sram, gamma, sizeof(gamma), 128);
+    hex2_header_t h = { .magic = HEX2_MAGIC, .version = HEX2_VERSION, .n_layers = 1, .dim = D,
+        .n_heads = 2, .n_kv_heads = 1, .head_dim = HD, .rope_dim = HD, .max_seq = M,
+        .sram_rope_freq_off = buf_append(&sram, freq, sizeof(freq), 128), .n_instructions = 8 };
+    freq[0] = 1.57079632679f;
+    hex2_ext_hdr_t ext = { .magic = HEX2_EXT_MAGIC, .size = 128, .sliding_window = W,
+        .sram_rope_freq_swa_off = buf_append(&sram, freq, sizeof(freq), 128), .attn_logit_softcap = scale_embd ? 4.0f : 0.5f };
+    hex2_vm_inst_t prog[] = {
+        mk_inst(HEX2_OP_RMSNORM, 0, 0, 0, 0, D, 0, 0, 0, 0),
+        q4_mm(&tiles, q, Q, D, HEX2_SLOT_XNORM, HEX2_SLOT_Q),
+        q4_mm(&tiles, q, HD, D, HEX2_SLOT_XNORM, HEX2_SLOT_K),
+        q4_mm(&tiles, v, HD, D, HEX2_SLOT_XNORM, HEX2_SLOT_V),
+        mk_inst(HEX2_OP_ATTENTION, 0, 0, HEX2_ATT_NEOX | (swa ? HEX2_ATT_SWA : 0) |
+                (scale_embd ? HEX2_ATT_SCALE_EMBD : 0), Q, HD, 0, 0, 0, 0),
+        q4_mm(&tiles, gate, stride, D, HEX2_SLOT_XNORM, HEX2_SLOT_Q),
+        mk_inst(HEX2_OP_SWIGLU, 0, 0, HEX2_SWIGLU_SIGMOID_MUL, per_head ? 2 : Q, per_head ? HD : 0, 0, 0, 0, 0),
+        q4_mm(&tiles, out, D, Q, HEX2_SLOT_OUT, HEX2_SLOT_X),
+    };
+    size_t size;
+    uint8_t *image = build_hex2_blob(&h, &ext, prog, 8, NULL, &sram, &tiles, &vocab, &size);
+    hex2_ref_vm_t *vm = hex2_ref_vm_open_mem(image, size, 0, fmt);
+    assert(vm);
+    for (unsigned t = 0; t < M; t += 64)
+        assert(!hex2_ref_vm_step(vm, x + t * D, y + t * D, M - t < 64 ? M - t : 64, t));
+    /* The active first RoPE pair turns by a quarter circle on local layers only. */
+    const float cosines[] = {1, 0, -1, 0};
+    const float kv = fmt == HEX2_KV_Q4_0 ? 7 : 127 * hex2_ref_f16_to_f32(hex2_ref_f32_to_f16(7.0f / 127));
+    for (unsigned t = 0; t < M; ++t) {
+        float den = 0, num = 0;
+        for (unsigned j = 0; j <= t; ++j) {
+            if (swa && t - j >= W) continue;
+            const float dot = 7 * kv * cosines[swa ? (t - j) % 4 : 0];
+            const float cap = ext.attn_logit_softcap;
+            const float p = expf(cap * tanhf(dot / (sqrtf(scale_embd ? D / 2 : HD) * cap)));
+            den += p;
+            num += p * x[j * D + 1];
+        }
+        for (unsigned a = 0; a < 2; ++a) {
+            const float g = (a ? -14 : 14) * x[t * D + 2];
+            const float want = (7 * kv * num / den) / (1 + expf(-g));
+            assert(fabsf(y[t * D + a] - want) < 0.002f);
+        }
+    }
+    /* Revisiting an earlier position must still see its complete prefix. */
+    for (unsigned t = W - 1; t < M; ++t) {
+        assert(!hex2_ref_vm_step(vm, x + t * D, replay, 1, t));
+        assert(memcmp(replay, y + t * D, D * sizeof(float)) == 0);
+    }
+    hex2_ref_vm_close(vm);
+    free(image);
+    free(sram.data);
+    free(tiles.data);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) return run_cli(argc, argv);
     test_fp16();
     test_all_5_tile_formats();
     test_dense_kv_q8_vs_q4();
     test_shortconv();
+    test_geglu_post_norm();
+    for (int local = 0; local <= 1; ++local) {
+        test_window_gate(HEX2_KV_Q8_0, local, 1, 0);
+        test_window_gate(HEX2_KV_Q4_0, local, local, 0);
+    }
+    test_window_gate(HEX2_KV_Q8_0, 1, 1, 1);
+    puts("[PASS] SWA-256, rollback, dual RoPE, softcap, both sigmoid gates and 256-wide heads");
     test_moe_router_and_experts();
     test_asr_conformer_and_cross_attn();
     printf("ALL hex2_ref_vm self-tests PASSED.\n");

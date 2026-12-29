@@ -269,7 +269,10 @@ priv fn decision_prompt(
     labels: Vec<str>, plan: DecisionPlan,
 ) -> Vec<u32> {
     if contract.dialect == .NativeSystemOne {
-        return hexnpu_tok.tokenizer_encode(tok, native_prompt(state, q, labels, plan.keys), false)
+        let text = native_prompt(state, q, labels, plan.keys)
+        let ids = hexnpu_tok.tokenizer_encode(tok, text, false)
+        if tok.arch == "lfm3" { hexnpu_tok.append_lfm3_thinking(tok, false, mut ids) }
+        return ids
     }
     let system = "You are a precise classification engine. Reply with ONLY the single requested answer label and nothing else."
     let user = "Context:\n$state\n\nQuestion: ${q.text}\n"

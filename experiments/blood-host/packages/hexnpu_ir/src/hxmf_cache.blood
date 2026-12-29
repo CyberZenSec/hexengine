@@ -8,8 +8,8 @@ namespace hexnpu_ir
 // ============================================================================
 
 pub const HXMF_V2_MAGIC: u32 = 0x32564D48u32 // "HMV2"
-pub const HXMF_V2_VERSION: u32 = 6u32
-pub const HXMF_V2_KEY_SALT: u64 = 0x484D585F504F4C36u64 // "HMX_POL6"
+pub const HXMF_V2_VERSION: u32 = 7u32
+pub const HXMF_V2_KEY_SALT: u64 = 0x484D585F504F4C37u64 // "HMX_POL7"
 pub const HXMF_SKETCH_CODEC_RAW: u32 = 0u32
 pub const HXMF_MANIFEST_MAX_BYTES: u64 = 65536u64
 
@@ -49,6 +49,9 @@ pub struct HxmfExpectedKey {
 pub struct HxmfV2Manifest {
     pub magic: u32,
     pub version: u32,
+    // The DSP extension, RoPE tables and layer flags are already in arena 0.
+    pub emb_scale: f32 = 1.0,
+    pub final_logit_softcap: f32 = 0.0,
     pub src_path: str,
     pub src_size: u64,
     pub src_mtime_ns: i64,
@@ -150,6 +153,8 @@ pub fn hxmf_manifest_checksum(m: HxmfV2Manifest) -> u64 {
     let h: u64 = 14695981039346656037u64
     h = hxmf_mix(h, m.magic.to_u64())
     h = hxmf_mix(h, m.version.to_u64())
+    h = hxmf_mix(h, std.f32.to_bits(m.emb_scale).to_u64())
+    h = hxmf_mix(h, std.f32.to_bits(m.final_logit_softcap).to_u64())
     let pi: u64 = 0u64
     while pi < m.src_path.len() {
         h = hxmf_mix(h, m.src_path.byte(pi).to_u64())
@@ -243,6 +248,8 @@ pub fn hxmf_manifest_validate(m: HxmfV2Manifest, exp: HxmfExpectedKey) fails { H
     if calc != m.payload_checksum {
         fail HxmfCacheError.CorruptChecksum { expected: calc, got: m.payload_checksum }
     }
+    if !std.f32.is_finite(m.emb_scale) || m.emb_scale <= 0.0 ||
+       !std.f32.is_finite(m.final_logit_softcap) || m.final_logit_softcap < 0.0 { fail .ConfigMismatch }
     if m.n_arenas == 0u32 || m.n_arenas.to_u64() > HEX2_MAX_ARENAS ||
        m.arena_sizes.len() != m.n_arenas.to_u64() || m.arena_checksums.len() != m.n_arenas.to_u64() {
         fail HxmfCacheError.InvalidArenaCount { n: m.n_arenas }

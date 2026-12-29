@@ -94,8 +94,10 @@ static uint32_t pick_ksplit(uint32_t nt, uint32_t nsb, uint32_t n_workers) {
 /* Prefill (HMX) VTCM layout; everything above SEG_SRAM + the step descriptor, overlaying the decode layout */
 typedef struct {
     uint32_t mp;            /* max M per prefill step */
-    uint32_t kv_staged;     /* whole layer or one DMA window */
-    uint32_t kv_tiles;      /* 32-row tiles per HMX attention block */
+    uint32_t kv_staged;     /* whole layer resident */
+    uint32_t kv_slots;      /* one or two KV windows */
+    uint32_t kv_tiles;      /* 32-row tiles per DMA window */
+    uint32_t att_tiles;     /* keep softmax and PV reduction boundaries independent of DMA size */
     uint32_t e_bytes;       /* one FP16 weight (or native HMX digit) buffer (two, double-buffered) */
     uint32_t slot_bytes;    /* one exact-tile ring slot */
     uint32_t ring_slots;    /* weight ring depth (2 for FP16-only, 3 when native HMX fits) */
@@ -616,28 +618,19 @@ static int pf_plan(const hex2_header_t *hdr, const hex2_vm_inst_t *prog, uint32_
     const uint32_t gu_end = pl->off_u + g_bytes;
     /* pf_c is disjoint in lifetime from pf_u (unused during gate/up; pf_u dead during ffn_down) and sits above qkv */
     pl->off_c = umax(qkv_end, pl->off_u);
-    off = umax(gu_end, pl->off_c + align4k(mp * c_n * 2U));
     /* The tail of the up buffer is free until attention has consumed K/V.
      * Keep the window disjoint from the HMX projection output in pf_c. */
     pl->off_kv = pl->off_c + align4k(mp * c_n * 2U);
-    /* Bound the KV window and K/V transposes on small VTCM pages. */
-    pl->kv_tiles = hdr->head_dim == 256U && usable <= 4194304U ? 8U : HEX2_PF_LT_BLK;
-    if (!kv_staged) off = umax(off, pl->off_kv + hex2_kv_layer_bytes_fmt(32U * pl->kv_tiles, kv_dim, kv_fmt));
-    pl->off_a = off; off += align4k(mp * umax(dim, q_dim) * 2U);
-    if (max_native_non_ffn_k) {
-        pl->off_au8 = off;
-        off += align4k(mt64 * 64U * max_native_non_ffn_k);
-    }
-    pl->off_bias = off; off += 4096U;
-    if (kv_staged) pl->off_kv = off;
-    if (kv_staged) off += hex2_kv_layer_bytes_fmt(hdr->max_seq, kv_dim, kv_fmt);
-    if (off >= usable) return -1;
-    const uint32_t rem = usable - off;
+    const uint32_t act_base = umax(gu_end, pl->off_kv);
+    const int small = hdr->head_dim == 256U && usable <= 4194304U;
+    const uint32_t base_tiles = small ? 8U : HEX2_PF_LT_BLK;
+    const int full = (!small && kv_fmt == HEX2_KV_Q4_0) ||
+        (usable > 4194304U && hex2_kv_layer_bytes_fmt(32U * base_tiles, kv_dim, kv_fmt) <= 600U * 1024U);
     /* Two idle weight buffers hold packed Q and at least one KV head's
      * transposes, scores and online state. Multi-sequence HVX uses them
      * for FP32 output and two running scalars per query head instead. */
     const uint32_t mqt = q_dim / min_kv * (mp / 32U), nv = hdr->head_dim / 32U;
-    const uint32_t att = mp * q_dim * 2U + (2U * nv + mqt) * pl->kv_tiles * HEX2_HMX_TILE_BYTES
+    const uint32_t att = mp * q_dim * 2U + (2U * nv + mqt) * base_tiles * HEX2_HMX_TILE_BYTES
                        + mqt * nv * 4096U + align4k(mqt * 32U * 3U * sizeof(float));
     const uint32_t e_mm = has_fp16_mm ? (HEX2_TILE_ROWS * max_fp16_k * 2U) : (mt64 * 12288U);
     const uint32_t multi = mp * q_dim * 4U + align4k(mp * hdr->n_heads * 2U * sizeof(float));
@@ -646,7 +639,23 @@ static int pf_plan(const hex2_header_t *hdr, const hex2_vm_inst_t *prog, uint32_
      * to 704 KiB when a long convolution window shares a small VTCM page. */
     const uint32_t granule = has_conv && usable <= 4194304U ? 32768U : 65536U;
     const uint32_t rs_hi = has_native ? 3U : HEX2_PF_RING_SLOTS;
-    for (uint32_t rs = rs_hi; rs >= HEX2_PF_RING_SLOTS; --rs) {
+    /* Try two windows only at full ring depth, then exhaust the original one-window plan. */
+    for (uint32_t rs = rs_hi, kv_slots = kv_staged ? 1U : 2U; rs >= HEX2_PF_RING_SLOTS; ) {
+        const uint32_t kv_tiles = kv_slots == 1U || full ? base_tiles : base_tiles >> 1;
+        off = act_base;
+        if (!kv_staged)
+            off = umax(off, align4k(pl->off_kv + kv_slots * hex2_kv_layer_bytes_fmt(32U * kv_tiles, kv_dim, kv_fmt)));
+        pl->off_a = off; off += align4k(mp * umax(dim, q_dim) * 2U);
+        if (max_native_non_ffn_k) {
+            pl->off_au8 = off;
+            off += align4k(mt64 * 64U * max_native_non_ffn_k);
+        }
+        pl->off_bias = off; off += 4096U;
+        if (kv_staged) {
+            pl->off_kv = off;
+            off += hex2_kv_layer_bytes_fmt(hdr->max_seq, kv_dim, kv_fmt);
+        }
+        const uint32_t rem = off < usable ? usable - off : 0U;
         const uint32_t n_pass = (has_native && !has_fp16_mm) ? 2U : 1U;
         for (uint32_t pass = 0U; pass < n_pass; ++pass) {
             const uint32_t s_floor = (pass == 0U && has_native && !has_fp16_mm) ? umax(max_tile, 512U * 1024U) : max_tile;
@@ -667,6 +676,9 @@ static int pf_plan(const hex2_header_t *hdr, const hex2_vm_inst_t *prog, uint32_
                 if (2U * e + e_gap + rs * s <= rem) {
                     pl->mp = mp;
                     pl->kv_staged = kv_staged;
+                    pl->kv_slots = kv_slots;
+                    pl->kv_tiles = kv_tiles;
+                    pl->att_tiles = base_tiles;
                     pl->e_bytes = e;
                     pl->ring_slots = rs;
                     pl->slot_bytes = has_native ? (((rem - 2U * e - e_gap) / rs) & ~4095U) : s;
@@ -676,6 +688,8 @@ static int pf_plan(const hex2_header_t *hdr, const hex2_vm_inst_t *prog, uint32_
                 }
             }
         }
+        if (kv_slots == 2U) kv_slots = 1U;
+        else --rs;
     }
     return -1;
 }
@@ -2741,21 +2755,30 @@ static void run_attention(hex2_stream_t *s, const hex2_header_t *hdr, const hex2
         kv_append(s, layer);
         stream_wait(s, s->wb_seq);
         s->wb_pending = 0;
-        const uint32_t tile = s->kv_rows;
-        if (s->prefill) {
-            /* Prefill VTCM has 1 KV window (slot 0); stream active tiles synchronously. */
+        uint32_t tile = s->kv_rows;
+        if (s->prefill && ctx->pf.kv_tiles < ctx->pf.att_tiles) {
+            /* Join half windows only if the split would cut a 128-row HVX reduction. */
+            for (uint32_t r = 0U; r < s->M; ++r) {
+                const uint32_t first = s->seq_base[r] + kv_first(s->seq_pos[r], p->sliding_window);
+                const uint32_t mid = (first & ~(2U * tile - 1U)) + tile;
+                if (first % HEX2_KV_TILE_POS && first < mid && s->seq_base[r] + s->seq_pos[r] >= mid) {
+                    tile *= 2U;
+                    break;
+                }
+            }
+        }
+        if (s->prefill && (ctx->pf.kv_slots < 2U || tile != s->kv_rows)) {
+            p->kv = hex2_kv_view_fmt(s->kv_stage, tile, s->kv_dim, s->kv_fmt);
             for (uint32_t t = 0U; t < p->kv_len; t += tile) {
                 if (!multi_seq_tile_active(s, t, tile)) continue;
                 const uint32_t rows = (t + tile < p->kv_len) ? tile : (p->kv_len - t);
-                const uint32_t seq = kv_copy(s, kv_window(s, 0U), 0U, layer, t, rows);
-                stream_wait(s, seq);
-                p->kv = kv_window(s, 0U);
+                stream_wait(s, kv_copy(s, p->kv, 0U, layer, t, rows));
                 p->tile_start = t;
                 p->tile_rows = rows;
                 pool_run(s, HEX2_JOB_ATTN_TILE);
             }
         } else {
-            /* Decode VTCM has 2 KV windows (slots 0 & 1); double-buffer active tiles. */
+            /* Double-buffer active tiles for decode and two-window prefill. */
             uint32_t cur_t = p->kv_len;
             for (uint32_t t = 0U; t < p->kv_len; t += tile) {
                 if (multi_seq_tile_active(s, t, tile)) { cur_t = t; break; }
@@ -2921,7 +2944,7 @@ static void run_attention_pf(hex2_stream_t *s, const hex2_header_t *hdr, const h
     const uint32_t skip = kv_first(p->pos0, p->sliding_window);
     p->pos0 -= skip;
     p->kv_len -= skip;
-    const uint32_t lt = (p->kv_len + 31U) / 32U, block = lt < ctx->pf.kv_tiles ? lt : ctx->pf.kv_tiles;
+    const uint32_t lt = (p->kv_len + 31U) / 32U, block = lt < ctx->pf.att_tiles ? lt : ctx->pf.att_tiles;
     const uint32_t hd_bytes = nv * HEX2_HMX_TILE_BYTES, q_bytes = p->n_kv * mqt * hd_bytes;
     const uint32_t per = (2U * nv + mqt) * block * HEX2_HMX_TILE_BYTES;
     const uint32_t state = mqt * 32U * 3U * sizeof(float), acc = mqt * nv * 4096U;
@@ -2938,12 +2961,23 @@ static void run_attention_pf(hex2_stream_t *s, const hex2_header_t *hdr, const h
      * for PV, then expand to the dead QKV rows before the gate projection. */
     const int gated = ctx->pf.off_out != ctx->pf.off_q;
     p->a_out = gated ? ctx->pf_c : ctx->pf_a;
+    const uint32_t kv_base0 = (s->multi_seq && s->seq_single_base) ? s->seq_base[0] : 0U;
+    const int ping_pong = !s->staged && ctx->pf.kv_slots == 2U && lt > block;
+    uint32_t seq = 0U, kv_slot = 0U;
     pool_run(s, HEX2_JOB_PF_ATT_PREP);
     kv_append(s, layer);
     if (!s->staged) {
         /* Wait for ordered writeback before reusing p->kv as the block DMA destination. */
         stream_wait(s, s->wb_seq);
         s->wb_pending = 0;
+        if (lt <= block) {
+            /* One read serves every head batch. Join two half windows if needed. */
+            if (p->kv_len > s->kv_rows)
+                p->kv = hex2_kv_view_fmt(s->kv_stage, p->kv_len, s->kv_dim, s->kv_fmt);
+            stream_wait(s, kv_copy(s, p->kv, 0U, layer, kv_base0 + skip, p->kv_len));
+        } else if (ping_pong) {
+            seq = kv_copy(s, kv_window(s, 0U), 0U, layer, kv_base0 + skip, s->kv_rows);
+        }
     }
     for (uint32_t kh = 0; kh < p->n_kv; kh += nb) {
         p->att_kh0 = kh;
@@ -2951,15 +2985,32 @@ static void run_attention_pf(hex2_stream_t *s, const hex2_header_t *hdr, const h
         for (uint32_t jt = 0; jt < lt; jt += block) {
             const uint32_t n = lt - jt < block ? lt - jt : block;
             const uint32_t kb = n * hd_bytes, sb = mqt * n * HEX2_HMX_TILE_BYTES;
+            const uint32_t rows = jt + n < lt ? n * 32U : p->kv_len - jt * 32U;
             p->att_lt = n;
-            p->tile_start = jt * 32U;
-            p->tile_rows = jt + n < lt ? n * 32U : p->kv_len - p->tile_start;
-            if (!s->staged) {
-                const uint32_t kv_base0 = (s->multi_seq && s->seq_single_base) ? s->seq_base[0] : 0U;
-                stream_wait(s, kv_copy(s, p->kv, 0, layer, kv_base0 + skip + p->tile_start, p->tile_rows));
+            p->append = s->staged ? skip + jt * 32U : 0U;
+            /* Pack one or two windows into the original attention block before softmax. */
+            const uint32_t window = ping_pong ? s->kv_rows : rows;
+            for (uint32_t off = 0U; off < rows; off += window) {
+                if (ping_pong) {
+                    stream_wait(s, seq);
+                    uint32_t next = jt * 32U + off + window, next_kh = kh;
+                    if (next >= p->kv_len) { next = 0U; next_kh += nb; }
+                    if (next_kh < p->n_kv) {
+                        const uint32_t left = p->kv_len - next;
+                        seq = kv_copy(s, kv_window(s, kv_slot ^ 1U), 0U, layer, kv_base0 + skip + next,
+                                      left < window ? left : window);
+                    }
+                    p->kv = kv_window(s, kv_slot);
+                    kv_slot ^= 1U;
+                } else if (!s->staged && lt > block) {
+                    stream_wait(s, kv_copy(s, p->kv, 0U, layer, kv_base0 + skip + jt * 32U, rows));
+                }
+                p->tile_start = off;
+                p->tile_rows = rows - off < window ? rows - off : window;
+                pool_run(s, HEX2_JOB_PF_ATT_KV);
             }
-            p->append = s->staged ? skip + p->tile_start : 0U;
-            pool_run(s, HEX2_JOB_PF_ATT_KV);
+            p->tile_start = jt * 32U;
+            p->tile_rows = rows;
             uint64_t th = HAP_perf_get_qtimer_count();
             for (uint32_t b = 0; b < p->att_nb; ++b)
                 hmx_attn_scores(p->att_qt + (kh + b) * mqt * hd_bytes, mqt, p->att_kt + b * kb,
@@ -3925,6 +3976,28 @@ cleanup:
     return rc;
 }
 
+static inline uint32_t lookahead_quant_ablk(const hex2_vm_inst_t *prog, uint32_t n_inst,
+                                            uint32_t pc, uint32_t expected_k) {
+    uint32_t nxt = pc + 1U;
+    if (nxt < n_inst && prog[nxt].op == HEX2_OP_CPU_EXPORT &&
+        HEX2_MM_SRC(prog[nxt].flags) == HEX2_SLOT_XNORM) ++nxt;
+    if (nxt >= n_inst) return 0U;
+    const hex2_vm_inst_t *mm = &prog[nxt];
+    if (mm->op != HEX2_OP_MATMUL || HEX2_MM_SRC(mm->flags) != HEX2_SLOT_XNORM ||
+        mm->k != expected_k || hex2_is_native_hmx_fmt(mm->fmt) || (mm->flags & HEX2_MM_FWHT128)) return 0U;
+    return (mm->fmt == HEX2_W4G32_Q4_K || mm->fmt == HEX2_W6G16_Q6_K) ? 256U : 32U;
+}
+
+static inline void set_quant_params(hex2_ctx_t *ctx, uint32_t ablk, uint32_t fwht) {
+    hex2_hvx_pool_t *pool = &ctx->hvx_pool;
+    pool->act_stride = ctx->act_stride;
+    pool->ablk = ablk;
+    pool->bits_fwht = fwht;
+    pool->aq = ctx->aq;
+    pool->as = ctx->as;
+    pool->asum16 = ctx->asum16;
+}
+
 /* One forward step for the descriptor at HEX2_WORK_STEP_OFF (input at IN, output at OUT) */
 static int step_exec(hex2_ctx_t *ctx) {
     const hex2_header_t *hdr = (const hex2_header_t *)ctx->arena_map[0];
@@ -4006,8 +4079,17 @@ static int step_exec(hex2_ctx_t *ctx) {
             pool->beta = (is_ln && ins->aux1) ? (const float *)(sram + ins->aux1) : NULL;
             pool->eps = norm_eps(ctx, hdr, ins->flags);
             pool->accumulate = (ins->flags & HEX2_NORM_ADD_TO_X) != 0;
-            pool_run(&s, is_ln ? HEX2_JOB_LAYERNORM : HEX2_JOB_RMSNORM);
-            if ((qsrc & 0xFFU) == d_id) qsrc = 0xFFFFFFFFU;
+            const uint32_t ablk = !dump && !is_ln && d_id == HEX2_SLOT_XNORM
+                ? lookahead_quant_ablk(s.prog, s.n_inst, pc, dim) : 0U;
+            if (ablk && dim % (ablk == 256U ? 256U : 128U) == 0U) {
+                set_quant_params(ctx, ablk, 0U);
+                pool_run(&s, HEX2_JOB_RMSNORM_QUANT);
+                qsrc = HEX2_SLOT_XNORM | (ablk << 8);
+                qsrc_k = dim;
+            } else {
+                pool_run(&s, is_ln ? HEX2_JOB_LAYERNORM : HEX2_JOB_RMSNORM);
+                if ((qsrc & 0xFFU) == d_id) qsrc = 0xFFFFFFFFU;
+            }
             dump_slot = d_id; dump_width = dim;
             const uint64_t dt = HAP_perf_get_qtimer_count() - ts;
             tm[0] += dt;
@@ -4026,12 +4108,7 @@ static int step_exec(hex2_ctx_t *ctx) {
                 pool->M = M;
                 pool->K = ins->k;
                 pool->src0 = ctx->slot[s_id];
-                pool->act_stride = ctx->act_stride;
-                pool->ablk = ablk;
-                pool->bits_fwht = fwht;
-                pool->aq = ctx->aq;
-                pool->as = ctx->as;
-                pool->asum16 = ctx->asum16;
+                set_quant_params(ctx, ablk, fwht);
                 pool_run(&s, HEX2_JOB_QUANT);
                 qsrc = qkey;
                 qsrc_k = ins->k;
@@ -4089,8 +4166,18 @@ static int step_exec(hex2_ctx_t *ctx) {
             pool->src0 = ctx->slot[HEX2_SLOT_Q];
             pool->src1 = ctx->slot[HEX2_SLOT_K];
             pool->dst = ctx->slot[d_id];
-            pool_run(&s, HEX2_JOB_SWIGLU);
-            if ((qsrc & 0xFFU) == d_id) qsrc = 0xFFFFFFFFU;
+            const int can_fuse = mode == HEX2_SWIGLU_SWIGLU || mode == HEX2_SWIGLU_GEGLU;
+            const uint32_t ablk = !dump && d_id == HEX2_SLOT_XNORM && can_fuse
+                ? lookahead_quant_ablk(s.prog, s.n_inst, pc, ins->n) : 0U;
+            if (ablk && ins->n % (ablk == 256U ? 256U : 128U) == 0U) {
+                set_quant_params(ctx, ablk, 0U);
+                pool_run(&s, HEX2_JOB_SWIGLU_QUANT);
+                qsrc = HEX2_SLOT_XNORM | (ablk << 8);
+                qsrc_k = ins->n;
+            } else {
+                pool_run(&s, HEX2_JOB_SWIGLU);
+                if ((qsrc & 0xFFU) == d_id) qsrc = 0xFFFFFFFFU;
+            }
             dump_slot = d_id; dump_width = d_id == HEX2_SLOT_OUT ? hdr->n_heads * hdr->head_dim : ins->n;
             const uint64_t dt = HAP_perf_get_qtimer_count() - ts;
             tm[4] += dt;

@@ -97,3 +97,24 @@ test "ShortConv needs Hexagon even when GPU fallback would be available for a de
     input.ctx_len = 16384
     assert evaluate_model_fit(input).verdict == .FitsNpu
 }
+
+test "dual fit checks target capabilities and counts OS headroom exactly once" {
+    let n = fit_input("llama")
+    let g = fit_input("qwen3")
+    let budget = (2 * (750 + 128) + 512) * MIB
+    let pair = evaluate_dual_fit(n, g, budget)
+    assert pair.fits && pair.npu.verdict == .FitsNpu && pair.gpu.verdict == .FitsGpu
+    assert pair.required_ram_bytes == budget
+    assert !evaluate_dual_fit(n, g, 0).fits
+    let short = evaluate_dual_fit(n, g, budget - 1)
+    assert !short.fits && short.npu.verdict == .FitsNpu && short.gpu.verdict == .FitsGpu
+    assert evaluate_dual_fit(fit_input("cohere_v2"), g, budget).fits
+    for arch in ["lfm2", "lfm3", "cohere_asr", "bert", "unknown"] {
+        assert !evaluate_dual_fit(n, fit_input(arch), budget).fits
+    }
+    n.file_bytes = 5000 * MIB
+    n.n_layer = 22
+    assert evaluate_dual_fit(n, g, 8192 * MIB).fits
+    n.file_bytes += 2
+    assert !evaluate_dual_fit(n, g, 8192 * MIB).fits
+}

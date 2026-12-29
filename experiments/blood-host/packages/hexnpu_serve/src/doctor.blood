@@ -23,16 +23,17 @@ priv struct DoctorReport {
     gpu_c: i32,
     ctx: u32,
     model_fit: Option<hexnpu_ir.ModelFitReport>,
+    @std.Json(omit_empty: true) dual_fit: Option<hexnpu_ir.DualFitReport> = .None,
+    gpu_ctx: u32 = 0,
 }
 
 priv fn soc_field(name: str) -> str needs { std.sys.Fs } {
     (std.sys.Fs.read_text("/sys/devices/soc0/$name") ?? "").trim()
 }
 
-priv fn doctor_fit(
-    model: str, ctx: u32, ram: u64, ready: bool, sku: hexnpu_ir.SocSku,
-) -> hexnpu_ir.ModelFitReport needs { std.sys.Env, std.sys.Fs } {
-    let path = resolve_cli_model_path(model)
+priv fn model_fit_input(
+    path: str, ctx: u32, ram: u64, ready: bool, sku: hexnpu_ir.SocSku,
+) -> hexnpu_ir.ModelFitInput needs { std.sys.Fs } {
     let size = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len } catch { std.sys.IoError { .. } => 0 }
     let header = read_gguf_prefix(path, size) ?? std.bytes.Bytes.new()
     let info = gguf.inspect(header, size)
@@ -41,7 +42,7 @@ priv fn doctor_fit(
     let dim = gguf.get_u32(header, "$arch.embedding_length") ?? 0
     let heads = gguf.get_u32(header, "$arch.attention.head_count") ?? 0
     let layout = hexnpu_cdsp.gguf_layer_layout(header, arch, n_layer) ?? hexnpu_cdsp.LayerLayout {}
-    let fit = hexnpu_ir.evaluate_model_fit(hexnpu_ir.ModelFitInput {
+    hexnpu_ir.ModelFitInput {
         file_bytes: size, ctx_len: ctx, avail_ram_bytes: ram, npu_ready: ready, sku,
         n_layer: n_layer - layout.n_conv_layers,
         causal: gguf.get_bool(header, "$arch.attention.causal") ?? true,
@@ -49,11 +50,20 @@ priv fn doctor_fit(
         n_embd: dim,
         n_kv_head: layout.n_kv_heads,
         arch,
-    })
-    if header.is_empty() {
+    }
+}
+
+priv fn available_ram() -> u64 needs { std.sys.Fs } {
+    let mem = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+    hexnpu_ir.sat_mul_u64(hexnpu_ir.parse_meminfo_kb(mem, "MemAvailable"), 1024)
+}
+
+priv fn doctor_fit(input: hexnpu_ir.ModelFitInput) -> hexnpu_ir.ModelFitReport {
+    let fit = hexnpu_ir.evaluate_model_fit(input)
+    if input.file_bytes == 0 {
         fit.reason = "Cannot read model or file is empty. Check the path or run hexnpu list"
     } else if fit.verdict == .FitsNpu && hexnpu_ir.is_supported_dense_arch(fit.arch) {
-        let auto = choose_optimal_backend(.Auto, size, ctx, BackendHints {})
+        let auto = choose_optimal_backend(.Auto, input.file_bytes, input.ctx_len, BackendHints {})
         if auto.recommended_kv_q4 { fit.reason.push(". Use --kv q4") }
     }
     fit
@@ -71,22 +81,43 @@ priv fn doctor_report(
     let monitor = hexnpu_cdsp.thermal_monitor_init(1)
     let temp = hexnpu_cdsp.thermal_monitor_poll(mut monitor)
     let ready = fastrpc.cdsp_open_ok
-    let model_fit: Option<hexnpu_ir.ModelFitReport> = if args.model is .Some(model) {
-        let fit = doctor_fit(model, args.ctx, hexnpu_ir.sat_mul_u64(avail, 1024), ready, sku)
-        ready = match fit.verdict {
-            .FitsNpu => ready
-            .FitsGpu | .FitsCpuEmbedding => true
-            _ => false
+    let ram = hexnpu_ir.sat_mul_u64(avail, 1024)
+    let dual_fit: Option<hexnpu_ir.DualFitReport> = .None
+    let gpu_ctx = if args.gpu_model.is_some() { args.gpu_ctx ?? args.ctx } else { 0u32 }
+    let model_fit: Option<hexnpu_ir.ModelFitReport> = .None
+    let path = if args.model.is_some() { args.model.clone() } else { args.path.clone() }
+    if path is .Some(model) {
+        let input = model_fit_input(resolve_cli_model_path(model), args.ctx, ram, ready, sku)
+        let fit = doctor_fit(input)
+        if args.gpu_model is .Some(gpu) {
+            let other = model_fit_input(resolve_cli_model_path(gpu), gpu_ctx, ram, false, sku)
+            let pair = hexnpu_ir.evaluate_dual_fit(input, other, ram)
+            ready = pair.fits
+            dual_fit = .Some(move pair)
+        } else {
+            ready = match fit.verdict {
+                .FitsNpu => ready
+                .FitsGpu | .FitsCpuEmbedding => true
+                _ => false
+            }
         }
-        .Some(fit)
-    } else { .None }
+        model_fit = .Some(move fit)
+    } else if args.gpu_model is .Some(gpu) {
+        let fit = doctor_fit(model_fit_input(resolve_cli_model_path(gpu), gpu_ctx, ram, false, sku))
+        ready = fit.verdict == .FitsGpu
+        model_fit = .Some(move fit)
+    }
     let report = DoctorReport {
         ok: ready, ready, soc_id, chip_id, machine, family: soc_field("family"), sku, fastrpc,
         total_ram_mib: hexnpu_ir.parse_meminfo_kb(mem, "MemTotal") / 1024, avail_ram_mib: avail / 1024,
-        npu_c: temp.npu_c, cpu_c: temp.cpu_c, gpu_c: temp.gpu_c, ctx: args.ctx, model_fit,
+        npu_c: temp.npu_c, cpu_c: temp.cpu_c, gpu_c: temp.gpu_c, ctx: if path.is_none() && gpu_ctx != 0 { gpu_ctx } else { args.ctx }, model_fit, dual_fit, gpu_ctx,
     }
     if !ready {
-        if report.model_fit is .Some(fit) {
+        if report.dual_fit is .Some(pair) {
+            report.code = "dual_fit_failed"
+            report.error = pair.reason.clone()
+            report.hint = "Check both model paths, --ctx, --gpu-ctx and available RAM"
+        } else if report.model_fit is .Some(fit) {
             report.code = if fit.verdict == .InvalidModel { "invalid_model" } else { "model_not_ready" }
             report.error = fit.reason.clone()
             report.hint = "Run hexnpu list --json to choose a local model and check --ctx"
@@ -135,6 +166,11 @@ priv fn format_doctor(report: DoctorReport) -> str {
         out.push("Model fit          $verdict  ${table_cell(std.text.escape_term_hazards(fit.arch))}  ${fit.model_mib} MiB  ctx ${report.ctx}\n")
         if fit.est_npu_va_mib > 0 { out.push("Estimated NPU VA   ${fit.est_npu_va_mib} MiB\n") }
         out.push("                   ${std.text.escape_term_hazards(fit.reason)}\n")
+    }
+    if report.dual_fit is .Some(pair) {
+        let verdict = std.text.show(pair.gpu.verdict).strip_prefix("ModelFitVerdict.") ?? "Unknown"
+        out.push("GPU model          $verdict  ${pair.gpu.model_mib} MiB  ctx ${report.gpu_ctx}\n")
+        out.push("Combined RAM       ${pair.required_ram_bytes / 1048576} MiB  ${std.text.escape_term_hazards(pair.reason)}\n")
     }
     out.push("Ready              ${report.ready}\n")
     out

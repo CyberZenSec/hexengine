@@ -1,0 +1,418 @@
+namespace hexnpu_serve
+
+// High bit selects the only mutex that can own a flight.
+priv const GPU_FLIGHT: u64 = 1u64 << 63
+priv const UNIT_WAIT_NS: u64 = 10_000_000_000
+
+priv struct ServerConfig {
+    primary: TargetBackend,
+    retry_auto: bool,
+    no_model_switch: bool,
+    model_dirs: Vec<str>,
+    catalog: Vec<DiscoveredModel>,
+    state_file: Option<StateFile> = .None,
+}
+
+priv struct UnitSnapshot {
+    health: HealthReply,
+    path: str,
+    asr_path: str,
+    aliased: bool,
+    has_llm: bool,
+    active: bool,
+    asr_active: bool,
+    ctx: u32,
+    last_ms: u64,
+    idle_ms: u64,
+    busy: bool = false,
+}
+
+priv fn backend_label(unit: TargetBackend) -> str {
+    if unit == .Gpu { "gpu" } else { "npu" }
+}
+
+priv fn snapshot(rt: UnitCommon, active: bool) -> UnitSnapshot {
+    UnitSnapshot {
+        path: rt.gguf_path.clone(), asr_path: rt.asr_gguf_path.clone(), aliased: rt.aliased,
+        has_llm: rt.has_llm, active, asr_active: rt.asr_active, ctx: rt.compile_opts.ctx_len,
+        last_ms: rt.last_activity_ms, idle_ms: rt.idle_timeout_ms,
+        health: HealthReply {
+            status: "ok", model: rt.model_name.clone(), backend: backend_label(rt.backend),
+            cdsp_active: rt.backend == .Npu && active,
+            idle_releases: rt.idle_releases, idle_resumes: rt.idle_resumes,
+            prefix_entries: rt.prefix_trie.len(), prefix_cache_enabled: rt.prefix_cache_enabled,
+            prefix_lookups: rt.prefix_lookups, prefix_hits: rt.prefix_hits, reused_tokens: rt.reused_tokens,
+            spec_drafted: rt.spec_drafted, spec_accepted: rt.spec_accepted, spec_verify_calls: rt.spec_verify_calls,
+            max_cc: rt.max_cc, active_flights: rt.active_flight.len(), batched_steps: rt.batched_steps, batched_rows: rt.batched_rows,
+        },
+    }
+}
+
+priv linear struct SlotState {
+    common: Vec<UnitCommon>,
+    info: UnitSnapshot,
+    pending: bool = false,
+    cancelled: Vec<u64> = [],
+    waiters: Shared<std.sync.WaitFlag>,
+}
+
+priv linear struct NpuSlot {
+    state: SlotState,
+    slots: Vec<hexnpu_cdsp.CdspSlot>,
+    llm: Vec<hexnpu_cdsp.ActiveServerEngine>,
+    asr: Vec<hexnpu_cdsp.ActiveAsrEngine>,
+}
+
+priv linear struct GpuSlot {
+    state: SlotState,
+    eng: Vec<ResidentGpu>,
+}
+
+// Exchange.on_close receives only a connection and request. Each batch
+// slot publishes its tagged flight ID and connection until final cleanup.
+priv struct FlightOwner {
+    id: std.sync.Atomic<u64>,
+    conn: std.sync.Atomic<u64>,
+    request: std.sync.Atomic<u64>,
+}
+
+priv struct ServerSlots {
+    cfg: ServerConfig,
+    stopping: Shared<std.sync.Atomic<bool>>,
+    thermal: Shared<Mutex<hexnpu_ir.SocThermalState>>,
+    npu: Shared<Mutex<NpuSlot>>,
+    gpu: Shared<Mutex<GpuSlot>>,
+    next_flight_id: Shared<std.sync.Atomic<u64>>,
+    owners: Shared<Vec<FlightOwner>>,
+}
+
+priv fn new_flight_id(slots: ServerSlots, unit: TargetBackend) -> u64 {
+    let id = slots.next_flight_id.with { a => a.fetch_add(1, .Relaxed) }
+    if unit == .Gpu { id | GPU_FLIGHT } else { id }
+}
+
+priv fn flight_unit(id: u64) -> TargetBackend {
+    if id & GPU_FLIGHT != 0 { .Gpu } else { .Npu }
+}
+
+priv fn publish_owner(entry: FlightOwner, flights: [SseGenFlight], index: u64) {
+    for fl in flights {
+        if fl.batch_slot.index != index { continue }
+        if entry.id.load(.Relaxed) == fl.flight_id { return }
+        // Invalidate the old ID before changing either part of the owner.
+        entry.id.store(0, .Release)
+        entry.request.store(fl.request_id, .Release)
+        entry.conn.store(fl.conn_id.raw(), .Release)
+        entry.id.store(fl.flight_id, .Release)
+        return
+    }
+    entry.id.store(0, .Release)
+}
+
+priv fn publish_flights(owners: Shared<Vec<FlightOwner>>, rt: UnitCommon) {
+    let gpu = rt.backend == .Gpu
+    owners.with { entries =>
+        let start = if gpu { 16u64 } else { 0u64 }
+        let end = if gpu { 17u64 } else { rt.scheduler.capacity() }
+        for i in start..end {
+            publish_owner(entries[i], rt.active_flight.view_linear(), i - start)
+        }
+    }
+}
+
+priv fn read_owner(entry: FlightOwner, conn: http.ConnId, request: Option<u64>) -> Option<(u64, u64)> {
+    let id = entry.id.load(.Acquire)
+    if id != 0 && entry.conn.load(.Acquire) == conn.raw() {
+        let rid = entry.request.load(.Acquire)
+        if (request.is_none() || request == .Some(rid)) && entry.id.load(.Acquire) == id { return .Some((id, rid)) }
+    }
+    .None
+}
+
+priv fn connection_flight(slots: ServerSlots, conn: http.ConnId, request: Option<u64>) -> Option<(u64, u64)> {
+    slots.owners.with { entries =>
+        for i in 0..entries.len() {
+            if read_owner(entries[i], conn, request) is .Some(key) { return .Some(key) }
+        }
+        .None
+    }
+}
+
+priv fn unit_info(slots: ServerSlots, unit: TargetBackend) -> UnitSnapshot {
+    if unit == .Gpu { return Shared.with_mutex(slots.gpu) { g => g.state.info.clone() } }
+    Shared.with_mutex(slots.npu) { n => n.state.info.clone() }
+}
+
+priv fn unit_snapshots(slots: ServerSlots) -> (UnitSnapshot, UnitSnapshot) {
+    if slots.cfg.retry_auto {
+        // Read the pair in the same lock order as a single-model handoff.
+        return Shared.with_mutex(slots.npu) { n => (n.state.info.clone(), unit_info(slots, .Gpu)) }
+    }
+    let n = unit_info(slots, .Npu)
+    let g = unit_info(slots, .Gpu)
+    (n, g)
+}
+
+// A single auto model always belongs to exactly one slot, even during CDSP sleep.
+priv fn primary_unit(slots: ServerSlots, n: UnitSnapshot) -> TargetBackend {
+    if !slots.cfg.retry_auto { return slots.cfg.primary }
+    if n.has_llm { .Npu } else { .Gpu }
+}
+
+// Both runtimes are checked out. Publish their identities together, keeping
+// them busy until their respective owners return the engines.
+priv fn publish_auto_switch(slots: ServerSlots, current: UnitCommon, previous: UnitCommon)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    Shared.with_mutex(slots.npu) { mut n =>
+        Shared.with_mutex(slots.gpu) { mut g =>
+            if current.backend == .Npu {
+                n.state.info = snapshot(current, true)
+                g.state.info = snapshot(previous, false)
+            } else {
+                n.state.info = snapshot(previous, false)
+                g.state.info = snapshot(current, true)
+            }
+            n.state.info.busy = true
+            g.state.info.busy = true
+        }
+    }
+    refresh_state(slots, current.backend)
+}
+
+priv fn close_slot_state(move state: SlotState) {
+    let SlotState { common, waiters, .. } = state
+    wake_unit(.Some(move waiters))
+    common.drain_with { move rt => close_common(move rt) }
+}
+
+priv fn server_slots_close(move server: ServerSlots) needs { hexnpu_cdsp.Runtime, ChatDevices } {
+    let ServerSlots { npu, gpu, thermal, next_flight_id, owners, stopping, .. } = server
+    Shared.release_mutex_with(move npu) { move slot =>
+        let NpuSlot { state, slots, llm, asr } = slot
+        close_slot_state(move state)
+        llm.drain_with { move eng => ChatDevices.close_npu(slots[0], move eng) }
+        asr.drain_with { move eng => ChatDevices.close_asr(slots[0], move eng) }
+    }
+    Shared.release_mutex_with(move gpu) { move slot =>
+        let GpuSlot { state, eng } = slot
+        close_slot_state(move state)
+        eng.drain_with { move g => close_gpu_engine(move g) }
+    }
+    Shared.release_mutex(move thermal)
+    Shared.release_atomic(move next_flight_id)
+    Shared.release_atomic(move stopping)
+    owners.release()
+}
+
+priv fn new_state(move rt: UnitCommon, active: bool) -> SlotState {
+    let info = snapshot(rt, active)
+    let common: Vec<UnitCommon> = Vec.new_linear()
+    common.push_linear(move rt)
+    SlotState { common, info, waiters: Shared.new(std.sync.WaitFlag.new()) }
+}
+
+priv fn assemble_slots(
+    move n: UnitCommon, move nd: UnitDevice, move g: UnitCommon, move gd: UnitDevice, primary: TargetBackend,
+) -> ServerSlots needs { std.sys.Fs, hexnpu_cdsp.Runtime, ChatDevices } {
+    let thermal = n.thermal.share()
+    Shared.release_mutex(std.mem.replace(mut g.thermal, thermal.share()))
+    let entries: Vec<FlightOwner> = []
+    for _ in 0..17 { entries.push(FlightOwner { id: std.sync.Atomic.new(0), conn: std.sync.Atomic.new(0), request: std.sync.Atomic.new(0) }) }
+    let owners = Shared.new(move entries)
+    publish_flights(owners, n)
+    publish_flights(owners, g)
+    let dirs = n.model_dirs.clone()
+    for dir in g.model_dirs { if !dirs.contains(dir) { dirs.push(dir.clone()) } }
+    let catalog = if dirs.is_empty() { [] } else { discover_models_in_dirs(dirs) }
+    let retry_auto = g.requested == .Auto && n.has_llm != g.has_llm && n.asr_gguf_path.is_empty()
+    g.requested = .Gpu
+    let cfg = ServerConfig { primary, retry_auto, no_model_switch: n.no_model_switch, model_dirs: dirs, catalog }
+    let llm: Vec<hexnpu_cdsp.ActiveServerEngine> = Vec.new_linear()
+    let eng: Vec<ResidentGpu> = Vec.new_linear()
+    unpack_engines(mut nd.active_eng, mut llm, mut eng)
+    unpack_engines(mut gd.active_eng, mut llm, mut eng)
+    let UnitDevice { slots, active_eng, active_asr } = nd
+    active_eng.drain_with { move e => close_chat_engine(slots, move e) }
+    close_device(move gd)
+    let ns = new_state(move n, !llm.is_empty() || !active_asr.is_empty())
+    let gs = new_state(move g, !eng.is_empty())
+    ServerSlots {
+        cfg, stopping: Shared.new_atomic(false), thermal, next_flight_id: Shared.new_atomic(1u64), owners,
+        npu: Shared.new_mutex(NpuSlot { state: ns, slots, llm, asr: active_asr }),
+        gpu: Shared.new_mutex(GpuSlot { state: gs, eng }),
+    }
+}
+
+priv fn unpack_engines(
+    mut engines: Vec<ChatEngine>, mut llm: Vec<hexnpu_cdsp.ActiveServerEngine>, mut gpu: Vec<ResidentGpu>,
+) {
+    while engines.try_pop() is .Some(engine) {
+        match move engine {
+            .Npu(n) => llm.push_linear(move n)
+            .Gpu(g) => gpu.push_linear(move g)
+        }
+    }
+}
+
+// Busy spans the entire operation, including all device calls and error
+// recovery. The last published snapshot remains readable throughout.
+priv fn claim(mut state: SlotState, worker: bool, cancel: Option<u64>) -> Option<UnitCommon> {
+    if state.info.busy || state.pending != worker {
+        if cancel is .Some(id) && !state.cancelled.contains(id) { state.cancelled.push(id) }
+        return .None
+    }
+    let .Some(rt) = state.common.try_pop() else { return .None }
+    state.pending = false
+    state.info.busy = true
+    .Some(move rt)
+}
+
+priv fn take_unit(slots: ServerSlots, unit: TargetBackend, worker: bool = false, cancel: Option<u64> = .None) -> Option<(UnitCommon, UnitDevice)> {
+    if unit == .Gpu {
+        return Shared.with_mutex(slots.gpu) { mut slot =>
+            let .Some(rt) = claim(mut slot.state, worker, cancel) else { return .None }
+            let dev = unit_device(false)
+            if slot.eng.try_pop() is .Some(g) { dev.active_eng.push_linear(.Gpu(move g)) }
+            .Some((move rt, move dev))
+        }
+    }
+    Shared.with_mutex(slots.npu) { mut slot =>
+        let .Some(rt) = claim(mut slot.state, worker, cancel) else { return .None }
+        let dev = unit_device(false)
+        std.mem.swap(mut dev.slots, mut slot.slots)
+        std.mem.swap(mut dev.active_asr, mut slot.asr)
+        if slot.llm.try_pop() is .Some(n) { dev.active_eng.push_linear(.Npu(move n)) }
+        .Some((move rt, move dev))
+    }
+}
+
+// Register under the same lock that publishes availability. If the owner
+// already returned, retry immediately. Each flag covers one group of waiters.
+priv fn unit_waiter(state: SlotState) -> Option<Shared<std.sync.WaitFlag>> {
+    if !state.info.busy && !state.pending { return .None }
+    .Some(state.waiters.share())
+}
+
+priv fn detach_waiters(mut state: SlotState) -> Option<Shared<std.sync.WaitFlag>> {
+    if state.waiters.strong_count() == 1 { return .None }
+    .Some(std.mem.replace(mut state.waiters, Shared.new(std.sync.WaitFlag.new())))
+}
+
+priv fn wake_unit(move waiters: Option<Shared<std.sync.WaitFlag>>) {
+    if move waiters is .Some(flag) {
+        flag.with { f => f.notify_all() }
+        flag.release()
+    }
+}
+
+priv fn stop_unit_waits(slots: ServerSlots) {
+    if (slots.stopping.with { a => a.swap(true, .AcqRel) }) { return }
+    wake_unit(Shared.with_mutex(slots.npu) { mut n => detach_waiters(mut n.state) })
+    wake_unit(Shared.with_mutex(slots.gpu) { mut g => detach_waiters(mut g.state) })
+}
+
+// Only HTTP workers park. Step workers own a pending reservation and the
+// reactor must remain free to pull, cancel and submit work on either unit.
+priv fn take_unit_wait(slots: ServerSlots, unit: TargetBackend, timeout_ns: u64 = UNIT_WAIT_NS)
+    -> Option<(UnitCommon, UnitDevice)> needs { std.tasks.Tasks } {
+    let start = std.sync.wait_clock_ns()
+    while !(slots.stopping.with { a => a.load(.Acquire) }) && !std.tasks.scope_cancelled() {
+        if take_unit(slots, unit) is .Some(pair) { return .Some(move pair) }
+        if timeout_ns == 0 || std.tasks.Tasks.width() <= 1 { return .None }
+        let waiter = if unit == .Gpu {
+            Shared.with_mutex(slots.gpu) { g => unit_waiter(g.state) }
+        } else {
+            Shared.with_mutex(slots.npu) { n => unit_waiter(n.state) }
+        }
+        if move waiter is .Some(flag) {
+            defer flag.release()
+            let elapsed = std.sync.wait_clock_ns() - start
+            if elapsed >= timeout_ns || (slots.stopping.with { a => a.load(.Acquire) }) { return .None }
+            let chunk = std.num.min(timeout_ns - elapsed, 100_000_000u64)
+            let _ = flag.with { f => f.wait_cancel(.Some(chunk)) }
+        }
+        if std.sync.wait_clock_ns() - start >= timeout_ns { return .None }
+    }
+    .None
+}
+
+priv fn cancel_flight(mut rt: UnitCommon, id: u64, now_ms: u64) {
+    let index = rt.active_flight.find_index { fl => fl.flight_id == id }
+    if index is .Some(i) && rt.active_flight.try_remove(i) is .Some(fl) {
+        scheduler_release_slot(mut rt.scheduler, fl.batch_slot)
+        sse_flight_close(move fl)
+        rt.last_activity_ms = now_ms
+    }
+}
+
+priv fn finish_unit(
+    mut state: SlotState, mut returning: Vec<UnitCommon>, active: bool,
+    owners: Shared<Vec<FlightOwner>>, pending: bool, now_ms: u64,
+) -> (bool, Option<Shared<std.sync.WaitFlag>>) {
+    let .Some(rt) = returning.try_pop() else { return (false, detach_waiters(mut state)) }
+    for id in state.cancelled { cancel_flight(mut rt, id, now_ms) }
+    state.cancelled.clear()
+    let old = state.info
+    let changed = old.active != active || old.path != rt.gguf_path || old.asr_path != rt.asr_gguf_path ||
+        old.asr_active != rt.asr_active || old.ctx != rt.compile_opts.ctx_len
+    publish_flights(owners, rt)
+    state.info = snapshot(rt, active)
+    state.pending = pending
+    state.common.push_linear(move rt)
+    (changed, detach_waiters(mut state))
+}
+
+priv fn restore_unit(
+    slots: ServerSlots, unit: TargetBackend, move rt: UnitCommon, move dev: UnitDevice, pending: bool = false,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, hexnpu_cdsp.Runtime, ChatDevices } {
+    let returning: Vec<UnitCommon> = Vec.new_linear()
+    returning.push_linear(move rt)
+    let llm: Vec<hexnpu_cdsp.ActiveServerEngine> = Vec.new_linear()
+    let eng: Vec<ResidentGpu> = Vec.new_linear()
+    unpack_engines(mut dev.active_eng, mut llm, mut eng)
+    let now = std.sys.Clock.now() / 1_000_000
+    let (changed, waiters) = if unit == .Gpu {
+        Shared.with_mutex(slots.gpu) { mut g =>
+            std.mem.swap(mut g.eng, mut eng)
+            finish_unit(mut g.state, mut returning, !g.eng.is_empty(), slots.owners, pending, now)
+        }
+    } else {
+        Shared.with_mutex(slots.npu) { mut n =>
+            std.mem.swap(mut n.llm, mut llm)
+            std.mem.swap(mut n.asr, mut dev.active_asr)
+            std.mem.swap(mut n.slots, mut dev.slots)
+            finish_unit(mut n.state, mut returning, !n.llm.is_empty() || !n.asr.is_empty(), slots.owners, pending, now)
+        }
+    }
+    wake_unit(move waiters)
+    returning.drain_with { move common => close_common(move common) }
+    llm.drain_with { move e => ChatDevices.close_npu(dev.slots[0], move e) }
+    eng.drain_with { move e => close_gpu_engine(move e) }
+    close_device(move dev)
+    if changed { refresh_state(slots, unit) }
+}
+
+priv fn set_thermal_busy(slots: ServerSlots, unit: TargetBackend, busy: bool) {
+    Shared.with_mutex(slots.thermal) { mut t =>
+        if unit == .Gpu { t.gpu_busy = busy } else { t.npu_busy = busy }
+    }
+}
+
+// Read sysfs and sleep outside the leaf lock. Single-unit backoff remains
+// in the existing domain-specific device monitors.
+priv fn thermal_pause(mut rt: UnitCommon, force: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if !(Shared.with_mutex(rt.thermal) { t => t.npu_busy && t.gpu_busy }) { return }
+    rt.monitor.step_counter += 1
+    let poll = force || rt.monitor.step_counter % rt.monitor.poll_every == 1
+    let reading = if poll { hexnpu_cdsp.thermal_monitor_poll(mut rt.monitor) } else { rt.monitor.last_reading }
+    let ms = Shared.with_mutex(rt.thermal) { mut t =>
+        if poll {
+            t.cpu_c = reading.cpu_c
+            t.npu_c = reading.npu_c
+            t.gpu_c = reading.gpu_c
+        }
+        hexnpu_ir.soc_dual_backoff_ms(t)
+    }
+    if ms > 0 { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+}
+

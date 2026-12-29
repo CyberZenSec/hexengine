@@ -1,8 +1,8 @@
 namespace hexnpu_serve
 
-pub linear struct ServerRuntime {
+priv linear struct UnitCommon {
     priv cohere: CoherePaths,
-    priv state_file: Option<StateFile> = .None,
+
     pub has_llm: bool,
     pub gguf_path: str,
     pub asr_gguf_path: str,
@@ -38,9 +38,9 @@ pub linear struct ServerRuntime {
     pub spec_verify_calls: u64 = 0,
     pub tok: hexnpu_tok.BpeTokenizer,
     pub gv_list: Vec<hexnpu_tok.GrammarVocab>,
-    pub slot: hexnpu_cdsp.CdspSlot,
-    priv active_eng: Vec<ChatEngine>,
-    pub active_asr: Vec<hexnpu_cdsp.ActiveAsrEngine>,
+    priv asr_active: bool = false,
+    priv thermal: Shared<Mutex<hexnpu_ir.SocThermalState>>,
+    priv monitor: hexnpu_cdsp.ThermalMonitor,
     pub active_flight: Vec<SseGenFlight>,
     pub last_activity_ms: u64,
     pub idle_releases: u64,
@@ -52,16 +52,33 @@ pub linear struct ServerRuntime {
     pub prefix_lookups: u64 = 0,
     pub prefix_hits: u64,
     pub reused_tokens: u64,
-    pub next_flight_id: u64,
+
 }
 
-pub fn server_runtime_close(move rt: ServerRuntime) needs { hexnpu_cdsp.Runtime, ChatDevices } {
-    clear_all_kv_state(mut rt)
-    let ServerRuntime { gv_list, slot, active_eng, active_asr, active_flight, wave_flights, .. } = rt
+// Private to a checked-out operation. Only NPU work carries a CDSP slot.
+priv linear struct UnitDevice {
+    slots: Vec<hexnpu_cdsp.CdspSlot>,
+    active_eng: Vec<ChatEngine>,
+    active_asr: Vec<hexnpu_cdsp.ActiveAsrEngine>,
+}
+
+priv fn unit_device(npu: bool) -> UnitDevice {
+    let slots: Vec<hexnpu_cdsp.CdspSlot> = []
+    if npu { slots.push(hexnpu_cdsp.cdsp_slot_new()) }
+    UnitDevice { slots, active_eng: Vec.new_linear(), active_asr: Vec.new_linear() }
+}
+
+priv fn close_device(move dev: UnitDevice) needs { hexnpu_cdsp.Runtime, ChatDevices } {
+    let UnitDevice { slots, active_eng, active_asr } = dev
+    active_eng.drain_with { move eng => close_chat_engine(slots, move eng) }
+    active_asr.drain_with { move asr => ChatDevices.close_asr(slots[0], move asr) }
+}
+
+priv fn close_common(move rt: UnitCommon) {
+    let UnitCommon { gv_list, active_flight, wave_flights, thermal, .. } = rt
+    Shared.release_mutex(move thermal)
     wave_flights.drain_with { move fl => sse_flight_close(move fl) }
     active_flight.drain_with { move fl => sse_flight_close(move fl) }
-    active_eng.drain_with { move eng => close_chat_engine(slot, move eng) }
-    active_asr.drain_with { move aeng => hexnpu_cdsp.active_asr_close(slot, move aeng) }
     gv_list.drain_with { move gv => hexnpu_tok.grammar_vocab_close(move gv) }
 }
 
@@ -74,30 +91,30 @@ pub fn compute_slot_cap(max_seq: u32, cc: u16) -> u32 {
 
 // --- Prefix KV Helpers (`pkg/trie` RadixMap) ---
 
-priv fn clear_active_kv(mut rt: ServerRuntime) {
+priv fn clear_active_kv(mut rt: UnitCommon) {
     rt.active_kv_tokens.clear()
     rt.active_namespace = 0
     rt.prefix_trie = trie.RadixMap.new()
 }
 
-priv fn clear_slot_kv(mut rt: ServerRuntime, i: u64) {
+priv fn clear_slot_kv(mut rt: UnitCommon, i: u64) {
     rt.slot_kv_tokens[i].clear()
     rt.slot_namespaces[i] = 0
 }
 
-priv fn clear_all_kv_state(mut rt: ServerRuntime) {
+priv fn clear_all_kv_state(mut rt: UnitCommon) {
     clear_active_kv(mut rt)
     for i in 0..rt.slot_kv_tokens.len() { clear_slot_kv(mut rt, i) }
 }
 
 // Synchronous decode uses the active history even on a multi-slot server.
-priv fn swap_slot_history(mut rt: ServerRuntime, i: u64) {
+priv fn swap_slot_history(mut rt: UnitCommon, i: u64) {
     if rt.max_cc <= 1 { return }
     std.mem.swap(mut rt.active_kv_tokens, mut rt.slot_kv_tokens[i])
     std.mem.swap(mut rt.active_namespace, mut rt.slot_namespaces[i])
 }
 
-priv fn request_namespace(rt: ServerRuntime, cpu_r: u32, tenant: str) -> PrefixNamespace {
+priv fn request_namespace(rt: UnitCommon, cpu_r: u32, tenant: str) -> PrefixNamespace {
     let opts = rt.compile_opts.for_arch(rt.tok.arch)
     let policy = hexnpu_cdsp.compile_opts_effective_policy(opts)
     PrefixNamespace { digest: prefix_namespace_hash(
@@ -107,7 +124,7 @@ priv fn request_namespace(rt: ServerRuntime, cpu_r: u32, tenant: str) -> PrefixN
 }
 
 priv fn admit_prompt(
-    mut rt: ServerRuntime, request_id: u64, ns: PrefixNamespace, prompt: [u32],
+    mut rt: UnitCommon, request_id: u64, ns: PrefixNamespace, prompt: [u32],
 ) -> (RequestSlot, u64) fails { BatchError } {
     if !rt.prefix_cache_enabled { return (rt.scheduler.admit(request_id)?, 0) }
     let preferred: Option<u64> = .None
@@ -142,7 +159,7 @@ priv fn admit_prompt(
     (slot, reuse)
 }
 
-priv fn remember_prompt(mut rt: ServerRuntime, i: u64, ns: PrefixNamespace, move prompt: Vec<u32>) {
+priv fn remember_prompt(mut rt: UnitCommon, i: u64, ns: PrefixNamespace, move prompt: Vec<u32>) {
     if rt.max_cc <= 1 {
         if rt.active_namespace != ns.digest { rt.prefix_trie = trie.RadixMap.new() }
         if rt.prefix_cache_enabled { remember_prefix(mut rt.prefix_trie, prompt) }
@@ -206,68 +223,65 @@ priv fn server_resolve_asr_model(req_model: str, default_path: str, paths: Coher
     }
 }
 
-priv fn server_ensure_active(mut rt: ServerRuntime, now_ms: u64)
+priv fn server_ensure_active(mut rt: UnitCommon, mut dev: UnitDevice, now_ms: u64)
     needs { std.sys.Fs, std.sys.Stdio, hexnpu_cdsp.Runtime, ChatDevices } fails { ChatOpenError } {
     rt.last_activity_ms = now_ms
     if !rt.has_llm { fail ChatOpenError { backend: .Npu, cause: .InvalidHex2(-90) } }
-    if !rt.active_eng.is_empty() { return }
-    if try { rt.active_asr.pop_linear()? } is .Ok(old_asr) {
-        hexnpu_cdsp.active_asr_close(rt.slot, move old_asr)
+    if !dev.active_eng.is_empty() { return }
+    if try { dev.active_asr.pop_linear()? } is .Ok(old_asr) {
+        rt.asr_active = false
+        ChatDevices.close_asr(dev.slots[0], move old_asr)
     }
     clear_all_kv_state(mut rt)
-    let (eng, chosen) = open_chat_engine(rt, rt.gguf_path, rt.tok.arch, false)?
-    install_chat_engine(mut rt, move eng, chosen)?
-    refresh_state(rt)
+    let (eng, chosen) = open_chat_engine(rt, dev.slots, rt.gguf_path, rt.tok.arch, false, rt.requested)?
+    install_chat_engine(mut rt, mut dev, move eng, chosen)?
     if rt.idle_releases > 0 && rt.backend == .Npu {
         rt.idle_resumes += 1
         server_log("[hexnpu-server] Resumed CDSP session from idle (resume #${rt.idle_resumes})\n")
     }
 }
 
-priv fn release_chat_engine(mut rt: ServerRuntime) -> bool needs { hexnpu_cdsp.Runtime, ChatDevices } {
+priv fn release_chat_engine(mut rt: UnitCommon, mut dev: UnitDevice) -> bool needs { hexnpu_cdsp.Runtime, ChatDevices } {
     rt.eagle3 = .None
-    let .Ok(eng) = try { rt.active_eng.pop_linear()? } else { return false }
-    close_chat_engine(rt.slot, move eng)
+    let .Ok(eng) = try { dev.active_eng.pop_linear()? } else { return false }
+    close_chat_engine(dev.slots, move eng)
     true
 }
 
 priv fn server_ensure_asr_active(
-    mut rt: ServerRuntime,
+    mut rt: UnitCommon, mut dev: UnitDevice,
     req_model: str,
     now_ms: u64,
-) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, hexnpu_cdsp.Runtime, ChatDevices } fails { hexnpu_cdsp.NpuError } {
+) needs { std.sys.Fs, std.sys.Stdio, hexnpu_cdsp.Runtime, ChatDevices } fails { hexnpu_cdsp.NpuError } {
     rt.last_activity_ms = now_ms
     let target_path = if rt.no_model_switch {
         rt.asr_gguf_path.clone()
     } else {
         server_resolve_asr_model(req_model, rt.asr_gguf_path, rt.cohere)
     }
-    if rt.active_asr.len() > 0u64 {
-        let same_model = rt.active_asr.view_linear()[0].gguf_path == target_path
+    if dev.active_asr.len() > 0u64 {
+        let same_model = dev.active_asr.view_linear()[0].gguf_path == target_path
         if same_model { return }
-        if try { rt.active_asr.pop_linear()? } is .Ok(old_asr) {
-            hexnpu_cdsp.active_asr_close(rt.slot, move old_asr)
+        if try { dev.active_asr.pop_linear()? } is .Ok(old_asr) {
+            rt.asr_active = false
+            ChatDevices.close_asr(dev.slots[0], move old_asr)
         }
     }
 
     // Strict 1-CDSP-session mutual exclusion: tear down resident LLM engine BEFORE opening ASR!
-    if release_chat_engine(mut rt) {
+    if release_chat_engine(mut rt, mut dev) {
         server_log("[hexnpu-server] Released chat engine before opening ASR CDSP session\n")
     }
 
     clear_all_kv_state(mut rt)
-    let asr_eng = hexnpu_cdsp.active_asr_open_policy(rt.slot, target_path, rt.compile_opts.kv_fmt, rt.asr_policy)?
+    let asr_eng = ChatDevices.open_asr(dev.slots[0], target_path, rt.compile_opts.kv_fmt, rt.asr_policy)?
     rt.asr_gguf_path = target_path
-    rt.active_asr.push_linear(move asr_eng)
-    refresh_state(rt)
+    rt.asr_active = true
+    dev.active_asr.push_linear(move asr_eng)
     if rt.idle_releases > 0u64 {
         rt.idle_resumes += 1u64
         server_log("[hexnpu-server] Resumed ASR CDSP session from idle (resume #${rt.idle_resumes})\n")
     }
-}
-
-priv fn drop_server_runtime_shared(move s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>) needs { hexnpu_cdsp.Runtime, ChatDevices } {
-    std.sync.Shared.release_mutex_with(move s) { move rt => server_runtime_close(move rt) }
 }
 
 priv fn ends_with_gguf_ci(s: str) -> bool {
@@ -278,6 +292,10 @@ priv fn model_display_name(gguf_path: str) -> str {
     let parts = gguf_path.replace("\\", "/").split("/")
     let base = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { gguf_path.clone() }
     if ends_with_gguf_ci(base) { base[0..base.len() - 5u64].clone() } else { base }
+}
+
+priv fn matches_chat(rt: UnitCommon, model: str) -> bool {
+    rt.has_llm && (matches_active_model(model, rt.model_name) || matches_active_model(model, model_display_name(rt.gguf_path)))
 }
 
 priv fn matches_active_model(requested: str, active: str) -> bool {
@@ -333,8 +351,18 @@ pub fn resolve_selectable_model_in_dirs(model_dirs: [str], req_name: str) -> Opt
     .None
 }
 
+priv fn rollback_chat(mut rt: UnitCommon, mut dev: UnitDevice, unloaded: bool, now_ms: u64, message: str)
+    -> str needs { std.sys.Fs, std.sys.Stdio, hexnpu_cdsp.Runtime, ChatDevices } {
+    if unloaded {
+        server_ensure_active(mut rt, mut dev, now_ms) catch {
+            old => return "$message Previous model could not resume. ${chat_open_message(old)}"
+        }
+    }
+    message.clone()
+}
+
 priv fn server_switch_model(
-    mut rt: ServerRuntime,
+    mut rt: UnitCommon, mut dev: UnitDevice,
     file_name: str,
     now_ms: u64,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio, hexnpu_cdsp.Runtime, ChatDevices } {
@@ -348,27 +376,27 @@ priv fn server_switch_model(
         .Err(_) => return .Err("Failed to read GGUF tokenizer")
     }
     // Validate the new tokenizer first. Never overlap model weights or CDSP permits.
-    if try { rt.active_asr.pop_linear()? } is .Ok(old_asr) {
-        hexnpu_cdsp.active_asr_close(rt.slot, move old_asr)
+    if try { dev.active_asr.pop_linear()? } is .Ok(old_asr) {
+        rt.asr_active = false
+        ChatDevices.close_asr(dev.slots[0], move old_asr)
     }
-    let _ = release_chat_engine(mut rt)
+    let unloaded = release_chat_engine(mut rt, mut dev)
     clear_all_kv_state(mut rt)
-    let (new_eng, chosen_opts) = open_chat_engine(rt, full_path, new_tok.arch, true) catch {
-        e => {
-            // The previous tokenizer, path and policy still belong to the old model.
-            if rt.has_llm {
-                server_ensure_active(mut rt, now_ms) catch {
-                    old => return .Err("${chat_open_message(e)} Previous model could not resume. ${chat_open_message(old)}")
-                }
-            }
-            return .Err(chat_open_message(e))
-        }
+    let (new_eng, chosen_opts) = open_chat_engine(rt, dev.slots, full_path, new_tok.arch, true, rt.requested) catch {
+        e => return .Err(rollback_chat(mut rt, mut dev, unloaded, now_ms, chat_open_message(e)))
     }
+    install_replacement(mut rt, mut dev, move new_eng, chosen_opts, move new_tok, full_path, now_ms)
+}
+
+priv fn install_replacement(
+    mut rt: UnitCommon, mut dev: UnitDevice, move new_eng: ChatEngine, chosen_opts: hexnpu_cdsp.CompileOptions,
+    move new_tok: hexnpu_tok.BpeTokenizer, full_path: str, now_ms: u64,
+) -> Result<str, str> needs { std.sys.Stdio, hexnpu_cdsp.Runtime, ChatDevices } {
     if full_path != rt.gguf_path {
         rt.eagle3_path = ""
         if rt.spec_mode == .Eagle3 { rt.spec_mode = .None }
     }
-    install_chat_engine(mut rt, move new_eng, chosen_opts) catch { e => return .Err(chat_open_message(e)) }
+    install_chat_engine(mut rt, mut dev, move new_eng, chosen_opts) catch { e => return .Err(chat_open_message(e)) }
     let new_gv = hexnpu_tok.grammar_vocab_from_tokenizer(new_tok)
     while try { rt.gv_list.pop_linear()? } is .Ok(old_gv) {
         hexnpu_tok.grammar_vocab_close(move old_gv)
@@ -377,9 +405,8 @@ priv fn server_switch_model(
     rt.tok = new_tok
     rt.has_llm = true
     if !rt.aliased { rt.model_name = model_display_name(full_path) }
-    rt.gguf_path = full_path
+    rt.gguf_path = full_path.clone()
     rt.last_activity_ms = now_ms
-    refresh_state(rt)
     server_log("[hexnpu-server] Switched active model -> ${rt.model_name} (ctx=${chosen_opts.ctx_len})\n")
     .Ok(rt.model_name.clone())
 }
@@ -399,59 +426,6 @@ pub fn should_release_idle_cdsp(
     idle_timeout_ms: u64,
 ) -> bool {
     state == CdspIdleState.IdleActive && now_ms >= last_activity_ms && (now_ms - last_activity_ms) >= idle_timeout_ms
-}
-
-priv fn drop_ticker_state(
-    move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
-    move wake_h: http.ServerHandle,
-) needs { hexnpu_cdsp.Runtime, ChatDevices } {
-    wake_h.release()
-    drop_server_runtime_shared(move rt_s)
-}
-
-// Continuous-Batching Wave + 6-Second Idle CDSP Release Ticker (`http.Ticker`)!
-pub layer IdleReleaseTicker(
-    move rt_s: std.sync.Shared<std.sync.Mutex<ServerRuntime>>,
-    move wake_h: http.ServerHandle,
-): http.Ticker needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, hexnpu_cdsp.Runtime, ChatDevices } {
-    defer drop_ticker_state(move rt_s, move wake_h)
-    fn on_tick(now_ms: u64) -> http.TickAction {
-        let (woke_batch, released) = std.sync.Shared.with_mutex(rt_s) { mut rt =>
-            if rt.max_cc > 1u16 && rt.active_flight.len() > 0u64 {
-                let did_step = dispatch_ready_wave(mut rt, std.sys.Clock.now())
-                return (did_step, false)
-            }
-            let has_active = cdsp_active(rt)
-            let st = if !has_active {
-                CdspIdleState.Inactive
-            } else if rt.active_flight.len() > 0u64 {
-                CdspIdleState.BusyInFlight
-            } else {
-                CdspIdleState.IdleActive
-            }
-            if should_release_idle_cdsp(st, rt.last_activity_ms, now_ms, rt.idle_timeout_ms) {
-                let did_rel = release_chat_engine(mut rt)
-                if try { rt.active_asr.pop_linear()? } is .Ok(aeng) {
-                    hexnpu_cdsp.active_asr_close(rt.slot, move aeng)
-                    did_rel = true
-                }
-                if did_rel {
-                    clear_all_kv_state(mut rt)
-                    rt.idle_releases += 1u64
-                    refresh_state(rt)
-                    return (false, true)
-                }
-            }
-            (false, false)
-        }
-        if woke_batch {
-            wake_h.wake()
-        }
-        if released {
-            server_log("[hexnpu-server] Idle timeout, released Hexagon CDSP & ActiveCdspSlot (0 W idle)\n")
-        }
-        http.TickAction.Continue
-    }
 }
 
 priv fn empty_bpe_tokenizer() -> hexnpu_tok.BpeTokenizer {
@@ -478,7 +452,7 @@ priv fn prepare_runtime(
     gguf_path: str, asr_gguf_path: str, asr_policy: hexnpu_ir.QuantPolicy, compile_opts: hexnpu_cdsp.CompileOptions,
     idle_ms: u64, spec_mode: hexnpu_ir.SpecMode, spec_k: u64, max_cc_req: u16, prefix_cache: bool,
     alias: str = "", no_model_switch: bool = false, requested: TargetBackend = .Npu, eagle3_path: str = "",
-) -> ServerRuntime needs { std.sys.Clock, std.sys.Env, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
+) -> UnitCommon needs { std.sys.Clock, std.sys.Env, std.sys.Fs, hexnpu_cdsp.Runtime } fails { hexnpu_cdsp.NpuError } {
     let eff_cc = if max_cc_req == 0u16 { 1u16 } else if max_cc_req > 16u16 { 16u16 } else { max_cc_req }
     let sched = match try { BatchScheduler.new(eff_cc)? } {
         .Ok(s) => s
@@ -513,7 +487,7 @@ priv fn prepare_runtime(
     if !no_model_switch && has_llm && !dir.is_empty() && !model_dirs.contains(dir) {
         model_dirs.push(dir)
     }
-    ServerRuntime {
+    UnitCommon {
         cohere: cohere_paths(),
         has_llm: has_llm,
         gguf_path: if has_llm { gguf_path.clone() } else { "" },
@@ -524,7 +498,7 @@ priv fn prepare_runtime(
         model_name: if alias.is_empty() { model_name } else { alias.clone() },
         aliased: !alias.is_empty(),
         no_model_switch,
-        requested, backend: .Npu, configured: compile_opts,
+        requested, backend: if requested == .Gpu { .Gpu } else { .Npu }, configured: compile_opts,
         max_cc: eff_cc,
         slot_cap: compute_slot_cap(compile_opts.ctx_len, eff_cc),
         scheduler: sched,
@@ -538,9 +512,8 @@ priv fn prepare_runtime(
         spec_k: spec_k,
         tok: tok,
         gv_list: gv_list,
-        slot: hexnpu_cdsp.cdsp_slot_new(),
-        active_eng: Vec.new_linear(),
-        active_asr: Vec.new_linear(),
+        thermal: Shared.new_mutex(hexnpu_ir.SocThermalState {}),
+        monitor: hexnpu_cdsp.thermal_monitor_init(4),
         active_flight: Vec.with_capacity(eff_cc.to_u64()),
         wave_flights: Vec.with_capacity(eff_cc.to_u64()),
         last_activity_ms: now_ms,
@@ -551,6 +524,5 @@ priv fn prepare_runtime(
         active_kv_tokens: Vec.new(),
         prefix_hits: 0u64,
         reused_tokens: 0u64,
-        next_flight_id: 0u64,
     }
 }

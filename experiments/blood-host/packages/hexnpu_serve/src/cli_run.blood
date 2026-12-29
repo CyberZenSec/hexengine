@@ -339,8 +339,9 @@ priv fn run_serve(
         .Ok(value) => value
         .Err(msg) => return cli_error(msg)
     }
-    let primary = if !opts.explicit_model && !a.asr_model.is_empty() { "" } else { opts.model.clone() }
+    let primary = if !opts.explicit_model && (!a.asr_model.is_empty() || !a.gpu_model.is_empty()) { "" } else { opts.model.clone() }
     let options = HttpOptions {
+        gpu_model: a.gpu_model.clone(), gpu_ctx: a.gpu_ctx ?? compile.ctx_len,
         eagle3_path: opts.spec.eagle3_path.clone(),
         host: opts.host, api_key, alias: a.alias.clone(), no_model_switch: a.no_model_switch, backend: opts.backend,
     }
@@ -351,6 +352,7 @@ priv fn run_serve(
         )?
     } catch {
         HttpStartError.Signals => return cli_error("Cannot register HTTP shutdown signals")
+        HttpStartError.Preflight => return cli_error("Check the requested NPU and GPU models, contexts and available RAM")
         HttpStartError.Bind => return cli_error("Cannot bind HTTP server to ${opts.host.text()}:${opts.port}")
         ChatOpenError { backend, cause } => return backend_error(cause, backend == .Gpu)
         e => return backend_error(e, false)
@@ -485,8 +487,10 @@ priv fn run_decide_cli(opts: DecideArgs) -> u8
         opts.run.idle_ms, .None, 0, 1, true, "", true, opts.run.backend) catch {
         e => return cli_error("Cannot load model ($e)", opts.json, "model_load_error", "Check the GGUF file and tokenizer")
     }
-    defer server_runtime_close(move rt)
-    let batch = execute_decisions(mut rt, opts.request, "", 1) catch {
+    defer close_common(move rt)
+    let dev = unit_device(opts.run.backend != .Gpu)
+    defer close_device(move dev)
+    let batch = execute_decisions(mut rt, mut dev, opts.request, "", 1) catch {
         DecisionFailure.Invalid(msg) => return cli_error(msg, opts.json, "invalid_request_error")
         DecisionFailure.Backend(code, msg) => return cli_error(msg, opts.json, code, "Check the backend with hexnpu doctor")
         DecisionFailure.Busy => return cli_error("A generation is active", opts.json, "npu_busy")

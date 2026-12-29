@@ -33,6 +33,8 @@ priv struct RunArgs {
     @cli.Command(last_wins: true, default: "") lang: str,
     @cli.Command(last_wins: true, default: "verbatim") style: str,
     @cli.Command(last_wins: true, default: "") asr_model: str,
+    @cli.Command(last_wins: true, default: "") gpu_model: str,
+    @cli.Command(last_wins: true) gpu_ctx: Option<u32>,
     @cli.Command(last_wins: true, default: "auto") recipe: str,
     @cli.Command(last_wins: true) quant_policy: Option<str>,
     @cli.Command(last_wins: true, default: "") safetensors: str,
@@ -59,7 +61,10 @@ priv struct RunArgs {
 @derive(cli.Command)
 @cli.Command(name: "hexnpu doctor")
 priv struct DoctorArgs {
-    @cli.Command(positional: true) model: Option<str>,
+    gpu_model: Option<str>,
+    gpu_ctx: Option<u32>,
+    @cli.Command(alias: "asr-model", conflicts: "path") model: Option<str>,
+    @cli.Command(positional: true) path: Option<str>,
     json: bool,
     @cli.Command(default: "1024") ctx: u32,
 }
@@ -244,7 +249,7 @@ priv fn normalize_run(args: [str]) -> Result<Vec<str>, str> {
         }
         let end = key.find("=") ?? key.len()
         let name: view str = key[..end]
-        if name is "--model" | "--host" | "--api-key-file" | "--alias" {
+        if name is "--model" | "--gpu-model" | "--gpu-ctx" | "--host" | "--api-key-file" | "--alias" {
             let missing = if end < key.len() { end + 1 == key.len() } else {
                 i == args.len() || args[i].is_empty() || args[i].starts_with("--")
             }
@@ -353,6 +358,7 @@ priv fn spec_options(a: RunArgs, print_text: bool) -> hexnpu_cdsp.SpecRunConfig 
 }
 
 priv fn model_args(mut a: RunArgs) -> (str, bool) needs { std.sys.Fs, std.sys.Env } {
+    if !a.gpu_model.is_empty() { a.gpu_model = resolve_cli_model_path(a.gpu_model) }
     if !a.asr_model.is_empty() { a.asr_model = resolve_cli_model_path(a.asr_model) }
     if !a.model.is_empty() { return (resolve_cli_model_path(a.model), true) }
     let target = resolve_model_shortcut("gguf-1b")
@@ -388,10 +394,20 @@ priv fn parse_host(host: str) -> Result<std.sys.Ipv4Addr, str> {
     })
 }
 
+priv fn validate_gpu_ctx(ctx: Option<u32>, has_model: bool) -> Result<(), str> {
+    if ctx is .Some(n) {
+        if !has_model { return .Err("--gpu-ctx requires --gpu-model") }
+        if n < 256 || n > 524288 { return .Err("--gpu-ctx must be in 256..524288") }
+    }
+    .Ok(())
+}
+
 priv fn parse_run(args: [str]) -> Result<RunOptions, str> needs { std.sys.Fs, std.sys.Env } {
     let words = normalize_run(args)?
     let a = cli.parse<RunArgs>(words) catch { e => return .Err(e.message) }
     let host = parse_host(a.host)?
+    if !a.serve && (!a.gpu_model.is_empty() || a.gpu_ctx.is_some()) { return .Err("Use --gpu-model with serve or doctor") }
+    validate_gpu_ctx(a.gpu_ctx, !a.gpu_model.is_empty())?
     if !args.is_empty() && args[0] == "transcribe" {
         let usage = "Usage: hexnpu transcribe [model] <wav> [--asr-model model] [--lang code]"
         let paths = std.mem.take(mut a.models)
@@ -563,6 +579,10 @@ priv fn parse_words(args: Vec<str>) -> Result<Command, str> needs { std.sys.Fs, 
         "help" | "--help" | "-h" => .Ok(.Help)
         "doctor" => {
             let doctor = cli.parse<DoctorArgs>(args.slice(1, args.len())) catch { e => return .Err(e.message) }
+            if doctor.model is .Some(path) && (path.is_empty() || path.starts_with("--")) { return .Err("Expected a model path") }
+            if doctor.model.is_none() { doctor.model = doctor.path.take() }
+            if doctor.gpu_model is .Some(path) && (path.is_empty() || path.starts_with("--")) { return .Err("--gpu-model requires a path") }
+            validate_gpu_ctx(doctor.gpu_ctx, doctor.gpu_model.is_some())?
             if doctor.ctx == 0 { return .Err("--ctx requires a positive token count") }
             .Ok(.Doctor(doctor))
         }
@@ -611,10 +631,11 @@ priv fn parse_words(args: Vec<str>) -> Result<Command, str> needs { std.sys.Fs, 
 priv const HELP: str = """
     Usage: hexnpu <command> [options]
 
-      doctor [model.gguf] [--json] [--ctx N]
+      doctor [model.gguf | --model path] [--gpu-model path] [--gpu-ctx N] [--json] [--ctx N]
       status [--json] [--state-file PATH]
       run <model> [prompt] [--n N] [--backend auto|npu|gpu]
       serve [model | --model path] [--host 127.0.0.1] [--port 8089] [--backend auto|npu|gpu]
+            [--asr-model path] [--gpu-model path] [--gpu-ctx N]
             [--cc N] (NPU batching, GPU serves one request at a time)
             [--api-key-file path] [--alias id] [--no-model-switch] [--prefix-cache|--no-prefix-cache]
       transcribe <wav> [--asr-model model] [--lang code]

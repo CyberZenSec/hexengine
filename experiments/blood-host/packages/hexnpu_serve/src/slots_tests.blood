@@ -1,0 +1,409 @@
+namespace hexnpu_serve
+
+priv fn single_fixture(root: str, backend: TargetBackend, ctx: u32 = 1024, cc: u16 = 1)
+    -> ServerSlots needs { std.sys.Env, RequestRuntime }
+    fails { std.sys.IoError, hexnpu_cdsp.NpuError, ChatOpenError, HttpStartError } {
+    let path = std.path.join(root, "first.gguf")
+    std.sys.Fs.write(path, gpu_fixture())?
+    let .Ok(opts) = parse_run(["serve", "--ctx", "$ctx", "--cc", "$cc"]) else { fail HttpStartError.Preflight }
+    let .Ok(compile) = compile_options(opts) else { fail HttpStartError.Preflight }
+    let slots = boot_slots(path, "", asr_policy(opts, compile), compile,
+        6000, .None, 0, cc, true, HttpOptions { backend })?
+    slots.cfg.state_file = publish_state(std.path.join(root, "state.json"), server_record(slots, "127.0.0.1", 8080, 42, 1))
+    slots
+}
+
+priv fn dual_fixture(root: str, llm: bool = true, asr: bool = false, cc: u16 = 1)
+    -> ServerSlots needs { std.sys.Env, RequestRuntime }
+    fails { std.sys.IoError, hexnpu_cdsp.NpuError, ChatOpenError, HttpStartError } {
+    let n = std.path.join(root, "first.gguf")
+    let g = std.path.join(root, "second.gguf")
+    let a = std.path.join(root, "speech.gguf")
+    let data = gpu_fixture()
+    for p in [n.clone(), g.clone(), std.path.join(root, "third.gguf"), std.path.join(root, "broken.gguf")] {
+        std.sys.Fs.write(p, data)?
+    }
+    if asr { std.sys.Fs.write(a, hub_gguf("cohere_v2", 16, 1))? }
+    let .Ok(opts) = parse_run(["serve", "--cc", "$cc"]) else { fail HttpStartError.Preflight }
+    let .Ok(compile) = compile_options(opts) else { fail HttpStartError.Preflight }
+    let slots = boot_slots(if llm { n } else { "" }, if asr { a } else { "" }, asr_policy(opts, compile), compile,
+        6000, .None, 0, cc, true, HttpOptions { gpu_model: g, gpu_ctx: 4096 })?
+    let record = server_record(slots, "127.0.0.1", 8080, 42, 1)
+    slots.cfg.state_file = publish_state(std.path.join(root, "state.json"), record)
+    slots
+}
+
+priv fn mock_request(unit: str, stream: bool) -> http.Request fails { http.TestReqError, std.Malformed } {
+    let body = "{\"messages\":[{\"content\":\"x\"}],\"backend\":\"$unit\",\"max_tokens\":2,\"stream\":$stream}"
+    mock_post("/v1/chat/completions", body)?
+}
+
+priv fn mock_post(path: str, body: str) -> http.Request fails { http.TestReqError, std.Malformed } {
+    let req = http.TestReq.post(path).body_json(body)
+    let rx = std.bytes.Bytes.from_vec(req.to_http1_bytes()?)
+    let at = 0u64
+    let .Whole(wire) = http.next_request(rx, mut at, 8192) else { fail std.Malformed { at: 0 } }
+    http.Request.from_wire(wire, move rx)
+}
+
+priv fn mock_audio(api: http.TestServer) -> http.TestRes needs { http.Exchange } {
+    api.call(http.TestReq.post("/v1/audio/transcriptions").header("content-type", "audio/wav")
+        .header("x-hexengine-backend", "gpu").body_text("RIFF....WAVE"))
+}
+
+test "dual residency exposes both models, routes requests and switches only the selected unit" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("dual_models_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { mock_npu: true })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            let slots = dual_fixture(dir.path())?
+            defer server_slots_close(move slots)
+            provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
+                let api = http.TestServer.new()?
+                let h = std.json.decode_bytes<HealthReply>(api.get("/health").body)?
+                assert h.cdsp_active && h.npu_active && h.gpu_active && h.units.len() == 2
+                assert h.model == "first" && h.npu_model == "first" && h.gpu_model == "second"
+                let models = std.json.decode_bytes<HubModelList>(api.get("/v1/models").body)?
+                assert models.data.any { m => m.id == "first" && m.active && m.backend_hint == "npu" }
+                assert models.data.any { m => m.id == "second" && m.active && m.backend_hint == "gpu" }
+                let state = std.path.join(dir.path(), "state.json")
+                let r = read_state(state)?
+                assert r.npu_model == "first" && r.gpu_model == "second" && r.gpu_ctx == 4096 && r.units == ["npu", "gpu"]
+                std.sys.Fs.write(std.path.join(dir.path(), "added.gguf"), gpu_fixture())?
+                let embed = http.TestReq.post("/v1/embeddings").body_json(r#"{"model":"added","input":"x"}"#)
+                assert api.call(embed).status == 200
+                let chat = "/v1/chat/completions"
+                assert gpu_chat(api, chat, "").body_text()?.contains("first")
+                assert gpu_chat(api, chat, r#","model":"SECOND.GGUF""#).body_text()?.contains("second")
+                assert gpu_chat(api, chat, r#","backend":"gpu""#).body_text()?.contains("second")
+                assert gpu_chat(api, chat, r#","backend":"bad""#).status == 400
+                assert gpu_chat(api, chat, r#","backend":2"#).status == 400
+                let body = r#"{"messages":[{"content":"x"}],"backend":"npu","max_tokens":2}"#
+                let forced = api.call(http.TestReq.post(chat).header("x-hexengine-backend", "gpu").body_json(body))
+                assert forced.status == 200 && forced.body_text()?.contains("second")
+                let load = "/v1/models/load"
+                assert api.call(http.TestReq.post(load).body_json(r#"{"model":"second.gguf"}"#)).status == 200
+                assert Shared.with_mutex(trace) { t => t.npu_opens == 1 && t.opens == 1 && t.closes == 0 && t.npu_closes == 0 }
+                assert gpu_chat(api, chat, r#","model":"third""#).body_text()?.contains("third")
+                assert read_state(state)?.npu_model == "third"
+                assert Shared.with_mutex(trace) { t => t.npu_opens == 2 && t.opens == 1 && t.closes == 0 && t.npu_closes == 1 }
+                let reload = http.TestReq.post(load).body_json(r#"{"model":"first","backend":"gpu"}"#)
+                assert api.call(reload).status == 200
+                assert read_state(state)?.gpu_model == "first" && read_state(state)?.npu_model == "third"
+                assert Shared.with_mutex(trace) { t => t.opens == 2 && t.closes == 1 && t.npu_opens == 2 }
+                assert api.call(http.TestReq.post(load).body_json(r#"{"model":"broken","backend":"npu"}"#)).status == 400
+                assert gpu_chat(api, chat, "").body_text()?.contains("third")
+                assert Shared.with_mutex(trace) { t => t.opens == 2 && t.closes == 1 && t.npu_opens == 3 && t.npu_closes == 2 }
+            }
+        }
+        assert Shared.with_mutex(trace) { t => t.npu_opens == t.npu_closes && t.opens == t.closes }
+    }
+}
+
+test "CDSP idle release and ASR handoff leave a live GPU flight resident" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("dual_idle_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { mock_npu: true })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            let slots = dual_fixture(dir.path(), true, true, 2)?
+            defer server_slots_close(move slots)
+            assert tick_interval(unit_info(slots, .Npu)) == 4
+            let (server, h) = http.BoundServer.bind(http.ServerConfig {})?
+            defer server.close()
+            defer h.release()
+            provide { HexEngineHttpExchange(slots, "", .None, .None, .None), IdleReleaseTicker(slots, h, .None) } {
+                let api = http.TestServer.new()?
+                let meta = http.RequestMeta { request_id: 18, route_id: 3, conn_id: http.ConnId { slot: 7, gen: 1 } }
+                let req = mock_request("gpu", true)?
+                let .Pull { flight, .. } = handle_request(slots, "", meta, req) else { assert false; return }
+                assert flight_unit(flight.raw()) == .Gpu
+                let out = std.bytes.Bytes.new()
+                assert http.Exchange.pull(meta, flight, mut out) == .More
+                std.sys.Clock.Test.advance(std.time.millis(6000))
+                let _ = http.Ticker.on_tick(6000)
+                let after = std.json.decode_bytes<HealthReply>(api.get("/health").body)?
+                assert !after.cdsp_active && !after.npu_active && after.idle_releases == 1
+                assert after.gpu_active && after.gpu_flights == 1 && after.active_flights == 1
+                let asleep = std.json.decode_bytes<HubModelList>(api.get("/v1/models").body)?
+                assert asleep.data.any { m => m.id == "first" && m.active && m.backend_hint == "npu" }
+                assert api.call(http.TestReq.post("/v1/embeddings").body_json(r#"{"input":"x"}"#)).status == 200
+                assert !health_reply(slots).cdsp_active
+                assert Shared.with_mutex(trace) { t => t.opens == 1 && t.closes == 0 && t.npu_closes == 1 }
+                assert gpu_chat(api, "/v1/chat/completions", "").status == 200
+                assert mock_audio(api).status == 200
+                let asr = health_reply(slots)
+                assert asr.asr_model == "speech" && asr.cdsp_active && asr.gpu_flights == 1
+                let speech = std.json.decode_bytes<HubModelList>(api.get("/v1/models").body)?
+                assert speech.data.any { m => m.id == "first" && !m.active }
+                assert read_state(std.path.join(dir.path(), "state.json"))?.units == ["asr-npu", "gpu"]
+                assert gpu_chat(api, "/v1/chat/completions", "").status == 200
+                assert Shared.with_mutex(trace) { t => t.opens == 1 && t.closes == 0 && t.asr_opens == 1 && t.asr_closes == 1 && t.npu_opens == 3 }
+                assert http.Exchange.pull(meta, flight, mut out) == .Done && out.to_str()?.contains("[DONE]")
+                assert health_reply(slots).gpu_flights == 0
+            }
+        }
+        assert Shared.with_mutex(trace) { t => t.opens == t.closes && t.npu_opens == t.npu_closes && t.asr_opens == t.asr_closes }
+    }
+}
+
+test "speech plus GPU starts both and rejects explicit unavailable chat units" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("speech_gpu_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { mock_npu: true })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            let slots = dual_fixture(dir.path(), false, true)?
+            defer server_slots_close(move slots)
+            assert tick_interval(unit_info(slots, .Npu)) == 1000
+            provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
+                let api = http.TestServer.new()?
+                let h = health_reply(slots)
+                assert h.cdsp_active && h.gpu_active && h.npu_model == "" && h.asr_model == "speech" && h.backend == "gpu"
+                assert gpu_chat(api, "/v1/chat/completions", "").body_text()?.contains("second")
+                assert gpu_chat(api, "/v1/chat/completions", r#","backend":"npu""#).status == 503
+                assert mock_audio(api).status == 200
+                let models = std.json.decode_bytes<HubModelList>(api.get("/v1/models").body)?
+                assert models.data.any { m => m.id == "speech" && m.active && m.backend_hint == "asr-npu" }
+                assert models.data.any { m => m.id == "second" && m.active && m.backend_hint == "gpu" }
+                assert Shared.with_mutex(trace) { t => t.opens == 1 && t.closes == 0 && t.asr_opens == 1 && t.transcriptions == 1 }
+            }
+        }
+    }
+}
+
+test "decision aliases and load requests honor backend headers and JSON" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("dual_decision_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { mock_npu: true, tokens: Vec.filled(512, 2) })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            let slots = dual_fixture(dir.path())?
+            defer server_slots_close(move slots)
+            for unit in [TargetBackend.Npu, .Gpu] {
+                let .Some((rt, dev)) = take_unit(slots, unit) else { assert false; return }
+                rt.tok = decision_test_tokenizer()
+                restore_unit(slots, unit, move rt, move dev)
+            }
+            provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
+                let api = http.TestServer.new()?
+                let json = DECISION_PAIR.replace(r#""state":"#, r#""backend":"gpu","state":"#)
+                for path in ["/v1/decisions", "/v1/systemone"] {
+                    let req = http.TestReq.post(path).body_json(json)
+                    let gpu = std.json.decode_bytes<DecisionBatch>(api.call(req).body)?
+                    assert gpu.model == "second" && gpu.backend == "gpu"
+                    let npu = std.json.decode_bytes<DecisionBatch>(api.call(req.clone().header("x-hexengine-backend", "npu")).body)?
+                    assert npu.model == "first" && npu.backend == "npu"
+                    assert api.call(req.header("x-hexengine-backend", "cpu")).status == 400
+                }
+                let load = http.TestReq.post("/v1/models/load").body_json(r#"{"model":"third"}"#)
+                assert api.call(load.clone().header("x-hexengine-backend", "bad")).status == 400
+                assert api.call(load.header("x-hexengine-backend", "gpu")).status == 200
+                let h = health_reply(slots)
+                assert h.gpu_model == "third" && h.npu_model == "first"
+                assert Shared.with_mutex(trace) { t => t.npu_opens == 1 && t.npu_closes == 0 && t.opens == 2 }
+            }
+        }
+    }
+}
+
+test "invalid dual preflight and partial boot leave no live permit or GPU" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("dual_failure_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { mock_npu: true })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            let n = std.path.join(dir.path(), "first.gguf")
+            let g = std.path.join(dir.path(), "broken.gguf")
+            let .Ok(opts) = parse_run(["serve"]) else { assert false; return }
+            let .Ok(c) = compile_options(opts) else { assert false; return }
+            std.sys.Fs.write(n, gpu_fixture())?
+            for invalid in [true, false] {
+                std.sys.Fs.write(g, if invalid { hub_gguf("lfm3", 16, 1) } else { gpu_fixture() })?
+                let rejected = try {
+                    let slots = boot_slots(n, "", asr_policy(opts, c), c, 6000, .None, 0, 1, true, HttpOptions { gpu_model: g.clone() })?
+                    server_slots_close(move slots)
+                    false
+                } catch {
+                    HttpStartError.Preflight => invalid
+                    ChatOpenError { backend, .. } => !invalid && backend == .Gpu
+                    e => fail e
+                }
+                assert rejected
+                assert Shared.with_mutex(trace) { t => t.npu_opens == t.npu_closes && t.opens == 0 && t.npu == (if invalid { 0 } else { 1 }) }
+                let guard = hexnpu_cdsp.process_cdsp_acquire()?
+                hexnpu_cdsp.process_cdsp_release(move guard)
+            }
+        }
+    }
+}
+
+test "unmatched chat routing prioritizes the block contract, then size and context" {
+    for arch in ["lfm2", "lfm3"] {
+        assert classify_unit(.Gpu, arch, HUB_NPU_LIMIT + 1, 16384) == .Npu
+    }
+    assert classify_unit(.Npu, "llama", HUB_NPU_LIMIT, 8192) == .Npu
+    assert classify_unit(.Npu, "llama", HUB_NPU_LIMIT + 1, 8192) == .Gpu
+    assert classify_unit(.Npu, "llama", 1, 8193) == .Gpu
+    assert classify_unit(.Gpu, "llama", 1, 1024) == .Gpu
+}
+
+test "single auto switches GPU to NPU and back with one resident model and a new default" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("auto_switch_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { single_chat: true })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            let slots = single_fixture(dir.path(), .Auto, 1024, 4)?
+            defer server_slots_close(move slots)
+            let state = std.path.join(dir.path(), "state.json")
+            assert read_state(state)?.units == ["gpu"]
+            std.sys.Fs.write(std.path.join(dir.path(), "second.gguf"), gpu_fixture())?
+            provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
+                let api = http.TestServer.new()?
+                let chat = "/v1/chat/completions"
+                let load = "/v1/models/load"
+                Shared.with_mutex(trace) { mut t => t.mock_npu = true }
+                assert api.call(http.TestReq.post(load).body_json(r#"{"model":"second"}"#)).status == 200
+                let n = std.json.decode_bytes<HealthReply>(api.get("/health").body)?
+                assert n.model == "second" && n.npu_model == "second" && n.backend == "npu" && n.max_cc == 4
+                assert n.npu_active && n.cdsp_active && !n.gpu_active && n.gpu_model.is_empty()
+                let record = read_state(state)?
+                assert record.model == n.model && record.backend == n.backend && record.units == ["npu"]
+                assert record.npu_model == "second" && record.gpu_model.is_empty() && record.gpu_ctx == 0
+                let reply = gpu_chat(api, chat, r#","model":"""#)
+                assert reply.status == 200 && reply.body_text()?.contains("second")
+                assert Shared.with_mutex(trace) { t =>
+                    t.opens == 1 && t.closes == 1 && t.steps == 0 && t.npu_opens == 1 && t.npu_steps == 2
+                }
+                Shared.with_mutex(trace) { mut t => t.mock_npu = false }
+                assert gpu_chat(api, chat, r#","model":"first""#).status == 200
+                let g = std.json.decode_bytes<HealthReply>(api.get("/health").body)?
+                assert g.backend == "gpu" && g.model == "first" && g.gpu_active && g.gpu_model == "first"
+                assert !g.npu_active && !g.cdsp_active && g.npu_model.is_empty()
+                let back = read_state(state)?
+                assert back.model == g.model && back.backend == g.backend && back.units == ["gpu"] && back.npu_model.is_empty()
+                assert gpu_chat(api, chat, "").body_text()?.contains("first")
+            }
+        }
+        assert Shared.with_mutex(trace) { t => t.opens == 2 && t.closes == 2 && t.npu_opens == 1 && t.npu_closes == 1 }
+    }
+}
+
+test "a failed auto replacement leaves an already sleeping NPU asleep" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("auto_asleep_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { mock_npu: true })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            let slots = single_fixture(dir.path(), .Auto)?
+            defer server_slots_close(move slots)
+            std.sys.Fs.write(std.path.join(dir.path(), "broken.gguf"), gpu_fixture())?
+            let none: Option<std.sync.Sink<StepJob>> = .None
+            defer release_step_tx(move none)
+            assert !idle_tick(slots, 6000, none)
+            let path = std.path.join(dir.path(), "state.json")
+            let sleeping = read_state(path)?
+            assert sleeping.model == "first" && sleeping.units.is_empty()
+            provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
+                let api = http.TestServer.new()?
+                assert api.call(http.TestReq.post("/v1/models/load").body_json(r#"{"model":"broken"}"#)).status == 400
+                let h = health_reply(slots)
+                assert !h.cdsp_active && h.idle_resumes == 0 && h.model == "first" && read_state(path)? == sleeping
+                assert Shared.with_mutex(trace) { t => t.npu == 2 && t.npu_opens == 1 && t.npu_closes == 1 && t.opens == 0 }
+                assert gpu_chat(api, "/v1/chat/completions", "").status == 200
+                assert health_reply(slots).idle_resumes == 1
+            }
+        }
+        assert Shared.with_mutex(trace) { t => t.npu_opens == 2 && t.npu_closes == 2 }
+    }
+}
+
+test "explicit NPU keeps a long-context model switch on CDSP" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("pinned_npu_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { mock_npu: true })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            let slots = single_fixture(dir.path(), .Npu, 16384)?
+            defer server_slots_close(move slots)
+            std.sys.Fs.write(std.path.join(dir.path(), "second.gguf"), gpu_fixture())?
+            provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
+                let api = http.TestServer.new()?
+                assert unit_info(slots, .Npu).ctx == 16384
+                assert api.call(http.TestReq.post("/v1/models/load").body_json(r#"{"model":"second"}"#)).status == 200
+                let h = health_reply(slots)
+                assert h.backend == "npu" && h.npu_model == "second" && !h.gpu_active
+            }
+        }
+        assert Shared.with_mutex(trace) { t => t.npu_opens == 2 && t.npu_closes == 2 && t.opens == 0 }
+    }
+}
+
+test "explicit GPU rejects NPU-only switches without opening CDSP" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("pinned_gpu_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let trace = Shared.new_mutex(DeviceTrace { mock_npu: true })
+        defer release_trace(move trace)
+        provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+            let slots = single_fixture(dir.path(), .Gpu)?
+            defer server_slots_close(move slots)
+            provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
+                let api = http.TestServer.new()?
+                for arch in ["lfm2", "lfm3"] {
+                    std.sys.Fs.write(std.path.join(dir.path(), "second.gguf"), gpu_fixture(false, arch))?
+                    let res = api.call(http.TestReq.post("/v1/models/load").body_json(r#"{"model":"second"}"#))
+                    assert res.status == 400 && res.body_text()?.contains("Adreno GPU load failed")
+                    assert health_reply(slots).gpu_model == "first" && !health_reply(slots).cdsp_active
+                }
+            }
+        }
+        assert Shared.with_mutex(trace) { t => t.npu == 0 && t.opens == t.closes }
+    }
+}
+
+test "a single explicit or fallback GPU chat model leaves CDSP available for speech" {
+    provide { std.sys.Host, std.tasks.Tasks.Deterministic, hexnpu_cdsp.Runtime, hexnpu_gpu.AdrenoVkShim } {
+        let dir = std.r#test.TempDir.with_prefix("single_gpu_")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let chat = std.path.join(dir.path(), "chat.gguf")
+        let speech = std.path.join(dir.path(), "speech.gguf")
+        std.sys.Fs.write(chat, gpu_fixture())?
+        std.sys.Fs.write(speech, hub_gguf("cohere_v2", 16, 1))?
+        let .Ok(opts) = parse_run(["serve"]) else { assert false; return }
+        let .Ok(c) = compile_options(opts) else { assert false; return }
+        for backend in [TargetBackend.Gpu, .Auto] {
+            let trace = Shared.new_mutex(DeviceTrace {})
+            defer release_trace(move trace)
+            provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture, std.sys.Clock.Test } {
+                let slots = boot_slots(chat, speech, asr_policy(opts, c), c, 6000, .None, 0, 1, true, HttpOptions { backend })?
+                defer server_slots_close(move slots)
+                let h = health_reply(slots)
+                assert h.backend == "gpu" && h.gpu_model == "chat" && h.npu_model.is_empty()
+                assert h.npu_active && h.gpu_active && h.asr_model == "speech"
+                let none: Option<std.sync.Sink<StepJob>> = .None
+                defer release_step_tx(move none)
+                assert !idle_tick(slots, 6000, none)
+                let after = health_reply(slots)
+                assert !after.npu_active && after.idle_releases == 1 && after.gpu_active
+                provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
+                    let api = http.TestServer.new()?
+                    assert mock_audio(api).status == 200
+                    assert gpu_chat(api, "/v1/chat/completions", "").status == 200
+                }
+                assert Shared.with_mutex(trace) { t => t.opens == 1 && t.closes == 0 && t.asr_opens == 2 && t.asr_closes == 1 }
+            }
+            assert Shared.with_mutex(trace) { t => t.opens == t.closes && t.asr_opens == t.asr_closes && t.npu == (if backend == .Auto { 1 } else { 0 }) }
+        }
+    }
+}

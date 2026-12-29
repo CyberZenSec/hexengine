@@ -15,6 +15,11 @@ priv struct ServerStateRecord {
     ctx: u32,
     started_unix_s: i64,
     endpoints: Vec<str>,
+    @std.Json(omit_empty: true) npu_model: str = "",
+    @std.Json(omit_empty: true) asr_model: str = "",
+    @std.Json(omit_empty: true) gpu_model: str = "",
+    @std.Json(omit_empty: true) units: Vec<str> = [],
+    gpu_ctx: u32 = 0,
 }
 
 priv fn state_file_path() -> str needs { std.sys.Env } {
@@ -31,32 +36,58 @@ priv fn read_state(path: str) -> ServerStateRecord needs { std.sys.Fs } fails { 
     std.json.decode_bytes<ServerStateRecord>(bytes)?
 }
 
-priv fn cdsp_active(rt: ServerRuntime) -> bool {
-    !rt.active_asr.is_empty() || (rt.backend == .Npu && !rt.active_eng.is_empty())
-}
-
-priv fn active_backend(rt: ServerRuntime) -> str {
-    if rt.has_llm && rt.active_asr.is_empty() && rt.backend == .Gpu { "gpu" } else { "npu" }
-}
-
-priv fn active_model_info(rt: ServerRuntime) -> (str, str) {
-    let path = if !rt.has_llm || !rt.active_asr.is_empty() { rt.asr_gguf_path } else { rt.gguf_path }
-    (model_display_name(path), active_backend(rt))
+// Dedicated devices can refresh one side of the record independently.
+// A single automatic model publishes both sides of a handoff together.
+priv fn apply_unit(mut record: ServerStateRecord, unit: TargetBackend, info: UnitSnapshot, primary: TargetBackend) {
+    if unit == primary {
+        record.model = model_display_name(if !info.has_llm || info.asr_active { info.asr_path } else { info.path })
+        record.backend = backend_label(primary)
+        record.ctx = info.ctx
+        record.alias = if info.aliased { info.health.model.clone() } else { "" }
+    }
+    if unit == .Gpu {
+        record.gpu_model = model_display_name(info.path)
+        record.gpu_ctx = if info.has_llm { info.ctx } else { 0 }
+        record.units.retain { label => label != "gpu" }
+        if info.active { record.units.push("gpu") }
+    } else {
+        record.npu_model = model_display_name(info.path)
+        record.asr_model = model_display_name(info.asr_path)
+        let gpu = record.units.contains("gpu")
+        record.units.clear()
+        if info.active { record.units.push(if info.asr_active { "asr-npu" } else { "npu" }) }
+        if gpu { record.units.push("gpu") }
+    }
 }
 
 // The bind address can be a wildcard. Give local clients a connectable URL.
 priv fn server_record(
-    rt: ServerRuntime, host: str, port: u16, pid: u32, started_unix_s: i64,
+    slots: ServerSlots, host: str, port: u16, pid: u32, started_unix_s: i64,
 ) -> ServerStateRecord {
     let local = if host == "0.0.0.0" { "127.0.0.1" } else { host.clone() }
     let endpoints: Vec<str> = []
     for (_, path, _) in server_routes() { endpoints.push(path.clone()) }
-    let (model, backend) = active_model_info(rt)
-    ServerStateRecord {
+    let record = ServerStateRecord {
         schema_version: STATE_SCHEMA_VERSION, pid, host: host.clone(), port, base_url: "http://$local:$port",
-        model, alias: if rt.aliased { rt.model_name.clone() } else { "" },
-        backend, ctx: rt.compile_opts.ctx_len, started_unix_s, endpoints,
+        model: "", alias: "", backend: "", ctx: 0, started_unix_s, endpoints,
     }
+    apply_slots(mut record, slots)
+    record
+}
+
+priv fn apply_slots(mut record: ServerStateRecord, slots: ServerSlots) {
+    let (n, g) = unit_snapshots(slots)
+    let primary = primary_unit(slots, n)
+    apply_unit(mut record, .Npu, n, primary)
+    apply_unit(mut record, .Gpu, g, primary)
+}
+
+// Blood 0.0.26 only supports omit_empty on containers. Leave the final
+// numeric field out of the wire format when the GPU is unconfigured.
+priv fn encode_state(record: ServerStateRecord) -> str {
+    let json = std.json.encode(record)
+    if record.gpu_ctx == 0 && (try json.strip_suffix(r#","gpu_ctx":0}"#)) is .Ok(prefix) { return "$prefix}" }
+    json
 }
 
 priv struct StateFile {
@@ -75,7 +106,7 @@ priv fn publish_state(path: str, record: ServerStateRecord) -> Option<StateFile>
     try {
         if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
         std.sys.Fs.with_lock("$path.lock", .ExclusiveNonBlocking) {
-            std.sys.Fs.write_atomic(path, std.json.encode(record))?
+            std.sys.Fs.write_atomic(path, encode_state(record))?
         }?
     } catch {
         std.sys.IoError { .. } => {
@@ -95,23 +126,23 @@ priv fn owned_state(file: StateFile) -> Option<ServerStateRecord> needs { std.sy
     .Some(record)
 }
 
-priv fn update_state(file: StateFile, model: str, backend: str, ctx: u32) needs { std.sys.Fs, std.sys.Stdio } {
-    std.sys.Fs.with_lock("${file.path}.lock", .ExclusiveNonBlocking) {
+priv fn update_state(file: StateFile, update: (mut ServerStateRecord) -> ()) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.with_lock("${file.path}.lock", .Exclusive) {
         let .Some(record) = owned_state(file)? else { return }
-        if record.model == model && record.ctx == ctx && record.backend == backend { return }
-        record.model = model.clone()
-        record.backend = backend.clone()
-        record.ctx = ctx
-        std.sys.Fs.write_atomic(file.path, std.json.encode(record))?
+        let before = record.clone()
+        update(mut record)
+        if record != before { std.sys.Fs.write_atomic(file.path, encode_state(record))? }
     } catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("[hexnpu-server] warning: cannot update ${file.path}")
     }
 }
 
-priv fn refresh_state(rt: ServerRuntime) needs { std.sys.Fs, std.sys.Stdio } {
-    let .Some(file) = rt.state_file else { return }
-    let (model, backend) = active_model_info(rt)
-    update_state(file, model, backend, rt.compile_opts.ctx_len)
+priv fn refresh_state(slots: ServerSlots, unit: TargetBackend) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(file) = slots.cfg.state_file else { return }
+    update_state(file) { mut record =>
+        if slots.cfg.retry_auto { apply_slots(mut record, slots) }
+        else { apply_unit(mut record, unit, unit_info(slots, unit), slots.cfg.primary) }
+    }
 }
 
 priv fn remove_state(file: StateFile) needs { std.sys.Fs, std.sys.Stdio } {

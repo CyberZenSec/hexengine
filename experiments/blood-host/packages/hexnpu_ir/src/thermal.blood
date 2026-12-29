@@ -160,3 +160,25 @@ pub fn thermal_eval_hysteresis_domain(
     // The GPU domain starts backoff above 64 C. Guard release still requires 63 C.
     thermal_hold_guard(prev, active, th, thermal_decision(active, th, active.gpu_c > th.gpu_surf_c))
 }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SocThermalState {
+    pub cpu_c: i32 = -1,
+    pub npu_c: i32 = -1,
+    pub gpu_c: i32 = -1,
+    pub npu_busy: bool = false,
+    pub gpu_busy: bool = false,
+}
+
+// The cooler accelerator limits the paired trigger. CPU heat alone can
+// throttle a dual workload. Clamp before multiplying untrusted readings.
+pub fn soc_dual_backoff_ms(state: SocThermalState) -> u32 {
+    if !state.npu_busy || !state.gpu_busy { return 0 }
+    let excess = -1i32
+    if state.cpu_c >= 88 { excess = state.cpu_c - 88 }
+    if state.npu_c >= 67 && state.gpu_c >= 61 {
+        excess = std.num.max(excess, std.num.min(state.npu_c - 67, state.gpu_c - 61))
+    }
+    if excess < 0 { return 0 }
+    50 + 10 * std.num.min(excess, 10).to_u32()
+}

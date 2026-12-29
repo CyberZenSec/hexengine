@@ -1,0 +1,229 @@
+namespace hexnpu_serve
+
+@derive(std.Json)
+priv struct UnitHealth {
+    backend: str,
+    model: str,
+    active: bool,
+    busy: bool,
+    flights: u64,
+    ctx: u32,
+}
+
+priv fn unit_health(info: UnitSnapshot) -> UnitHealth {
+    UnitHealth {
+        backend: if info.asr_active { "asr-npu" } else { info.health.backend.clone() },
+        model: if info.asr_active { model_display_name(info.asr_path) } else if info.has_llm { info.health.model.clone() } else { "" },
+        active: info.active, busy: info.busy, flights: info.health.active_flights, ctx: info.ctx,
+    }
+}
+
+priv fn health_reply(slots: ServerSlots) -> HealthReply {
+    let (n, g) = unit_snapshots(slots)
+    let h = if primary_unit(slots, n) == .Gpu { g.health.clone() } else { n.health.clone() }
+    h.cdsp_active = n.active
+    h.idle_releases = n.health.idle_releases
+    h.idle_resumes = n.health.idle_resumes
+    h.npu_model = if n.has_llm { n.health.model.clone() } else { "" }
+    h.asr_model = model_display_name(n.asr_path)
+    h.gpu_model = if g.has_llm { g.health.model.clone() } else { "" }
+    h.npu_active = n.active
+    h.gpu_active = g.active
+    h.npu_flights = n.health.active_flights
+    h.gpu_flights = g.health.active_flights
+    h.active_flights = h.npu_flights + h.gpu_flights
+    h.units = [unit_health(n), unit_health(g)]
+    h
+}
+
+priv fn model_card(model: DiscoveredModel, active: bool) -> HubModelCard {
+    HubModelCard {
+        id: model.id.clone(), object: "model", created: 0, owned_by: "hexengine",
+        active, selectable: is_chat_selectable_model(model), size_bytes: model.size_bytes,
+        kind: model.kind.clone(), backend_hint: model.backend_hint.clone(),
+    }
+}
+
+priv fn advertised_model(s: UnitSnapshot, asr: bool) -> DiscoveredModel {
+    DiscoveredModel {
+        id: if asr && s.has_llm { model_display_name(s.asr_path) } else { s.health.model.clone() },
+        path: if asr { s.asr_path.clone() } else { s.path.clone() },
+        kind: if asr { "asr" } else { "llm" },
+        backend_hint: if asr { "asr-npu" } else { s.health.backend.clone() },
+        size_bytes: 0,
+    }
+}
+
+// Never scan model directories or read a GGUF header on the reactor.
+priv fn models_reply(slots: ServerSlots) -> str {
+    let (n, g) = unit_snapshots(slots)
+    let registered: Vec<(DiscoveredModel, bool)> = []
+    if n.has_llm { registered.push((advertised_model(n, false), !n.asr_active)) }
+    if !n.asr_path.is_empty() { registered.push((advertised_model(n, true), n.asr_active)) }
+    if g.has_llm { registered.push((advertised_model(g, false), g.active)) }
+    for (r, _) in mut registered {
+        for m in slots.cfg.catalog {
+            if r.path == m.path { r.size_bytes = m.size_bytes; break }
+        }
+    }
+    format_openai_models_json(slots.cfg.catalog, "", registered)
+}
+
+priv fn matches_unit(model: str, unit: UnitSnapshot) -> bool {
+    unit.has_llm && (matches_active_model(model, unit.health.model) || matches_active_model(model, model_display_name(unit.path)))
+}
+
+priv fn classify_unit(primary: TargetBackend, arch: str, bytes: u64, ctx: u32) -> TargetBackend {
+    if hexnpu_ir.npu_only_arch(arch) { return .Npu }
+    if bytes > HUB_NPU_LIMIT || ctx > 8192 { return .Gpu }
+    primary
+}
+
+priv fn route_unit(
+    slots: ServerSlots, model: str, header: Option<str>, backend: Option<str>,
+) -> Result<TargetBackend, http.Response> needs { std.sys.Fs } {
+    let explicit = if header.is_some() { header.clone() } else { backend.clone() }
+    if explicit is .Some(label) {
+        let unit: TargetBackend = match label {
+            "npu" => .Npu
+            "gpu" => .Gpu
+            _ => return .Err(http.Response.error_json(400, "invalid_backend", "Expected backend npu or gpu"))
+        }
+        if !unit_info(slots, unit).has_llm {
+            return .Err(http.Response.error_json(503, "backend_unavailable", "No chat model configured for $label"))
+        }
+        return .Ok(unit)
+    }
+    let n = unit_info(slots, .Npu)
+    let primary = primary_unit(slots, n)
+    if model.is_empty() || slots.cfg.retry_auto { return .Ok(primary) }
+    if matches_unit(model, n) { return .Ok(.Npu) }
+    let g = unit_info(slots, .Gpu)
+    if matches_unit(model, g) { return .Ok(.Gpu) }
+    if n.has_llm && g.has_llm && !slots.cfg.no_model_switch &&
+        resolve_selectable_model_in_dirs(slots.cfg.model_dirs, model) is .Some(path) {
+        let ctx = if primary == .Gpu { g.ctx } else { n.ctx }
+        let input = model_fit_input(path, ctx, 0, true, .UnknownArm64)
+        return .Ok(classify_unit(primary, input.arch, input.file_bytes, ctx))
+    }
+    .Ok(primary)
+}
+
+priv fn resident_embeddings(slots: ServerSlots, unit: TargetBackend, path: str, parsed: ParsedEmbeddingsReq)
+    -> Option<Result<(Vec<Vec<f32>>, u64), str>>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } {
+    let .Some((rt, dev)) = take_unit(slots, unit) else { return .None }
+    defer restore_unit(slots, unit, move rt, move dev)
+    if dev.active_eng.is_empty() || rt.gguf_path != path { return .None }
+    let ev = dev.active_eng.view_linear()
+    .Some(match ev[0] {
+        .Npu(e) => embed_texts_from_vocab(e.vocab, rt.tok, parsed.inputs, parsed.use_last_pooling)
+        .Gpu(e) => embed_texts_from_vocab(e.vocab, rt.tok, parsed.inputs, parsed.use_last_pooling)
+    })
+}
+
+priv fn embedding_reply(slots: ServerSlots, req: http.Request) -> http.Outcome
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, hexnpu_cdsp.Runtime, ChatDevices } {
+    let parsed = match parse_embeddings_request(req.body_bytes()) {
+        .Ok(p) => p
+        .Err(msg) => return .Reply(http.Response.error_json(400, "invalid_request_error", msg))
+    }
+    let unit = route_unit(slots, parsed.model, .None, .None) catch { e => return .Reply(e) }
+    let info = unit_info(slots, unit)
+    // Embeddings run on a worker and can discover files added since startup.
+    let resident = parsed.model.is_empty() || matches_unit(parsed.model, info)
+    let models = if resident || slots.cfg.model_dirs.is_empty() { [] } else { discover_models_in_dirs(slots.cfg.model_dirs) }
+    let target = resolve_embedding_model_target(if resident { "" } else { parsed.model }, info.has_llm, info.path, info.health.model, models)
+    let (name, result, status) = match target {
+        .Err((status, code, msg)) => return .Reply(http.Response.error_json(status, code, msg))
+        .Ok(.GgufFile(path)) => (model_display_name(path), embed_texts_from_gguf_file(path, parsed.inputs, parsed.use_last_pooling), 400u16)
+        .Ok(.ActiveModel) => {
+            let result = resident_embeddings(slots, unit, info.path, parsed) ??
+                embed_texts_from_gguf_file(info.path, parsed.inputs, parsed.use_last_pooling)
+            (info.health.model.clone(), result, 500u16)
+        }
+    }
+    match result {
+        .Ok((vectors, tokens)) => .Reply(http.Response.text(200, format_openai_embeddings_json(name, vectors, tokens)).with_content_type("application/json"))
+        .Err(msg) => .Reply(http.Response.error_json(status, "embedding_error", msg))
+    }
+}
+
+// A worker may have queued on the old primary before a handoff. Only the
+// current owner of the configured model can begin another automatic switch.
+priv fn take_request_unit(slots: ServerSlots, preferred: TargetBackend, follow_primary: bool, timeout_ns: u64)
+    -> Option<(UnitCommon, UnitDevice)> needs { RequestRuntime } {
+    if !follow_primary { return take_unit_wait(slots, preferred, timeout_ns) }
+    let unit = preferred
+    let start = std.sync.wait_clock_ns()
+    let remaining = timeout_ns
+    loop {
+        let .Some((rt, dev)) = take_unit_wait(slots, unit, remaining) else { return .None }
+        if rt.has_llm { return .Some((move rt, move dev)) }
+        restore_unit(slots, unit, move rt, move dev)
+        let elapsed = std.sync.wait_clock_ns() - start
+        if elapsed >= timeout_ns { return .None }
+        remaining = timeout_ns - elapsed
+        unit = if unit == .Npu { .Gpu } else { .Npu }
+    }
+}
+
+// Reuse startup's size, context, architecture and FastRPC fallback policy.
+// Install the result only on the unit that actually opened the engine.
+priv fn auto_candidate(
+    mut n: UnitCommon, mut nd: UnitDevice, mut g: UnitCommon, mut gd: UnitDevice,
+    path: str, move tok: hexnpu_tok.BpeTokenizer, now_ms: u64,
+) -> Result<str, str> needs { RequestRuntime } {
+    let (eng, opts) = open_chat_engine(n, nd.slots, path, tok.arch, true, .Auto) catch {
+        e => return .Err(chat_open_message(e))
+    }
+    if eng is .Gpu(_) {
+        return install_replacement(mut g, mut gd, move eng, opts, move tok, path, now_ms)
+    }
+    install_replacement(mut n, mut nd, move eng, opts, move tok, path, now_ms)
+}
+
+priv fn auto_reload_target(slots: ServerSlots, mut rt: UnitCommon, mut dev: UnitDevice, model: str, timeout_ns: u64)
+    -> Result<(), http.Outcome> needs { RequestRuntime } {
+    let .Some(path) = resolve_selectable_model_in_dirs(slots.cfg.model_dirs, model) else { return .Ok(()) }
+    if !rt.active_flight.is_empty() { return .Err(busy_reply("Cannot switch models while generation is active")) }
+    let tok = hexnpu_cdsp.load_gguf_tokenizer(path) catch {
+        _ => return .Err(.Reply(http.Response.error_json(400, "model_load_error", "Failed to read GGUF tokenizer")))
+    }
+    let other = if rt.backend == .Npu { TargetBackend.Gpu } else { TargetBackend.Npu }
+    let .Some((spare, device)) = take_unit_wait(slots, other, timeout_ns) else { return .Err(busy_reply("Device is busy")) }
+    defer {
+        let owner = spare.backend
+        restore_unit(slots, owner, move spare, move device)
+    }
+    if spare.asr_active { return .Ok(()) }
+    let now = std.sys.Clock.now() / 1_000_000
+    if dev.active_asr.try_pop() is .Some(asr) {
+        rt.asr_active = false
+        ChatDevices.close_asr(dev.slots[0], move asr)
+    }
+    let unloaded = release_chat_engine(mut rt, mut dev)
+    clear_all_kv_state(mut rt)
+    let loaded = if rt.backend == .Npu {
+        auto_candidate(mut rt, mut dev, mut spare, mut device, path, move tok, now)
+    } else {
+        auto_candidate(mut spare, mut device, mut rt, mut dev, path, move tok, now)
+    }
+    if loaded is .Err(reason) {
+        let message = rollback_chat(mut rt, mut dev, unloaded, now, reason)
+        return .Err(.Reply(http.Response.error_json(400, "model_load_error", message)))
+    }
+    if spare.has_llm {
+        if rt.aliased { spare.model_name = rt.model_name.clone(); spare.aliased = true }
+        rt.aliased = false
+        rt.has_llm = false
+        rt.model_name = ""
+        rt.gguf_path = ""
+        rt.tok = empty_bpe_tokenizer()
+        while rt.gv_list.try_pop() is .Some(gv) { hexnpu_tok.grammar_vocab_close(move gv) }
+        std.mem.swap(mut rt, mut spare)
+        std.mem.swap(mut dev, mut device)
+        publish_auto_switch(slots, rt, spare)
+    }
+    .Ok(())
+}

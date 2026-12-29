@@ -103,51 +103,55 @@ test "decision HTTP aliases reuse only the matching prefix and keep the exact sh
         let trace = Shared.new_mutex(DeviceTrace { tokens: Vec.filled(512, 2) })
         defer release_trace(move trace)
         provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
-            let rt = gpu_test_runtime(dir.path(), .Gpu)?
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Gpu)?
             rt.tok = decision_test_tokenizer()
-            let shared = Shared.new_mutex(move rt)
-            provide { HexEngineHttpExchange(shared.share(), "", .None) } {
-                defer drop_server_runtime_shared(move shared)
-                let api = http.TestServer.new()?
-                let (first, last) = decision_test_prompts()?
-                let reuse = hexnpu_ir.common_token_prefix_len(first, last)
-                assert first.len() > last.len() && reuse >= 8 && reuse < last.len()
-                let state = read_state(std.path.join(dir.path(), "state.json"))?
-                for path in ["/v1/decisions", "/v1/systemone"] {
-                    assert state.endpoints.contains(path)
-                    let res = api.call(http.TestReq.post(path).header("x-hexengine-session", path).body_json(DECISION_PAIR))
-                    assert res.status == 200 && res.content_type() == .Some("application/json")
-                    let batch = std.json.decode_bytes<DecisionBatch>(res.body)?
-                    assert batch.object == "decision.batch" && batch.backend == "gpu" && batch.model == "first"
-                    assert batch.dialect == "chat_structured" && batch.decisions.len() == 2
-                    assert batch.shared_prefix_tokens == reuse && batch.total_prefill_tokens == first.len() + last.len() - reuse
-                    let d = batch.decisions[1]
-                    assert d.kind == "score" && d.id == "short" && d.scoring_mode == "single_token"
-                    assert d.labels == ["x", "y"] && d.probs[1] == d.confidence && d.winner_index == 1
-                    assert d.winner_label == "y" && d.expected_score == .Some(3.0) && !d.low_z_mass
-                    assert d.z_mass == .Some(1.0) && d.top_outside_token.is_some()
-                    assert Shared.with_mutex(shared) { r =>
-                        r.active_kv_tokens == last && r.scheduler.is_slot_free(0) && r.active_eng.len() == 1
+            {
+                let shared = gpu_slots(move rt, move dev)?
+                defer server_slots_close(move shared)
+                provide { HexEngineHttpExchange(shared, "", .None, .None, .None) } {
+                    let api = http.TestServer.new()?
+                    let (first, last) = decision_test_prompts()?
+                    let reuse = hexnpu_ir.common_token_prefix_len(first, last)
+                    assert first.len() > last.len() && reuse >= 8 && reuse < last.len()
+                    let state = read_state(std.path.join(dir.path(), "state.json"))?
+                    for path in ["/v1/decisions", "/v1/systemone"] {
+                        assert state.endpoints.contains(path)
+                        let res = api.call(http.TestReq.post(path).header("x-hexengine-session", path).body_json(DECISION_PAIR))
+                        assert res.status == 200 && res.content_type() == .Some("application/json")
+                        let batch = std.json.decode_bytes<DecisionBatch>(res.body)?
+                        assert batch.object == "decision.batch" && batch.backend == "gpu" && batch.model == "first"
+                        assert batch.dialect == "chat_structured" && batch.decisions.len() == 2
+                        assert batch.shared_prefix_tokens == reuse && batch.total_prefill_tokens == first.len() + last.len() - reuse
+                        let d = batch.decisions[1]
+                        assert d.kind == "score" && d.id == "short" && d.scoring_mode == "single_token"
+                        assert d.labels == ["x", "y"] && d.probs[1] == d.confidence && d.winner_index == 1
+                        assert d.winner_label == "y" && d.expected_score == .Some(3.0) && !d.low_z_mass
+                        assert d.z_mass == .Some(1.0) && d.top_outside_token.is_some()
+                        assert Shared.with_mutex(shared.gpu) { g =>
+                            let r: view UnitCommon = g.state.common.view_linear()[0]
+                            r.active_kv_tokens == last && r.scheduler.is_slot_free(0) && g.eng.len() == 1
+                        }
+                        let single = r#"{"state":"xxxxxxxx","questions":{"short":{"type":"score","question":"y","levels":["x","y"],"values":[-1,3]}}}"#
+                        let hit = api.call(http.TestReq.post(path).header("x-hexengine-session", path).body_json(single))
+                        let warm = std.json.decode_bytes<DecisionBatch>(hit.body)?
+                        assert warm.total_prefill_tokens == 1 && warm.shared_prefix_tokens == last.len() - 1
+                        assert warm.decisions[0].probs == d.probs
                     }
-                    let single = r#"{"state":"xxxxxxxx","questions":{"short":{"type":"score","question":"y","levels":["x","y"],"values":[-1,3]}}}"#
-                    let hit = api.call(http.TestReq.post(path).header("x-hexengine-session", path).body_json(single))
-                    let warm = std.json.decode_bytes<DecisionBatch>(hit.body)?
-                    assert warm.total_prefill_tokens == 1 && warm.shared_prefix_tokens == last.len() - 1
-                    assert warm.decisions[0].probs == d.probs
+                    let bad = api.call(http.TestReq.post("/v1/decisions").body_json("{"))
+                    assert bad.status == 400 && bad.body_text()?.contains("invalid_request_error")
+                    let invalid = r#"{"scoring":"single","questions":{"q":{"type":"choice","question":"x","options":["xx","y"]}}}"#
+                    assert api.call(http.TestReq.post("/v1/decisions").body_json(invalid)).status == 400
+                    // Fail the isolated final row after a successful batched prefill.
+                    Shared.with_mutex(trace) { mut t => t.fail_at = .Some(first.len().to_u32() - 1) }
+                    let failed = api.call(http.TestReq.post("/v1/decisions").body_json(DECISION_PAIR))
+                    assert failed.status == 503 && failed.body_text()?.contains("gpu_error")
+                    assert Shared.with_mutex(shared.gpu) { g =>
+                        let r: view UnitCommon = g.state.common.view_linear()[0]
+                        g.eng.len() == 1 && r.active_kv_tokens.is_empty() && r.scheduler.is_slot_free(0)
+                    }
+                    Shared.with_mutex(trace) { mut t => t.fail_at = .None }
+                    assert api.call(http.TestReq.post("/v1/decisions").body_json(DECISION_PAIR)).status == 200
                 }
-                let bad = api.call(http.TestReq.post("/v1/decisions").body_json("{"))
-                assert bad.status == 400 && bad.body_text()?.contains("invalid_request_error")
-                let invalid = r#"{"scoring":"single","questions":{"q":{"type":"choice","question":"x","options":["xx","y"]}}}"#
-                assert api.call(http.TestReq.post("/v1/decisions").body_json(invalid)).status == 400
-                // Fail the isolated final row after a successful batched prefill.
-                Shared.with_mutex(trace) { mut t => t.fail_at = .Some(first.len().to_u32() - 1) }
-                let failed = api.call(http.TestReq.post("/v1/decisions").body_json(DECISION_PAIR))
-                assert failed.status == 503 && failed.body_text()?.contains("gpu_error")
-                assert Shared.with_mutex(shared) { r =>
-                    r.active_eng.len() == 1 && r.active_kv_tokens.is_empty() && r.scheduler.is_slot_free(0)
-                }
-                Shared.with_mutex(trace) { mut t => t.fail_at = .None }
-                assert api.call(http.TestReq.post("/v1/decisions").body_json(DECISION_PAIR)).status == 200
             }
         }
     }
@@ -162,26 +166,30 @@ test "decision HTTP reports non-finite LM head logits as device failures" {
         let trace = Shared.new_mutex(DeviceTrace { tokens: Vec.filled(512, 2) })
         defer release_trace(move trace)
         provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
-            let rt = gpu_test_runtime(dir.path(), .Gpu)?
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Gpu)?
             rt.tok = decision_test_tokenizer()
-            assert release_chat_engine(mut rt)
+            assert release_chat_engine(mut rt, mut dev)
             let path = rt.gguf_path.clone()
-            provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "", .None) } {
-                // Keep the hidden vector finite. Poison the weight for token x
-                // (row 1) at the component selected by the mock device (column 2).
-                let data = gpu_fixture()
-                let at = gguf.inspect(data, data.len()).data_offset + (128 + 2) * 4
-                let weights = std.bytes.Bytes.with_capacity(data.len())
-                weights.push_bytes(data[..at])
-                weights.push_u32_le(std.f32.NAN.to_bits())
-                weights.push_bytes(data[at + 4..])
-                std.sys.Fs.write(path, weights.into_vec())?
-                let api = http.TestServer.new()?
-                let questions = r#"{"q":{"type":"choice","question":"x","options":["x","y"]}}"#
-                for (scoring, mass) in [("single", "fast"), ("single", "exact"), ("seq", "exact")] {
-                    let body = "{\"scoring\":\"$scoring\",\"z_mass_mode\":\"$mass\",\"questions\":$questions}"
-                    let res = api.call(http.TestReq.post("/v1/decisions").body_json(body))
-                    assert res.status == 503 && res.body_text()?.contains("gpu_error")
+            {
+                let shared = gpu_slots(move rt, move dev)?
+                defer server_slots_close(move shared)
+                provide { HexEngineHttpExchange(shared, "", .None, .None, .None) } {
+                    // Keep the hidden vector finite. Poison the weight for token x
+                    // (row 1) at the component selected by the mock device (column 2).
+                    let data = gpu_fixture()
+                    let at = gguf.inspect(data, data.len()).data_offset + (128 + 2) * 4
+                    let weights = std.bytes.Bytes.with_capacity(data.len())
+                    weights.push_bytes(data[..at])
+                    weights.push_u32_le(std.f32.NAN.to_bits())
+                    weights.push_bytes(data[at + 4..])
+                    std.sys.Fs.write(path, weights.into_vec())?
+                    let api = http.TestServer.new()?
+                    let questions = r#"{"q":{"type":"choice","question":"x","options":["x","y"]}}"#
+                    for (scoring, mass) in [("single", "fast"), ("single", "exact"), ("seq", "exact")] {
+                        let body = "{\"scoring\":\"$scoring\",\"z_mass_mode\":\"$mass\",\"questions\":$questions}"
+                        let res = api.call(http.TestReq.post("/v1/decisions").body_json(body))
+                        assert res.status == 503 && res.body_text()?.contains("gpu_error")
+                    }
                 }
             }
         }
@@ -195,35 +203,39 @@ test "decision reversed keys average in label order and sequences prefill a shar
         let trace = Shared.new_mutex(DeviceTrace { tokens: Vec.filled(512, 3) })
         defer release_trace(move trace)
         provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
-            let rt = gpu_test_runtime(dir.path(), .Gpu)?
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Gpu)?
             rt.tok = decision_test_tokenizer()
-            provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "", .None) } {
-                let api = http.TestServer.new()?
-                let keys = r#"{"state":"xxxx","debiased_order":true,"z_mass_mode":"fast","questions":{"q":{"type":"score","question":"x","levels":["xx","yy"],"values":[1,5]}}}"#
-                let res = api.call(http.TestReq.post("/v1/decisions").body_json(keys))
-                assert res.status == 200 && res.body_text()?.contains(r#""z_mass":null"#)
-                let batch = std.json.decode_bytes<DecisionBatch>(res.body)?
-                let d = batch.decisions[0]
-                assert d.scoring_mode == "canonical_key" && d.winner_label == "xx"
-                assert d.probs == [0.5, 0.5] && d.expected_score == .Some(3.0) && d.margin == 0.0
-                assert d.top_outside_token.is_none() && batch.shared_prefix_tokens >= 4
-                // Two prompt passes, each with a batched prefix and one final row.
-                assert Shared.with_mutex(trace) { t => t.steps == 4 }
-                Shared.with_mutex(trace) { mut t => t.tokens = Vec.filled(512, 2); t.steps = 0 }
-                let seq = r#"{"calibration":{"scoring":"seq","z_mass_mode":"exact"},"questions":[{"id":"s","type":"choice","question":"x","options":["xx","xy"]}]}"#
-                let response = api.call(http.TestReq.post("/v1/systemone").body_json(seq))
-                assert response.status == 200
-                let b = std.json.decode_bytes<DecisionBatch>(response.body)?
-                let answer = b.decisions[0]
-                assert answer.scoring_mode == "sequence_log_prob" && answer.winner_label == "xy"
-                assert answer.confidence > 0.999 && answer.low_z_mass && answer.top_outside_token == .Some("y")
-                // Two prompt chunks plus one step for the shared first token.
-                assert Shared.with_mutex(trace) { t => t.steps == 3 }
-                let .Ok(req) = parse_decision_request(seq) else { assert false; return }
-                assert decision_table(b, req.questions).contains("LOW Z_MASS")
-                let switch_req = r#"{"model":"second","scoring":"seq","questions":{"q":{"type":"choice","question":"x","options":["x","xx"]}}}"#
-                let switched = api.call(http.TestReq.post("/v1/decisions").body_json(switch_req))
-                assert switched.status == 200 && std.json.decode_bytes<DecisionBatch>(switched.body)?.model == "second"
+            {
+                let shared = gpu_slots(move rt, move dev)?
+                defer server_slots_close(move shared)
+                provide { HexEngineHttpExchange(shared, "", .None, .None, .None) } {
+                    let api = http.TestServer.new()?
+                    let keys = r#"{"state":"xxxx","debiased_order":true,"z_mass_mode":"fast","questions":{"q":{"type":"score","question":"x","levels":["xx","yy"],"values":[1,5]}}}"#
+                    let res = api.call(http.TestReq.post("/v1/decisions").body_json(keys))
+                    assert res.status == 200 && res.body_text()?.contains(r#""z_mass":null"#)
+                    let batch = std.json.decode_bytes<DecisionBatch>(res.body)?
+                    let d = batch.decisions[0]
+                    assert d.scoring_mode == "canonical_key" && d.winner_label == "xx"
+                    assert d.probs == [0.5, 0.5] && d.expected_score == .Some(3.0) && d.margin == 0.0
+                    assert d.top_outside_token.is_none() && batch.shared_prefix_tokens >= 4
+                    // Two prompt passes, each with a batched prefix and one final row.
+                    assert Shared.with_mutex(trace) { t => t.steps == 4 }
+                    Shared.with_mutex(trace) { mut t => t.tokens = Vec.filled(512, 2); t.steps = 0 }
+                    let seq = r#"{"calibration":{"scoring":"seq","z_mass_mode":"exact"},"questions":[{"id":"s","type":"choice","question":"x","options":["xx","xy"]}]}"#
+                    let response = api.call(http.TestReq.post("/v1/systemone").body_json(seq))
+                    assert response.status == 200
+                    let b = std.json.decode_bytes<DecisionBatch>(response.body)?
+                    let answer = b.decisions[0]
+                    assert answer.scoring_mode == "sequence_log_prob" && answer.winner_label == "xy"
+                    assert answer.confidence > 0.999 && answer.low_z_mass && answer.top_outside_token == .Some("y")
+                    // Two prompt chunks plus one step for the shared first token.
+                    assert Shared.with_mutex(trace) { t => t.steps == 3 }
+                    let .Ok(req) = parse_decision_request(seq) else { assert false; return }
+                    assert decision_table(b, req.questions).contains("LOW Z_MASS")
+                    let switch_req = r#"{"model":"second","scoring":"seq","questions":{"q":{"type":"choice","question":"x","options":["x","xx"]}}}"#
+                    let switched = api.call(http.TestReq.post("/v1/decisions").body_json(switch_req))
+                    assert switched.status == 200 && std.json.decode_bytes<DecisionBatch>(switched.body)?.model == "second"
+                }
             }
         }
     }
@@ -236,19 +248,20 @@ test "decision ring KV suppresses prefix reuse and clears all history" {
         let trace = Shared.new_mutex(DeviceTrace {})
         defer release_trace(move trace)
         provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
-            let rt = gpu_test_runtime(dir.path(), .Gpu)?
-            defer server_runtime_close(move rt)
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Gpu)?
+            defer close_common(move rt)
+            defer close_device(move dev)
             rt.tok = decision_test_tokenizer()
-            let engine = rt.active_eng.pop_linear()?
+            let engine = dev.active_eng.pop_linear()?
             match move engine {
-                .Gpu(eng) => { eng.ring_kv = true; rt.active_eng.push_linear(.Gpu(move eng)) }
-                .Npu(eng) => { rt.active_eng.push_linear(.Npu(move eng)); assert false }
+                .Gpu(eng) => { eng.ring_kv = true; dev.active_eng.push_linear(.Gpu(move eng)) }
+                .Npu(eng) => { dev.active_eng.push_linear(.Npu(move eng)); assert false }
             }
             let (first, last) = decision_test_prompts()?
             let ns = request_namespace(rt, 0, "")
             remember_prompt(mut rt, 0, ns, first.clone())
             let .Ok(req) = parse_decision_request(DECISION_PAIR) else { assert false; return }
-            let batch = execute_decisions(mut rt, req, "", 1)?
+            let batch = execute_decisions(mut rt, mut dev, req, "", 1)?
             assert batch.shared_prefix_tokens == 0 && batch.total_prefill_tokens == first.len() + last.len()
             assert rt.active_kv_tokens.is_empty() && rt.prefix_trie.len() == 0 && rt.scheduler.is_slot_free(0)
         }
@@ -259,9 +272,11 @@ test "decision endpoints reject an active stream before opening a device" {
     provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed, TestServerRuntime } {
         let .Ok(chat) = parse_chat_request(r#"{"messages":[{"content":"x"}],"stream":true}"#, .OpenAi) else { assert false; return }
         let rt = test_runtime(2)?
-        let slot = rt.scheduler.admit(11) catch { _ => { server_runtime_close(move rt); assert false; return } }
+        let slot = rt.scheduler.admit(11) catch { _ => { close_common(move rt); assert false; return } }
         rt.active_flight.push_linear(ready_flight(chat, slot, http.ConnId { slot: 1, gen: 1 }, .OpenAi))
-        provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "", .None) } {
+        let slots = test_slots(move rt)?
+        defer server_slots_close(move slots)
+        provide { HexEngineHttpExchange(slots, "", .None, .None, .None) } {
             let api = http.TestServer.new()?
             for path in ["/v1/decisions", "/v1/systemone"] {
                 let res = api.call(http.TestReq.post(path).body_json(DECISION_PAIR))
@@ -435,32 +450,36 @@ test "both decision routes score five native choices by code and agree with an i
         let trace = Shared.new_mutex(DeviceTrace { tokens: Vec.filled(512, 3) })
         defer release_trace(move trace)
         provide { TestChatDevices(trace.share()), std.sys.Stdio.Capture } {
-            let rt = gpu_test_runtime(dir.path(), .Gpu, true)?
+            let (rt, dev) = gpu_test_runtime(dir.path(), .Gpu, true)?
             rt.tok = decision_test_tokenizer()
             rt.tok.arch = "lfm3"
             rt.prefix_cache_enabled = false
-            provide { HexEngineHttpExchange(Shared.new_mutex(move rt), "", .None) } {
-                let api = http.TestServer.new()?
-                let questions = ""
-                for i in 0..5u64 {
-                    if i != 0 { questions.push(",") }
-                    let q = if i % 2 == 0 { "x" } else { "y" }
-                    questions.push("\"q$i\":{\"type\":\"choice\",\"question\":\"$q\",\"options\":[\"x\",\"y\"]}")
-                }
-                let body = "{\"state\":\"xxxxx\",\"questions\":{$questions}}"
-                let one = r#"{"state":"xxxxx","questions":{"q":{"type":"choice","question":"x","options":["x","y"]}}}"#
-                for path in ["/v1/decisions", "/v1/systemone"] {
-                    let bad = api.call(http.TestReq.post(path).body_json("{\"scoring\":\"seq\",\"questions\":{$questions}}"))
-                    assert bad.status == 400 && bad.body_text()?.contains("invalid_request_error")
-                    let cold = api.call(http.TestReq.post(path).body_json(one))
-                    let res = api.call(http.TestReq.post(path).body_json(body))
-                    assert cold.status == 200 && res.status == 200
-                    let reference = std.json.decode_bytes<DecisionBatch>(cold.body)?
-                    let batch = std.json.decode_bytes<DecisionBatch>(res.body)?
-                    assert batch.dialect == "native_systemone" && batch.decisions.len() == 5
-                    for d in batch.decisions {
-                        assert d.scoring_mode == "canonical_key" && d.winner_label == "x"
-                        assert d.probs == reference.decisions[0].probs
+            {
+                let shared = gpu_slots(move rt, move dev)?
+                defer server_slots_close(move shared)
+                provide { HexEngineHttpExchange(shared, "", .None, .None, .None) } {
+                    let api = http.TestServer.new()?
+                    let questions = ""
+                    for i in 0..5u64 {
+                        if i != 0 { questions.push(",") }
+                        let q = if i % 2 == 0 { "x" } else { "y" }
+                        questions.push("\"q$i\":{\"type\":\"choice\",\"question\":\"$q\",\"options\":[\"x\",\"y\"]}")
+                    }
+                    let body = "{\"state\":\"xxxxx\",\"questions\":{$questions}}"
+                    let one = r#"{"state":"xxxxx","questions":{"q":{"type":"choice","question":"x","options":["x","y"]}}}"#
+                    for path in ["/v1/decisions", "/v1/systemone"] {
+                        let bad = api.call(http.TestReq.post(path).body_json("{\"scoring\":\"seq\",\"questions\":{$questions}}"))
+                        assert bad.status == 400 && bad.body_text()?.contains("invalid_request_error")
+                        let cold = api.call(http.TestReq.post(path).body_json(one))
+                        let res = api.call(http.TestReq.post(path).body_json(body))
+                        assert cold.status == 200 && res.status == 200
+                        let reference = std.json.decode_bytes<DecisionBatch>(cold.body)?
+                        let batch = std.json.decode_bytes<DecisionBatch>(res.body)?
+                        assert batch.dialect == "native_systemone" && batch.decisions.len() == 5
+                        for d in batch.decisions {
+                            assert d.scoring_mode == "canonical_key" && d.winner_label == "x"
+                            assert d.probs == reference.decisions[0].probs
+                        }
                     }
                 }
             }

@@ -8,6 +8,14 @@ priv fn sample_state(pid: u32) -> ServerStateRecord {
     }
 }
 
+test "legacy state omits unconfigured units and defaults missing fields" {
+    let wire = encode_state(sample_state(11))
+    for field in ["npu_model", "asr_model", "gpu_model", "gpu_ctx", "units"] {
+        assert !wire.contains(field)
+    }
+    assert std.json.decode<ServerStateRecord>(wire)? == sample_state(11)
+}
+
 test "atomic server state round-trips and rejects truncated publications" (seed: u64) {
     verify.property(seed: seed, trials: 128, name: "server_state") { mut t =>
         provide { std.sys.MemFs, std.sys.Stdio.Capture } {
@@ -54,10 +62,11 @@ test "state discovery respects override, XDG, HOME and LOCALAPPDATA in order" {
 test "bound state advertises the real port, local URL, alias and registered API routes" {
     provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Clock.Fixed, TestServerRuntime } {
         let rt = test_runtime(1, true, "local-chat", true)?
-        defer server_runtime_close(move rt)
         rt.has_llm = true
         rt.gguf_path = "/private/Model.GGUF"
-        let record = server_record(rt, "0.0.0.0", 4242, 17, 456)
+        let slots = test_slots(move rt)?
+        defer server_slots_close(move slots)
+        let record = server_record(slots, "0.0.0.0", 4242, 17, 456)
         assert record.host == "0.0.0.0" && record.port == 4242 && record.base_url == "http://127.0.0.1:4242"
         assert record.model == "Model" && record.alias == "local-chat" && record.backend == "npu"
         assert record.schema_version == 1 && record.pid == 17 && record.started_unix_s == 456 && record.ctx == 1024
@@ -72,20 +81,22 @@ test "state creates parents, updates ASR and chat with the chosen context and cl
     provide { std.sys.Env.Empty, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Fixed, TestServerRuntime } {
         let path = "/user/nested/state.json"
         let rt = test_runtime(1, true, "managed")?
-        defer server_runtime_close(move rt)
         rt.asr_gguf_path = "/models/speech.gguf"
-        let record = server_record(rt, "127.0.0.1", 8089, 12, 789)
+        let slots = test_slots(move rt)?
+        defer server_slots_close(move slots)
+        let record = server_record(slots, "127.0.0.1", 8089, 12, 789)
         let .Some(file) = publish_state(path, record) else { assert false; return }
         assert read_state(path)?.model == "speech" && read_state(path)?.backend == "npu"
-        rt.state_file = .Some(file.clone())
+        slots.cfg.state_file = .Some(file.clone())
+        let .Some((rt, dev)) = take_unit(slots, .Npu) else { assert false; return }
         rt.has_llm = true
         rt.gguf_path = "/models/chat.gguf"
         rt.compile_opts.ctx_len = 2048
-        refresh_state(rt)
+        restore_unit(slots, .Npu, move rt, move dev)
         let chat = read_state(path)?
         assert chat.model == "chat" && chat.backend == "npu" && chat.ctx == 2048
         assert chat.started_unix_s == 789 && chat.alias == "managed" && chat.pid == 12
-        update_state(file, "another", "asr-npu", 2048)
+        update_state(file) { mut r => r.model = "another"; r.backend = "asr-npu"; r.ctx = 2048 }
         assert read_state(path)?.model == "another"
         remove_state(file)
         assert !std.sys.Fs.exists(path)?
@@ -98,7 +109,7 @@ test "an older PID cannot overwrite or remove the newer publication" {
         let path = "state.json"
         let .Some(old) = publish_state(path, sample_state(21)) else { assert false; return }
         let .Some(newer) = publish_state(path, sample_state(22)) else { assert false; return }
-        update_state(old, "other", "npu", 1000)
+        update_state(old) { mut r => r.model = "other"; r.backend = "npu"; r.ctx = 1000 }
         remove_state(old)
         let saved = read_state(path)?
         assert saved.pid == 22 && saved.model == "demo" && saved.ctx == 4096
@@ -128,7 +139,7 @@ test "atomic rename failure preserves the old record and leaves no temporary fil
         let .Some(file) = publish_state(path, sample_state(5)) else { assert false; return }
         let before = std.sys.Fs.list("/runtime")?.len()
         provide { RejectStateRename } {
-            update_state(file, "replacement", "npu", 2048)
+            update_state(file) { mut r => r.model = "replacement"; r.backend = "npu"; r.ctx = 2048 }
         }
         assert read_state(path)?.model == "demo"
         assert std.sys.Fs.list("/runtime")?.len() == before
@@ -144,7 +155,7 @@ test "a reader holding the previous state inode sees a complete snapshot across 
         let .Some(file) = publish_state(path, sample_state(77)) else { assert false; return }
         let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
-        update_state(file, "switched", "npu", 8192)
+        update_state(file) { mut r => r.model = "switched"; r.backend = "npu"; r.ctx = 8192 }
         let old = std.sys.Fs.read_regular_bounded_fd(fd, 4096)?
         assert std.json.decode_bytes<ServerStateRecord>(old)?.model == "demo"
         let current = read_state(path)?

@@ -3089,6 +3089,177 @@ static void worker_shortconv(hex2_hvx_pool_t *p, uint32_t tid) {
     }
 }
 
+/* DeltaNet Phase 1: causal depthwise conv1d + SiLU on [M x conv_dim] in-place in SLOT_Q,
+ * followed immediately (zero barrier!) by per-head L2-norm on Q and K heads owned by this worker. */
+static inline __attribute__((always_inline))
+void deltanet_conv_rows(hex2_hvx_pool_t *p, uint32_t tid, const uint32_t d) {
+    const uint32_t nv = p->K / 32U;
+    const uint32_t nv_h = p->dn_dh / 32U;
+    const uint32_t n_qk_heads = 2U * p->dn_hk;
+    const uint32_t total_heads = n_qk_heads + p->dn_hv;
+    const HVX_Vector *weights = (const HVX_Vector *)p->gamma;
+    HVX_Vector *state = (HVX_Vector *)p->conv_state;
+    HVX_Vector *qkv = (HVX_Vector *)p->dst;
+    const uint32_t M = p->M;
+    for (uint32_t u = tid; u < total_heads; u += p->n_workers) {
+        const uint32_t vbase = u * nv_h;
+        for (uint32_t j = 0U; j < nv_h; ++j) {
+            const uint32_t v = vbase + j;
+            HVX_Vector w[8], st[7];
+            for (uint32_t t = 0U; t <= d; ++t) w[t] = weights[t * nv + v];
+            for (uint32_t t = 0U; t < d; ++t) st[t] = state[t * nv + v];
+            for (uint32_t m = 0U; m < M; ++m) {
+                const HVX_Vector x = qkv[m * nv + v];
+                HVX_Vector acc = QMPY(st[0], w[0]);
+                for (uint32_t t = 1U; t < d; ++t) {
+                    acc = QADD(acc, QMPY(st[t], w[t]));
+                    st[t - 1U] = st[t];
+                }
+                st[d - 1U] = x;
+                acc = QADD(acc, QMPY(x, w[d]));
+                qkv[m * nv + v] = hvx_silu(Q2SF(acc));
+            }
+            if (!p->skip_state_write)
+                for (uint32_t t = 0U; t < d; ++t) state[t * nv + v] = st[t];
+        }
+        if (u < n_qk_heads) {
+            for (uint32_t m = 0U; m < M; ++m) {
+                HVX_Vector *xh = qkv + m * nv + vbase;
+                HVX_Vector acc = Q6_Vqf32_vmpy_VsfVsf(xh[0], xh[0]);
+                for (uint32_t j = 1U; j < nv_h; ++j)
+                    acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(xh[j], xh[j]));
+                const HVX_Vector vinv = splat_f32(1.0f / sqrtf(hsum_f32_vec(Q6_Vsf_equals_Vqf32(acc)) + p->eps));
+                for (uint32_t j = 0U; j < nv_h; ++j)
+                    xh[j] = Q6_Vsf_vmpy_VsfVsf(xh[j], vinv);
+            }
+        }
+    }
+}
+
+static void worker_deltanet_conv(hex2_hvx_pool_t *p, uint32_t tid) {
+    switch (p->d_conv) {
+        case 1: deltanet_conv_rows(p, tid, 1); break;
+        case 2: deltanet_conv_rows(p, tid, 2); break;
+        case 3: deltanet_conv_rows(p, tid, 3); break;
+        case 4: deltanet_conv_rows(p, tid, 4); break;
+        case 5: deltanet_conv_rows(p, tid, 5); break;
+        case 6: deltanet_conv_rows(p, tid, 6); break;
+        case 7: deltanet_conv_rows(p, tid, 7); break;
+    }
+}
+
+/* DeltaNet Phase 2: 1 HVX worker per head in the current wave.
+ * Fuses decay, K-dot, delta update, and Q-dot into a single VTCM pass over S[dh x dh],
+ * followed by per-head gated RMSNorm directly into SLOT_XNORM (decode) or FP16 pf_a (prefill). */
+static inline __attribute__((always_inline))
+void deltanet_step_head(hex2_hvx_pool_t *p, uint32_t tid, const uint32_t nv_h) {
+    const uint32_t h = p->dn_h0 + tid;
+    const uint32_t qk_h = h % p->dn_hk;
+    const uint32_t dh = nv_h * 32U;
+    const uint32_t nv_conv = p->K / 32U;
+    const uint32_t nv_val = p->dn_hv * nv_h;
+    const uint32_t ba_stride = HEX2_DELTANET_BA_STRIDE(p->dn_hv);
+    const HVX_Vector *qkv = (const HVX_Vector *)p->src0;
+    const HVX_Vector *z_all = (const HVX_Vector *)p->src1;
+    const float *prm = p->beta;
+    const float a_h = prm[h];
+    const float dt_h = prm[p->dn_hv + h];
+    const HVX_Vector *vnorm = (const HVX_Vector *)(prm + ba_stride);
+    HVX_Vector *S = (HVX_Vector *)(p->dn_ssm_stage + tid * dh * dh);
+    HVX_Vector *dst = (HVX_Vector *)p->dst;
+    HVX_Vector *tiles = (HVX_Vector *)p->a_out;
+    const uint32_t M = p->M;
+    const uint32_t rows = tiles ? ((M + 31U) & ~31U) : M;
+    const float scale = 1.0f / sqrtf((float)dh);
+    const float inv_dh = 1.0f / (float)dh;
+
+    HVX_Vector even[8];
+    for (uint32_t vi = 0U; vi < nv_h; ++vi) even[vi] = Q6_V_vzero();
+
+    for (uint32_t m = 0U; m < rows; ++m) {
+        HVX_Vector y_vec[8];
+        if (m < M) {
+            const HVX_Vector *q_ptr = qkv + m * nv_conv + qk_h * nv_h;
+            const HVX_Vector *k_ptr = qkv + m * nv_conv + (p->dn_hk + qk_h) * nv_h;
+            const HVX_Vector *v_ptr = qkv + m * nv_conv + (2U * p->dn_hk + h) * nv_h;
+            const HVX_Vector *z_ptr = z_all + m * nv_val + h * nv_h;
+            HVX_Vector qv[8], kv[8];
+            float v_loc[256] __attribute__((aligned(128)));
+            HVX_Vector *v_loc_v = (HVX_Vector *)v_loc;
+            for (uint32_t vi = 0U; vi < nv_h; ++vi) {
+                qv[vi] = q_ptr[vi];
+                kv[vi] = k_ptr[vi];
+                v_loc_v[vi] = v_ptr[vi];
+            }
+            const float beta_raw = p->dn_ba[m * ba_stride + h];
+            const float alpha_raw = p->dn_ba[m * ba_stride + p->dn_hv + h];
+            const float beta = 1.0f / (1.0f + expf(-beta_raw));
+            const float ax = alpha_raw + dt_h;
+            const float sp = ax > 20.0f ? ax : log1pf(expf(ax));
+            const HVX_Vector vdecay = splat_f32(expf(a_h * sp));
+
+            float out_s[256] __attribute__((aligned(128)));
+            float ss = 0.0f;
+            for (uint32_t j = 0U; j < dh; ++j) {
+                HVX_Vector *srow = S + j * nv_h;
+                HVX_Vector r[8];
+                r[0] = Q6_Vsf_vmpy_VsfVsf(srow[0], vdecay);
+                HVX_Vector dk = Q6_Vqf32_vmpy_VsfVsf(r[0], kv[0]);
+                for (uint32_t vi = 1U; vi < nv_h; ++vi) {
+                    r[vi] = Q6_Vsf_vmpy_VsfVsf(srow[vi], vdecay);
+                    dk = Q6_Vqf32_vadd_Vqf32Vqf32(dk, Q6_Vqf32_vmpy_VsfVsf(r[vi], kv[vi]));
+                }
+                const float dot_k = hsum_f32_vec(Q6_Vsf_equals_Vqf32(dk));
+                const HVX_Vector vdelta = splat_f32((v_loc[j] - dot_k) * beta);
+                r[0] = Q6_Vsf_vadd_VsfVsf(r[0], Q6_Vsf_vmpy_VsfVsf(vdelta, kv[0]));
+                srow[0] = r[0];
+                HVX_Vector dq = Q6_Vqf32_vmpy_VsfVsf(r[0], qv[0]);
+                for (uint32_t vi = 1U; vi < nv_h; ++vi) {
+                    r[vi] = Q6_Vsf_vadd_VsfVsf(r[vi], Q6_Vsf_vmpy_VsfVsf(vdelta, kv[vi]));
+                    srow[vi] = r[vi];
+                    dq = Q6_Vqf32_vadd_Vqf32Vqf32(dq, Q6_Vqf32_vmpy_VsfVsf(r[vi], qv[vi]));
+                }
+                const float oj = hsum_f32_vec(Q6_Vsf_equals_Vqf32(dq)) * scale;
+                out_s[j] = oj;
+                ss += oj * oj;
+            }
+            const HVX_Vector vinv = splat_f32(1.0f / sqrtf(ss * inv_dh + p->eps));
+            const HVX_Vector *ov = (const HVX_Vector *)out_s;
+            for (uint32_t vi = 0U; vi < nv_h; ++vi) {
+                const HVX_Vector ny = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(ov[vi], vinv), vnorm[vi]);
+                y_vec[vi] = Q6_Vsf_vmpy_VsfVsf(ny, hvx_silu(z_ptr[vi]));
+                if (dst) dst[m * nv_val + h * nv_h + vi] = y_vec[vi];
+            }
+        } else {
+            for (uint32_t vi = 0U; vi < nv_h; ++vi) y_vec[vi] = Q6_V_vzero();
+        }
+        if (tiles) {
+            if (m & 1U) {
+                for (uint32_t vi = 0U; vi < nv_h; ++vi) {
+                    const uint32_t vcol = h * nv_h + vi;
+                    tiles[((m >> 5) * nv_val + vcol) * TILE_VECS + ((m & 31U) >> 1)] =
+                        Q6_Vhf_vcvt_VsfVsf(even[vi], y_vec[vi]);
+                }
+            } else {
+                for (uint32_t vi = 0U; vi < nv_h; ++vi) even[vi] = y_vec[vi];
+            }
+        }
+    }
+}
+
+static void worker_deltanet_step(hex2_hvx_pool_t *p, uint32_t tid) {
+    if (tid >= p->dn_wave_heads) return;
+    switch (p->dn_dh / 32U) {
+        case 1: deltanet_step_head(p, tid, 1); break;
+        case 2: deltanet_step_head(p, tid, 2); break;
+        case 3: deltanet_step_head(p, tid, 3); break;
+        case 4: deltanet_step_head(p, tid, 4); break;
+        case 6: deltanet_step_head(p, tid, 6); break;
+        case 8: deltanet_step_head(p, tid, 8); break;
+        default: deltanet_step_head(p, tid, p->dn_dh / 32U); break;
+    }
+}
+
 /* RMSNorm of row pairs into FP16 activation tiles and/or FP32 rows */
 static void worker_pf_pack(hex2_hvx_pool_t *p, uint32_t tid) {
     const uint32_t nv = p->K / 32U, pairs = ((p->M + 31U) & ~31U) / 2U;
@@ -4115,6 +4286,8 @@ static void hvx_worker_entry(void *arg) {
             case HEX2_JOB_EXPORT:  worker_export(p, tid); break;
             case HEX2_JOB_ADD:     worker_add(p, tid); break;
             case HEX2_JOB_SHORTCONV: worker_shortconv(p, tid); break;
+            case HEX2_JOB_DELTANET_CONV: worker_deltanet_conv(p, tid); break;
+            case HEX2_JOB_DELTANET_STEP: worker_deltanet_step(p, tid); break;
             case HEX2_JOB_PF_PACK: worker_pf_pack(p, tid); break;
             case HEX2_JOB_PF_NORM: worker_pf_norm(p, tid); break;
             case HEX2_JOB_PF_DEQ:  worker_pf_deq(p, tid); break;

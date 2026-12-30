@@ -1085,12 +1085,77 @@ static void test_window_gate(uint32_t fmt, int swa, int per_head, int scale_embd
     free(tiles.data);
 }
 
+static void test_deltanet(void) {
+    enum { D = 64, HK = 2, HV = 4, DH = 32, KD = HK * DH, VD = HV * DH, CD = 2 * KD + VD, BA = 32, TAPS = 4, M = 4 };
+    float x[M * D], y_batch[M * D], y_seq[M * D], y_nowrite[D];
+    float w_qkv[CD * D], w_z[VD * D], w_ba[BA * D], w_out[D * VD];
+    float conv_w[TAPS * CD], params[BA + DH];
+    rng_state = 0x51A7E35U;
+    for (unsigned i = 0; i < M * D; ++i) x[i] = rng_f32(0.5f);
+    for (unsigned i = 0; i < CD * D; ++i) w_qkv[i] = rng_f32(0.25f);
+    for (unsigned i = 0; i < VD * D; ++i) w_z[i] = rng_f32(0.25f);
+    for (unsigned i = 0; i < BA * D; ++i) w_ba[i] = rng_f32(0.25f);
+    for (unsigned i = 0; i < D * VD; ++i) w_out[i] = rng_f32(0.15f);
+    for (unsigned i = 0; i < TAPS * CD; ++i) conv_w[i] = rng_f32(0.5f);
+    memset(params, 0, sizeof(params));
+    for (unsigned h = 0; h < HV; ++h) {
+        params[h] = -(0.2f + 0.1f * (float)h); /* ssm_a < 0 */
+        params[HV + h] = -0.3f + 0.2f * (float)h; /* ssm_dt_bias */
+    }
+    for (unsigned i = 0; i < DH; ++i) params[BA + i] = 0.8f + 0.01f * (float)i; /* ssm_norm */
+
+    buf_t sram = {0}, tiles = {0}, vocab = {0};
+    const uint32_t conv_off = buf_append(&sram, conv_w, sizeof(conv_w), 128);
+    const uint32_t prm_off  = buf_append(&sram, params, sizeof(params), 128);
+    hex2_header_t h = { .magic = HEX2_MAGIC, .version = HEX2_VERSION, .n_layers = 1, .dim = D,
+        .ffn_dim = D, .n_heads = 1, .n_kv_heads = 1, .head_dim = D, .max_seq = M + 4,
+        .n_instructions = 5, .rms_eps = 1e-6f };
+    hex2_ext_hdr_t ext = { .magic = HEX2_EXT_MAGIC, .size = 128, .shortconv_l_cache = TAPS,
+        .n_conv_layers = 1, .pad = HEX2_DELTANET_PACK(HV, HK, DH) };
+    hex2_vm_inst_t prog[] = {
+        q4_mm(&tiles, w_qkv, CD, D, HEX2_SLOT_X, HEX2_SLOT_Q),
+        q4_mm(&tiles, w_z,   VD, D, HEX2_SLOT_X, HEX2_SLOT_K),
+        q4_mm(&tiles, w_ba,  BA, D, HEX2_SLOT_X, HEX2_SLOT_V),
+        mk_inst(HEX2_OP_DELTANET, 0, (uint16_t)((HV << 8) | HK), 0, VD, TAPS, 0, 0, conv_off, prm_off),
+        q4_mm(&tiles, w_out, D, VD, HEX2_SLOT_XNORM, HEX2_SLOT_X),
+    };
+    prog[4].flags |= HEX2_MM_ADD_TO_DST;
+    size_t size;
+    uint8_t *image = build_hex2_blob(&h, &ext, prog, 5, NULL, &sram, &tiles, &vocab, &size);
+    hex2_ref_vm_t *vm = hex2_ref_vm_open_mem(image, size, 0, HEX2_KV_Q8_0);
+    assert(vm);
+    /* Batched prefill M=4 */
+    assert(!hex2_ref_vm_step(vm, x, y_batch, M, 0));
+    /* Sequential decode M=1 x 4 must match batched prefill */
+    for (unsigned t = 0; t < M; ++t)
+        assert(!hex2_ref_vm_step(vm, x + t * D, y_seq + t * D, 1, t));
+    for (unsigned i = 0; i < M * D; ++i)
+        assert(fabsf(y_batch[i] - y_seq[i]) < 1e-5f);
+    /* NO_WRITE preserves state across repeated calls */
+    prog[3].flags = HEX2_SC_NO_WRITE;
+    free(image);
+    hex2_ref_vm_close(vm);
+    image = build_hex2_blob(&h, &ext, prog, 5, NULL, &sram, &tiles, &vocab, &size);
+    vm = hex2_ref_vm_open_mem(image, size, 0, HEX2_KV_Q8_0);
+    assert(vm);
+    assert(!hex2_ref_vm_step(vm, x, y_seq, 1, 0));
+    assert(!hex2_ref_vm_step(vm, x, y_nowrite, 1, 1));
+    for (unsigned i = 0; i < D; ++i)
+        assert(fabsf(y_seq[i] - y_nowrite[i]) < 1e-6f);
+    hex2_ref_vm_close(vm);
+    free(image);
+    free(sram.data);
+    free(tiles.data);
+    puts("[PASS] DeltaNet: batched M=4 vs sequential M=1 parity, grouped H_v>H_k, and NO_WRITE passed");
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) return run_cli(argc, argv);
     test_fp16();
     test_all_5_tile_formats();
     test_dense_kv_q8_vs_q4();
     test_shortconv();
+    test_deltanet();
     test_geglu_post_norm();
     for (int local = 0; local <= 1; ++local) {
         test_window_gate(HEX2_KV_Q8_0, local, 1, 0);

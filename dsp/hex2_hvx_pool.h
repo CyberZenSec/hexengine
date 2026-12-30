@@ -44,6 +44,8 @@ typedef enum {
     HEX2_JOB_PF_PACK       = 28, /* FP32 rows -> FP16 activation tiles */
     HEX2_JOB_RMSNORM_QUANT = 29, /* Fused RMSNorm -> FP32 dst + per-32/256 int8 aq/as/asum16 */
     HEX2_JOB_SWIGLU_QUANT  = 30, /* Fused SwiGLU/GeGLU -> FP32 dst + per-32/256 int8 aq/as/asum16 */
+    HEX2_JOB_DELTANET_CONV = 31, /* DeltaNet causal conv1d + SiLU + per-head Q/K L2-norm */
+    HEX2_JOB_DELTANET_STEP = 32, /* DeltaNet recurrent state update + gated RMSNorm -> dst / pf_a */
     HEX2_JOB_QUIT    = 99,
 } hex2_hvx_job_kind_t;
 
@@ -62,6 +64,10 @@ typedef struct {
     float        eps;
     float       *conv_state;    /* chronological VTCM rows, oldest first */
     uint32_t     d_conv, skip_state_write;
+    /* DeltaNet parameters */
+    uint32_t     dn_hv, dn_hk, dn_dh, dn_h0, dn_wave_heads;
+    const float *dn_ba;         /* SLOT_V: [M x align32(2*H_v)] */
+    float       *dn_ssm_stage;  /* VTCM [dn_wave_heads x dh x dh] */
 
     /* Quantized activations (cached DDR: the GEMV reads them with scalar loads, which stall on VTCM):
      * token m at aq + m*act_stride, as + m*act_stride/32, asum16 + m*act_stride/16 */

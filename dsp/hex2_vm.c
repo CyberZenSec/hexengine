@@ -127,7 +127,8 @@ typedef struct {
     uint32_t  m_cap;
     uint8_t  *conv_slab, *conv_stage;
     uint32_t  conv_bytes, conv_layer_bytes, conv_stage_bytes, conv_hist_bytes, n_conv_layers, n_conv_slots, d_conv;
-    uint32_t  dn_spec, dn_hv, dn_hk, dn_dh, dn_conv_dim, dn_val_dim, dn_stage_heads;
+    uint32_t  dn_spec, dn_hv, dn_hk, dn_dh, dn_conv_dim, dn_val_dim, dn_stage_heads, dn_stage_bufs;
+    float    *dn_ddr_scratch; /* cached DDR [dn_stage_heads x 2 x 32 x dn_dh] for chunkwise prefill */
     hex2_step_desc_t *step;
     float    *slot[HEX2_N_SLOTS];
     uint8_t  *kv_stage;
@@ -247,6 +248,8 @@ typedef struct {
     uint32_t pq;            /* next chunk to issue */
     uint32_t chunk_seq[HEX2_RING_SLOTS];
     uint32_t kv_issued, kv_seq, kv_has_seq;
+    uint32_t dn_issued, dn_done;
+    uint32_t dn_hist_seq, dn_scale_seq, dn_w0_seq;
     /* consumer */
     uint32_t consumed;
     uint32_t dyn_chunks;
@@ -285,7 +288,9 @@ static void ctx_cleanup(hex2_ctx_t *ctx) {
     ctx->conv_bytes = 0U;
     ctx->conv_layer_bytes = ctx->conv_stage_bytes = ctx->conv_hist_bytes = 0U;
     ctx->n_conv_layers = ctx->n_conv_slots = ctx->d_conv = 0U;
-    ctx->dn_spec = ctx->dn_hv = ctx->dn_hk = ctx->dn_dh = ctx->dn_conv_dim = ctx->dn_val_dim = ctx->dn_stage_heads = 0U;
+    ctx->dn_spec = ctx->dn_hv = ctx->dn_hk = ctx->dn_dh = ctx->dn_conv_dim = ctx->dn_val_dim = ctx->dn_stage_heads = ctx->dn_stage_bufs = 0U;
+    free(ctx->dn_ddr_scratch);
+    ctx->dn_ddr_scratch = NULL;
     while (ctx->n_slabs) {
         const uint32_t i = --ctx->n_slabs;
         hex2_hap_munmap(ctx->slab[i], ctx->slab_bytes[i]);
@@ -862,8 +867,17 @@ AEEResult hex2_init_session(
             }
             hist_bytes = hex2_conv_hist_bytes(ct->d_conv, expect_dim);
             stride = hex2_conv_layer_bytes(ct->d_conv, expect_dim, spec);
-            stage_heads = (hv < 4U) ? hv : 4U;
-            stage_bytes = align4k(hist_bytes + stage_heads * dh * dh * 4U);
+            stage_heads = (dh == 128U && hv >= 8U) ? 8U : ((hv < 4U) ? hv : 4U);
+            const uint32_t dn_head_bytes = (dh == 128U) ? 32768U : (dh * dh * 4U);
+            const uint32_t wave_bytes = stage_heads * dn_head_bytes;
+            const uint32_t scale_bytes = (dh == 128U) ? ((hv * 4U + 127U) & ~127U) : 0U;
+            /* Double-buffer 32 KiB HMX-aligned S_T waves (2x256 KiB = 512 KiB = 2 waves for hv=16!) + per-head scales! */
+            const uint32_t nbufs = (hv > stage_heads) ? 2U : 1U;
+            stage_bytes = align4k(hist_bytes + nbufs * wave_bytes + scale_bytes);
+            ctx->dn_stage_bufs = nbufs;
+            const uint32_t ddr_heads = (stage_heads < 4U) ? stage_heads : 4U;
+            ctx->dn_ddr_scratch = (float *)memalign(128, (size_t)ddr_heads * 2U * 32U * dh * sizeof(float));
+            if (!ctx->dn_ddr_scratch) { ctx_cleanup(ctx); return AEE_ENOMEMORY; }
         } else {
             hist_bytes = align4k(ct->d_conv * expect_dim * 4U);
             stride = hist_bytes;
@@ -1377,6 +1391,8 @@ static inline uint32_t kv_first(uint32_t pos, uint32_t window) {
     return window && pos + 1U > window ? pos + 1U - window : 0U;
 }
 
+static inline uint8_t *conv_layer(hex2_ctx_t *ctx, uint32_t slot, uint32_t layer);
+
 /* Issue every DMA whose destination is free, in program order */
 static void stream_pump(hex2_stream_t *s) {
     hex2_ctx_t *ctx = s->ctx;
@@ -1425,6 +1441,33 @@ static void stream_pump(hex2_stream_t *s) {
             if (rows) s->kv_seq = kv_copy_dim(s, kv_window_dim(s, 0, s->cross_kv_dim), 0, ctx->cross_kv[ins->layer], 0, rows, s->cross_kv_dim);
             s->kv_has_seq = rows != 0;
             s->kv_issued++;
+        } else if (ins->op == HEX2_OP_DELTANET) {
+            if (s->dn_issued == s->dn_done) {
+                if (s->conv_pending && !hex2_dmaq_done(&ctx->dmaq, s->conv_seq)) return;
+                s->conv_pending = 0U;
+                const uint32_t use_fp16_s = (ctx->dn_dh == 128U) ? 1U : 0U;
+                const uint32_t head_bytes = use_fp16_s ? 32768U : (ctx->dn_dh * ctx->dn_dh * 4U);
+                const uint32_t nbufs = ctx->dn_stage_bufs ? ctx->dn_stage_bufs : 1U;
+                const uint32_t wave_stride = ctx->dn_stage_heads * head_bytes;
+                const uint32_t scale_bytes = use_fp16_s ? ((ctx->dn_hv * 4U + 127U) & ~127U) : 0U;
+                const uint32_t w0_heads = (ctx->dn_hv < ctx->dn_stage_heads) ? ctx->dn_hv : ctx->dn_stage_heads;
+                const uint32_t w0_bytes = w0_heads * head_bytes;
+                uint8_t *layer = conv_layer(ctx, s->conv_slot, ins->layer);
+                uint8_t *ssm_buf0 = ctx->conv_stage + ctx->conv_hist_bytes;
+                uint8_t *scale_buf = ctx->conv_stage + ctx->conv_hist_bytes + nbufs * wave_stride;
+                uint8_t *ddr_scales = layer + ctx->conv_hist_bytes + ctx->dn_hv * head_bytes;
+                s->dn_hist_seq = hex2_dmaq_push(&ctx->dmaq, ctx->conv_stage, layer, ctx->conv_hist_bytes);
+                s->bytes += ctx->conv_hist_bytes;
+                if (scale_bytes) {
+                    s->dn_scale_seq = hex2_dmaq_push(&ctx->dmaq, scale_buf, ddr_scales, scale_bytes);
+                    s->bytes += scale_bytes;
+                }
+                s->dn_w0_seq = hex2_dmaq_push(&ctx->dmaq, ssm_buf0, layer + ctx->conv_hist_bytes, w0_bytes);
+                s->bytes += w0_bytes;
+                s->dn_issued++;
+            }
+            /* Fence future weight DMAs behind this DeltaNet layer until run_deltanet launches its final wave. */
+            return;
         }
         s->pp++;
     }
@@ -3215,7 +3258,7 @@ static inline void tap_on_layer(hex2_tap_t *__restrict t, hex2_stream_t *__restr
 
 /* The slab is DMA-only. Even a checkpoint copy must bounce through VTCM
  * because the DMA queue bypasses the DSP caches. */
-static uint8_t *conv_layer(hex2_ctx_t *ctx, uint32_t slot, uint32_t layer) {
+static inline uint8_t *conv_layer(hex2_ctx_t *ctx, uint32_t slot, uint32_t layer) {
     return ctx->conv_slab + (slot * ctx->n_conv_layers + layer) * ctx->conv_layer_bytes;
 }
 
@@ -3281,15 +3324,42 @@ static void run_shortconv(hex2_stream_t *s, const hex2_vm_inst_t *ins, float *co
     }
 }
 
-static void run_deltanet(hex2_stream_t *s, const hex2_header_t *hdr, const hex2_vm_inst_t *ins, float *const *slot) {
+static void run_deltanet(hex2_stream_t *s, const hex2_header_t *hdr, const hex2_vm_inst_t *ins, float *const *slot, uint32_t quant_ablk) {
     hex2_ctx_t *ctx = s->ctx;
     hex2_hvx_pool_t *p = &ctx->hvx_pool;
     uint8_t *layer = conv_layer(ctx, s->conv_slot, ins->layer);
     const uint32_t no_write = (ins->flags & HEX2_SC_NO_WRITE) ? 1U : 0U;
-    if (s->conv_pending) stream_wait(s, s->conv_seq);
-    /* Phase 1: stream conv history into VTCM, run causal conv1d + SiLU + Q/K L2-norm in-place in SLOT_Q */
-    stream_wait(s, hex2_dmaq_push(&ctx->dmaq, ctx->conv_stage, layer, ctx->conv_hist_bytes));
-    s->bytes += ctx->conv_hist_bytes;
+    const uint32_t use_fp16_s = (ctx->dn_dh == 128U) ? 1U : 0U;
+    const uint32_t head_bytes = use_fp16_s ? 32768U : (ctx->dn_dh * ctx->dn_dh * 4U);
+    const uint32_t wave_stride = ctx->dn_stage_heads * head_bytes;
+    const uint32_t nbufs = ctx->dn_stage_bufs ? ctx->dn_stage_bufs : 1U;
+    const uint32_t scale_bytes = use_fp16_s ? ((ctx->dn_hv * 4U + 127U) & ~127U) : 0U;
+    uint8_t *ssm_buf[2] = {
+        ctx->conv_stage + ctx->conv_hist_bytes,
+        ctx->conv_stage + ctx->conv_hist_bytes + (nbufs > 1U ? wave_stride : 0U),
+    };
+    uint8_t *scale_buf = ctx->conv_stage + ctx->conv_hist_bytes + nbufs * wave_stride;
+    uint8_t *ddr_scales = layer + ctx->conv_hist_bytes + ctx->dn_hv * head_bytes;
+
+    /* Phase 1: stream_pump already prefetched conv_hist, s_scales, and wave-0 S_T ahead of future matmuls! */
+    while (s->dn_issued <= s->dn_done) {
+        stream_pump(s);
+        if (s->dn_issued <= s->dn_done && s->conv_pending) {
+            stream_wait(s, s->conv_seq);
+            s->conv_pending = 0U;
+        }
+    }
+    const uint32_t hist_seq = s->dn_hist_seq;
+    const uint32_t scale_rd_seq = s->dn_scale_seq;
+    uint32_t rd_seq[2] = { s->dn_w0_seq, 0U };
+    uint32_t wb_seq[2] = { 0U, 0U };
+    uint32_t wb_pend[2] = { 0U, 0U };
+    if (ctx->sram_stream) {
+        hex2_l2fetch_1d(ctx->sram_base + ins->aux0, (ctx->d_conv + 1U) * ctx->dn_conv_dim * 4U);
+        hex2_l2fetch_1d(ctx->sram_base + ins->aux1, HEX2_DELTANET_PARAMS_FLOATS(ctx->dn_hv, ctx->dn_dh) * 4U);
+    }
+
+    stream_wait(s, hist_seq);
     p->M = s->M;
     p->K = ctx->dn_conv_dim;
     p->dst = slot[HEX2_SLOT_Q];
@@ -3306,38 +3376,173 @@ static void run_deltanet(hex2_stream_t *s, const hex2_header_t *hdr, const hex2_
         (void)hex2_dmaq_push(&ctx->dmaq, layer, ctx->conv_stage, ctx->conv_hist_bytes);
         s->bytes += ctx->conv_hist_bytes;
     }
-    /* Phase 2: stream S[dh x dh] in waves of dn_stage_heads (4 heads = 256 KiB VTCM) */
-    uint8_t *ssm_stage = ctx->conv_stage + ctx->conv_hist_bytes;
-    const uint32_t head_bytes = ctx->dn_dh * ctx->dn_dh * 4U;
-    uint32_t wb_seq = 0U, wb_pend = 0U;
+    if (scale_bytes) stream_wait(s, scale_rd_seq);
+    p->dn_s_scales = scale_bytes ? (float *)scale_buf : NULL;
+
+    /* Phase 2: double-buffered ping-pong DMA || HVX over S_T waves.
+     * Prefill with M >= 4 and dh == 128 runs chunkwise WY-form on HMX (using idle pf_e[0] VTCM scratch, 4 heads/batch)! */
+    const uint32_t hmx_head_bytes = 42U * HEX2_HMX_TILE_BYTES;
+    const uint32_t hmx_batch = (ctx->dn_stage_heads < 4U) ? ctx->dn_stage_heads : 4U;
+    const uint32_t use_hmx = (s->prefill && s->M >= 4U && ctx->dn_dh == 128U && ctx->hmx_locked &&
+                              ctx->pf.e_bytes >= hmx_batch * hmx_head_bytes && ctx->dn_ddr_scratch) ? 1U : 0U;
+    const uint32_t chunk_need = ctx->dn_stage_heads * 3U * 32U * ctx->dn_dh * 4U;
+    const uint32_t use_chunk = (!use_hmx && !use_fp16_s && s->prefill && s->M >= 4U && ctx->pf.e_bytes >= chunk_need && ctx->dn_ddr_scratch) ? 1U : 0U;
+    const uint32_t job_kind = use_chunk ? HEX2_JOB_DELTANET_CHUNK : HEX2_JOB_DELTANET_STEP;
+    if (use_hmx) hmx_ensure_bias(ctx, ctx->pf_bias, HEX2_HMX_BIAS_FP16, 0U);
     p->src0 = slot[HEX2_SLOT_Q];
     p->src1 = slot[HEX2_SLOT_K];
     p->dn_ba = slot[HEX2_SLOT_V];
     p->beta = (const float *)(ctx->sram_base + ins->aux1);
-    p->dn_ssm_stage = (float *)ssm_stage;
     p->dst = s->prefill ? NULL : slot[HEX2_SLOT_XNORM];
     p->a_out = s->prefill ? ctx->pf_a : NULL;
-    for (uint32_t h0 = 0U; h0 < ctx->dn_hv; h0 += ctx->dn_stage_heads) {
+    p->dn_quant_ablk = (!s->prefill && quant_ablk == 32U) ? 32U : 0U;
+    p->dn_chunk_scratch = (use_hmx || use_chunk) ? ctx->pf_e[0] : NULL;
+    p->dn_ddr_scratch = ctx->dn_ddr_scratch;
+
+    uint32_t last_wb_seq = 0U, last_wb_pend = 0U;
+    const uint32_t n_waves = (ctx->dn_hv + ctx->dn_stage_heads - 1U) / ctx->dn_stage_heads;
+    for (uint32_t w = 0U; w < n_waves; ++w) {
+        const uint32_t buf = (nbufs > 1U) ? (w & 1U) : 0U;
+        const uint32_t h0 = w * ctx->dn_stage_heads;
         const uint32_t wh = (ctx->dn_hv - h0 < ctx->dn_stage_heads) ? (ctx->dn_hv - h0) : ctx->dn_stage_heads;
         const uint32_t wbytes = wh * head_bytes;
         uint8_t *ddr_s = layer + ctx->conv_hist_bytes + h0 * head_bytes;
-        if (wb_pend) {
-            stream_wait(s, wb_seq);
-            wb_pend = 0U;
-        }
-        stream_wait(s, hex2_dmaq_push(&ctx->dmaq, ssm_stage, ddr_s, wbytes));
-        s->bytes += wbytes;
-        p->dn_h0 = h0;
-        p->dn_wave_heads = wh;
-        pool_run(s, HEX2_JOB_DELTANET_STEP);
-        if (!no_write) {
-            wb_seq = hex2_dmaq_push(&ctx->dmaq, ddr_s, ssm_stage, wbytes);
+
+        /* Ensure this wave's DMA read has landed */
+        if (w > 0U && nbufs == 1U) {
+            if (wb_pend[0]) { stream_wait(s, wb_seq[0]); wb_pend[0] = 0U; }
+            rd_seq[0] = hex2_dmaq_push(&ctx->dmaq, ssm_buf[0], ddr_s, wbytes);
             s->bytes += wbytes;
-            wb_pend = 1U;
+        }
+        stream_wait(s, rd_seq[buf]);
+
+        /* Prefetch wave w+1 into the alternate buffer while HVX/HMX computes wave w! */
+        if (nbufs > 1U && w + 1U < n_waves) {
+            const uint32_t nbuf = buf ^ 1U;
+            const uint32_t nh0 = (w + 1U) * ctx->dn_stage_heads;
+            const uint32_t nwh = (ctx->dn_hv - nh0 < ctx->dn_stage_heads) ? (ctx->dn_hv - nh0) : ctx->dn_stage_heads;
+            const uint32_t nwbytes = nwh * head_bytes;
+            if (wb_pend[nbuf]) { stream_wait(s, wb_seq[nbuf]); wb_pend[nbuf] = 0U; }
+            rd_seq[nbuf] = hex2_dmaq_push(&ctx->dmaq, ssm_buf[nbuf], layer + ctx->conv_hist_bytes + nh0 * head_bytes, nwbytes);
+            s->bytes += nwbytes;
+            /* Once the final wave's read is queued, release stream_pump so ssm_out prefetches across waves w & w+1!
+             * All final writebacks are strictly FIFO-ordered behind s->conv_seq so no wb_seq[other] wait is needed. */
+            if (w + 1U == n_waves - 1U) {
+                s->dn_done++;
+                s->pp++;
+                stream_pump(s);
+            }
+        } else if (n_waves == 1U) {
+            s->dn_done++;
+            s->pp++;
+            stream_pump(s);
+        }
+
+        if (use_hmx) {
+            for (uint32_t b0 = 0U; b0 < wh; b0 += 4U) {
+                const uint32_t sub = (wh - b0 < 4U) ? (wh - b0) : 4U;
+                uint8_t *sub_ssm = ssm_buf[buf] + (size_t)b0 * head_bytes;
+                p->dn_ssm_stage = (float *)sub_ssm;
+                p->dn_h0 = h0 + b0;
+                p->dn_wave_heads = sub;
+                for (uint32_t m0 = 0U; m0 < s->M; m0 += 32U) {
+                    const uint32_t C = (s->M - m0 < 32U) ? (s->M - m0) : 32U;
+                    p->dn_m0 = m0;
+                    p->dn_c = C;
+                    pool_run(s, HEX2_JOB_DELTANET_HMX_PREP);
+                    /* HMX Pass 1: C_KS = A_K @ W_S, C_QS = A_Q @ W_S, C_KK = A_K @ W_KT, C_QK = A_Q @ W_KT */
+                    for (uint32_t b = 0U; b < sub; ++b) {
+                        uint8_t *hb = ctx->pf_e[0] + (size_t)b * hmx_head_bytes;
+                        const uint8_t *A_K  = hb + 0U  * HEX2_HMX_TILE_BYTES;
+                        const uint8_t *A_Q  = hb + 4U  * HEX2_HMX_TILE_BYTES;
+                        const uint8_t *W_S  = sub_ssm + (size_t)b * head_bytes;
+                        const uint8_t *W_KT = hb + 24U * HEX2_HMX_TILE_BYTES;
+                        uint8_t *C_KS = hb + 32U * HEX2_HMX_TILE_BYTES;
+                        uint8_t *C_QS = hb + 36U * HEX2_HMX_TILE_BYTES;
+                        uint8_t *C_KK = hb + 40U * HEX2_HMX_TILE_BYTES;
+                        uint8_t *C_QK = hb + 41U * HEX2_HMX_TILE_BYTES;
+                        for (uint32_t nt = 0U; nt < 4U; ++nt) {
+                            const uint8_t *ws_n = W_S + (size_t)nt * 4U * HEX2_HMX_TILE_BYTES;
+                            __asm__ volatile("mxclracc.hf" ::: "memory");
+                            hmx_dot_hf(A_K, ws_n, 4U * HEX2_HMX_TILE_BYTES - 1U);
+                            hmx_store_hf(C_KS + (size_t)nt * HEX2_HMX_TILE_BYTES);
+                            __asm__ volatile("mxclracc.hf" ::: "memory");
+                            hmx_dot_hf(A_Q, ws_n, 4U * HEX2_HMX_TILE_BYTES - 1U);
+                            hmx_store_hf(C_QS + (size_t)nt * HEX2_HMX_TILE_BYTES);
+                        }
+                        __asm__ volatile("mxclracc.hf" ::: "memory");
+                        hmx_dot_hf(A_K, W_KT, 4U * HEX2_HMX_TILE_BYTES - 1U);
+                        hmx_store_hf(C_KK);
+                        __asm__ volatile("mxclracc.hf" ::: "memory");
+                        hmx_dot_hf(A_Q, W_KT, 4U * HEX2_HMX_TILE_BYTES - 1U);
+                        hmx_store_hf(C_QK);
+                    }
+                    __asm__ volatile("syncht" ::: "memory");
+
+                    pool_run(s, HEX2_JOB_DELTANET_HMX_MID);
+                    /* HMX Pass 2a: C_WD = A_T @ W_BRHS */
+                    for (uint32_t b = 0U; b < sub; ++b) {
+                        uint8_t *hb = ctx->pf_e[0] + (size_t)b * hmx_head_bytes;
+                        uint8_t *C_WD         = hb + 0U  * HEX2_HMX_TILE_BYTES;
+                        const uint8_t *W_BRHS = hb + 32U * HEX2_HMX_TILE_BYTES;
+                        const uint8_t *A_T    = hb + 40U * HEX2_HMX_TILE_BYTES;
+                        for (uint32_t nt = 0U; nt < 4U; ++nt) {
+                            __asm__ volatile("mxclracc.hf" ::: "memory");
+                            hmx_dot_hf(A_T, W_BRHS + (size_t)nt * HEX2_HMX_TILE_BYTES, HEX2_HMX_TILE_BYTES - 1U);
+                            hmx_store_hf(C_WD + (size_t)nt * HEX2_HMX_TILE_BYTES);
+                        }
+                    }
+                    __asm__ volatile("syncht" ::: "memory");
+                    /* HMX Pass 2b: C_OI = A_P @ C_WD, C_DS = A_KD_T @ C_WD */
+                    const uint32_t do_ds = !(no_write && m0 + C >= s->M);
+                    for (uint32_t b = 0U; b < sub; ++b) {
+                        uint8_t *hb = ctx->pf_e[0] + (size_t)b * hmx_head_bytes;
+                        const uint8_t *C_WD   = hb + 0U  * HEX2_HMX_TILE_BYTES;
+                        uint8_t *C_OI         = hb + 4U  * HEX2_HMX_TILE_BYTES;
+                        uint8_t *C_DS         = hb + 8U  * HEX2_HMX_TILE_BYTES;
+                        const uint8_t *A_KD_T = hb + 28U * HEX2_HMX_TILE_BYTES;
+                        const uint8_t *A_P    = hb + 41U * HEX2_HMX_TILE_BYTES;
+                        for (uint32_t nt = 0U; nt < 4U; ++nt) {
+                            const uint8_t *wd_n = C_WD + (size_t)nt * HEX2_HMX_TILE_BYTES;
+                            __asm__ volatile("mxclracc.hf" ::: "memory");
+                            hmx_dot_hf(A_P, wd_n, HEX2_HMX_TILE_BYTES - 1U);
+                            hmx_store_hf(C_OI + (size_t)nt * HEX2_HMX_TILE_BYTES);
+                            if (do_ds) {
+                                for (uint32_t mt = 0U; mt < 4U; ++mt) {
+                                    __asm__ volatile("mxclracc.hf" ::: "memory");
+                                    hmx_dot_hf(A_KD_T + (size_t)mt * HEX2_HMX_TILE_BYTES, wd_n, HEX2_HMX_TILE_BYTES - 1U);
+                                    hmx_store_hf(C_DS + ((size_t)mt * 4U + nt) * HEX2_HMX_TILE_BYTES);
+                                }
+                            }
+                        }
+                    }
+                    __asm__ volatile("syncht" ::: "memory");
+                    pool_run(s, HEX2_JOB_DELTANET_HMX_OUT);
+                }
+            }
+        } else {
+            p->dn_ssm_stage = (float *)ssm_buf[buf];
+            p->dn_h0 = h0;
+            p->dn_wave_heads = wh;
+            pool_run(s, job_kind);
+        }
+
+        if (!no_write) {
+            wb_seq[buf] = hex2_dmaq_push(&ctx->dmaq, ddr_s, ssm_buf[buf], wbytes);
+            s->bytes += wbytes;
+            wb_pend[buf] = 1U;
+            last_wb_seq = wb_seq[buf];
+            last_wb_pend = 1U;
         }
     }
-    s->conv_pending = wb_pend;
-    s->conv_seq = wb_seq;
+    /* Strictly FIFO dmaq: all prior wave writebacks complete before scale_wb/last_wb_seq! */
+    if (!no_write && scale_bytes) {
+        last_wb_seq = hex2_dmaq_push(&ctx->dmaq, ddr_scales, scale_buf, scale_bytes);
+        s->bytes += scale_bytes;
+        last_wb_pend = 1U;
+    }
+    s->conv_pending = last_wb_pend;
+    s->conv_seq = last_wb_seq;
 }
 
 /* Prefill step: FP16 HMX matmuls on dequantized exact tiles, FP32 residual / attention (see the file
@@ -3574,7 +3779,7 @@ static int step_exec_prefill(hex2_ctx_t *ctx, hex2_step_desc_t *step, uint64_t t
             if (__builtin_expect(prof_on, 0))
                 op_prof_add_op(op_prof, op_prof_vm_slot(ins->op), HAP_perf_get_qtimer_count() - ts);
         } else if (ins->op == HEX2_OP_DELTANET) {
-            run_deltanet(&s, hdr, ins, slot);
+            run_deltanet(&s, hdr, ins, slot, 0U);
             xn_a = ctx->pf_a;
             xn_k = ins->n;
             a_holds_out = au8_valid = 0U;
@@ -4294,8 +4499,15 @@ static int step_exec(hex2_ctx_t *ctx) {
             if (__builtin_expect(prof_on, 0))
                 op_prof_add_op(op_prof, op_prof_vm_slot(ins->op), HAP_perf_get_qtimer_count() - ts);
         } else if (ins->op == HEX2_OP_DELTANET) {
-            run_deltanet(&s, hdr, ins, ctx->slot);
-            qsrc = 0xFFFFFFFFU;
+            const uint32_t ablk = (!dump && ctx->dn_dh == 128U) ? lookahead_quant_ablk(s.prog, s.n_inst, pc, ins->n) : 0U;
+            if (ablk == 32U) set_quant_params(ctx, 32U, 0U);
+            run_deltanet(&s, hdr, ins, ctx->slot, ablk);
+            if (ablk == 32U) {
+                qsrc = HEX2_SLOT_XNORM | (32U << 8);
+                qsrc_k = ins->n;
+            } else {
+                qsrc = 0xFFFFFFFFU;
+            }
             dump_slot = HEX2_SLOT_XNORM;
             dump_width = ins->n;
             if (__builtin_expect(prof_on, 0))

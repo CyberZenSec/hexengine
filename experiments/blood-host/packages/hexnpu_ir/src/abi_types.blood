@@ -71,9 +71,12 @@ pub fn deltanet_layer_bytes(d_conv: u32, conv_dim: u32, spec: u32) -> u64 {
 pub fn deltanet_stage_bytes(d_conv: u32, conv_dim: u32, spec: u32) -> u64 {
     if spec == 0u32 || d_conv == 0u32 { return 0u64 }
     let hv = deltanet_hv(spec)
-    let sh = if hv < 4u32 { hv } else { 4u32 }
     let dh = deltanet_dhead(spec).to_u64()
-    let b = deltanet_conv_hist_bytes(d_conv, conv_dim) + sh.to_u64() * dh * dh * 4u64
+    let sh = if dh == 128u64 && hv >= 8u32 { 8u32 } else if hv < 4u32 { hv } else { 4u32 }
+    let nbufs = if hv > sh { 2u64 } else { 1u64 }
+    let head_b = if dh == 128u64 { 32768u64 } else { dh * dh * 4u64 }
+    let scale_b = if dh == 128u64 { ((hv.to_u64() * 4u64 + 127u64) / 128u64) * 128u64 } else { 0u64 }
+    let b = deltanet_conv_hist_bytes(d_conv, conv_dim) + nbufs * sh.to_u64() * head_b + scale_b
     (b + 4095u64) / 4096u64 * 4096u64
 }
 

@@ -658,6 +658,11 @@ test "NPU-only tuned recipes use portable weights on small VTCM targets" {
         profile.caps.vtcm_bytes = 4194304
         assert !compile_opts_effective_policy(profile_options(tuned, profile)).use_hmx
     }
+    // Hexagon v73 (supports_hmx_bits=false) clamps native HMX bit-packed policies to portable weights.
+    let v73 = hexnpu_ir.ChipProfile { supports_hmx_bits: false, ..hexnpu_ir.snapdragon_x2_elite_profile() }
+    let hmx_opts = CompileOptions { policy: .HmxA1Mixed, ..dense_loop_options() }
+    let clamped = compile_opts_effective_policy(profile_options(hmx_opts, v73))
+    assert !clamped.use_hmx && clamped.downpack_mid_q6k
 }
 
 test "native decision detection accepts protocol and Liquid family tags" {

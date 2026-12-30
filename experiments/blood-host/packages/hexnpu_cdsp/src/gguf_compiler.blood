@@ -481,9 +481,17 @@ pub fn CompileOptions.for_arch(opts: CompileOptions, arch: str) -> CompileOption
     out
 }
 
-// Keep the v81-only weight format out of the portable tuned recipe. Standard
-// weights still use FP16 HMX prefill when the DSP advertises a prefill cap.
+// Keep v79/v81 native bit-packed HMX weight formats off targets that lack them (Hexagon v73
+// or small-VTCM tuned recipes). Standard weights still use FP16 HMX prefill on v73/v79/v81.
 priv fn profile_options(opts: CompileOptions, profile: hexnpu_ir.ChipProfile) -> CompileOptions {
+    if !profile.supports_hmx_bits {
+        let eff = compile_opts_effective_policy(opts)
+        if eff.use_hmx {
+            let clamped = hexnpu_ir.quant_policy_for_chip(eff, profile)
+            let legacy_pol = if clamped.downpack_mid_q6k { hexnpu_ir.HxmfPolicyMode.LegacyMixed } else { hexnpu_ir.HxmfPolicyMode.Standard }
+            return CompileOptions { policy: legacy_pol, has_custom_policy: true, quant_policy: clamped, ..opts }
+        }
+    }
     if profile.caps.vtcm_bytes <= 4194304 && opts.recipe_mode == .Tuned && opts.policy == .Standard &&
        opts.quant_policy == hexnpu_ir.quant_policy_from_preset(.HmxA1) {
         return CompileOptions { has_custom_policy: false, quant_policy: hexnpu_ir.quant_policy_from_preset(.Standard), ..opts }

@@ -37,6 +37,15 @@ test "quant_policy: 100% preset compatibility, hash stability, and HmxSc divisib
     assert quant_policy_parse_spec("asr_q8") is .Ok(_)
     assert quant_policy_parse_spec("asr_hmx") is .Ok(_)
 
+    // Chip gating: v81/v79 keep native HMX bits; v73 (supports_hmx_bits=false) falls back cleanly.
+    let x2_prof = snapdragon_x2_elite_profile()
+    let x1_prof = ChipProfile { supports_hmx_bits: false, ..snapdragon_x2_elite_profile() }
+    assert quant_policy_for_chip(asr_hmx, x2_prof) == asr_hmx
+    assert quant_policy_for_chip(asr_hmx, x1_prof) == asr_q8
+    let hmx_mixed = quant_policy_from_preset(HxmfPolicyMode.HmxA1Mixed)
+    let x1_mixed = quant_policy_for_chip(hmx_mixed, x1_prof)
+    assert !x1_mixed.use_hmx && x1_mixed.downpack_mid_q6k && x1_mixed.n2x_edge_mask == 0u16 && x1_mixed.n2x_mid_mask == 0u16
+
     // Custom spec round-trip
     let spec1 = "hmx:e1:d4:sc_deep=ffn_up+ffn_down:sc_mid=0"
     match quant_policy_parse_spec(spec1) {

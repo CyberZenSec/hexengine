@@ -465,6 +465,10 @@ static int build_chunks(hex2_ctx_t *ctx, const hex2_vm_inst_t *prog, uint32_t n_
             if (ins->fmt < HEX2_W4G32_Q4_0 || ins->fmt > HEX2_W2_HMX_C ||
                 ins->fmt == HEX2_W_FP32 || ins->fmt == HEX2_W_FP16) return -1;
             const uint32_t is_native = hex2_is_native_hmx_fmt(ins->fmt);
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ <= 73)
+            /* Hexagon v73 HMX supports FP16 prefill, not v79/v81 native weight.n:2x / weight.sc / weight.c. */
+            if (is_native) return -1;
+#endif
             const uint32_t trows = hex2_tile_rows(ins->fmt);
             const uint32_t ntiles = ins->n / trows;
             if (ins->arena >= ctx->n_arenas || !ins->n || !ins->k || (ins->k % 32U) ||

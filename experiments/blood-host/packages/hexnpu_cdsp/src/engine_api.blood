@@ -23,6 +23,7 @@ priv fn cdsp_chip_profile(gguf_path: str = "") -> hexnpu_ir.ChipProfile needs { 
         .X1EliteV73 => {
             profile.name = "Snapdragon X (Hexagon v73 + Oryon Gen-1)"
             profile.supports_weight_f8 = false
+            profile.supports_hmx_bits = false
         }
         _ => {}
     }

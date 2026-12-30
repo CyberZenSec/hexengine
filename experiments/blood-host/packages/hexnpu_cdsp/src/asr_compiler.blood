@@ -510,13 +510,14 @@ pub fn active_asr_close(slot: CdspSlot, move eng: ActiveAsrEngine) needs { CdspH
     process_cdsp_release(move proc_guard)
 }
 
-// Compile & open a resident Hexagon v81 CDSP ASR engine using a custom `QuantPolicy`!
+// Compile & open a resident Hexagon CDSP ASR engine using a custom `QuantPolicy`!
 pub fn active_asr_open_policy(
     slot: CdspSlot,
     gguf_path: str,
     kv_fmt: hexnpu_ir.KvFmt,
-    policy: hexnpu_ir.QuantPolicy,
-) -> ActiveAsrEngine needs { std.tasks.Tasks, CdspHw } fails { NpuError } {
+    policy_in: hexnpu_ir.QuantPolicy,
+) -> ActiveAsrEngine needs { std.sys.Fs, std.tasks.Tasks, CdspHw } fails { NpuError } {
+    let policy = hexnpu_ir.quant_policy_for_chip(policy_in, cdsp_chip_profile(""))
     let use_hmx = policy.use_hmx
     let proc_guard = process_cdsp_acquire()?
     errdefer process_cdsp_release(move proc_guard)
@@ -1367,7 +1368,7 @@ pub fn run_live_asr_gguf(
     slot: CdspSlot,
     cfg: AsrRunConfig,
 ) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, CdspHw } fails { NpuError } {
-    let eff_pol = asr_cfg_effective_policy(cfg)
+    let eff_pol = hexnpu_ir.quant_policy_for_chip(asr_cfg_effective_policy(cfg), cdsp_chip_profile(""))
     let eng = active_asr_open_policy(slot, cfg.gguf_path, cfg.kv_fmt, eff_pol)?
     let t_fe0 = std.perf.now_ns()
     let fe_max_enc_len = if eng.enc_max_seq < eng.dec_max_seq { eng.enc_max_seq } else { eng.dec_max_seq }

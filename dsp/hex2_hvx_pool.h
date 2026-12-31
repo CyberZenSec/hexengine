@@ -50,6 +50,7 @@ typedef enum {
     HEX2_JOB_DELTANET_HMX_PREP = 34, /* HMX chunkwise DeltaNet: pack K, Q, S_T, K^T, K_dec^T */
     HEX2_JOB_DELTANET_HMX_MID  = 35, /* HMX chunkwise DeltaNet: solve T=(I+A)^-1, pack A_T, A_P, W_BRHS */
     HEX2_JOB_DELTANET_HMX_OUT  = 36, /* HMX chunkwise DeltaNet: gated RMSNorm -> pf_a + S_T update */
+    HEX2_JOB_PF_DEQ_OUT        = 37, /* Fused PF_DEQ(chunk q) + PF_OUT(chunk q-2) overlapped with HMX(chunk q-1) */
     HEX2_JOB_QUIT    = 99,
 } hex2_hvx_job_kind_t;
 

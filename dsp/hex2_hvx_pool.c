@@ -708,62 +708,67 @@ void pack6_dot(const HVX_Vector *__restrict c, const int32_t *__restrict w, int3
 #define QADD(a, b) Q6_Vqf32_vadd_Vqf32Vqf32((a), (b))
 #define Q2SF(a)    Q6_Vsf_equals_Vqf32(a)
 
-/* Q4_0: SB = 64 k = [4+4 code vectors | d pair]; per-32 activation scales */
-static HVX_Vector dot_q4_0(const HVX_Vector *t, uint32_t K, const act_t *a) {
+/* Q4_0: SB = 64 k = [4+4 code vectors | d pair]; per-32 activation scales (pure qf32, zero Q2SF in loop) */
+static __attribute__((noinline)) HVX_Vector dot_q4_0(const HVX_Vector *t, uint32_t K, const act_t *a) {
     const HVX_Vector m0f = Q6_Vb_vsplat_R(0x0F);
+    const HVX_Vector one_h = Q6_Vh_vsplat_R(0x3C00);
     HVX_Vector acc = Q6_V_vzero();
     for (uint32_t g = 0U; g < (K >> 5); g += 2U, t += 9) {
-        const HVX_VectorPair d = hf_to_sf(t[8]);
+        const HVX_VectorPair d = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(t[8]), one_h);
         const int32_t *s = a->s16 + 2U * g;
         const HVX_Vector i0 = pack4_dot(t,     a->aw + 8U * g,        Q6_V_vsplat_R(-8 * (s[0] + s[1])), m0f);
         const HVX_Vector i1 = pack4_dot(t + 4, a->aw + 8U * (g + 1U), Q6_V_vsplat_R(-8 * (s[2] + s[3])), m0f);
-        const HVX_Vector ds0 = Q2SF(QMPY(Q6_V_lo_W(d), splat_f32(a->as[g])));
-        const HVX_Vector ds1 = Q2SF(QMPY(Q6_V_hi_W(d), splat_f32(a->as[g + 1U])));
-        acc = QADD(acc, QADD(QMPY(CVTW(i0), ds0), QMPY(CVTW(i1), ds1)));
+        const HVX_Vector p0 = Q6_Vqf32_vmpy_Vqf32Vqf32(QMPY(CVTW(i0), splat_f32(a->as[g])), Q6_V_lo_W(d));
+        const HVX_Vector p1 = Q6_Vqf32_vmpy_Vqf32Vqf32(QMPY(CVTW(i1), splat_f32(a->as[g + 1U])), Q6_V_hi_W(d));
+        acc = QADD(acc, QADD(p0, p1));
     }
     return Q2SF(acc);
 }
 
 /* Q4_1: SB = 64 k = [8 code vectors | d pair | m pair]; w = d*q + m; per-32 activation scales */
-static HVX_Vector dot_q4_1(const HVX_Vector *t, uint32_t K, const act_t *a) {
+static __attribute__((noinline)) HVX_Vector dot_q4_1(const HVX_Vector *t, uint32_t K, const act_t *a) {
     const HVX_Vector m0f = Q6_Vb_vsplat_R(0x0F);
-    HVX_Vector acc = Q6_V_vzero();
+    const HVX_Vector one_h = Q6_Vh_vsplat_R(0x3C00);
+    const HVX_Vector vz = Q6_V_vzero();
+    HVX_Vector acc = vz;
     for (uint32_t g = 0U; g < (K >> 5); g += 2U, t += 10) {
-        const HVX_VectorPair d = hf_to_sf(t[8]);
-        const HVX_VectorPair mn = hf_to_sf(t[9]);
+        const HVX_VectorPair d = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(t[8]), one_h);
+        const HVX_VectorPair mn = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(t[9]), one_h);
         const int32_t *s = a->s16 + 2U * g;
         const float as0 = a->as[g], as1 = a->as[g + 1U];
-        const HVX_Vector i0 = pack4_dot(t,     a->aw + 8U * g,        Q6_V_vzero(), m0f);
-        const HVX_Vector i1 = pack4_dot(t + 4, a->aw + 8U * (g + 1U), Q6_V_vzero(), m0f);
-        const HVX_Vector ds0 = Q2SF(QMPY(Q6_V_lo_W(d), splat_f32(as0)));
-        const HVX_Vector ds1 = Q2SF(QMPY(Q6_V_hi_W(d), splat_f32(as1)));
-        acc = QADD(acc, QADD(QMPY(CVTW(i0), ds0), QMPY(CVTW(i1), ds1)));
-        acc = QADD(acc, QADD(QMPY(Q6_V_lo_W(mn), splat_f32(as0 * (float)(s[0] + s[1]))),
-                             QMPY(Q6_V_hi_W(mn), splat_f32(as1 * (float)(s[2] + s[3])))));
+        const HVX_Vector i0 = pack4_dot(t,     a->aw + 8U * g,        vz, m0f);
+        const HVX_Vector i1 = pack4_dot(t + 4, a->aw + 8U * (g + 1U), vz, m0f);
+        const HVX_Vector p0 = Q6_Vqf32_vmpy_Vqf32Vqf32(QMPY(CVTW(i0), splat_f32(as0)), Q6_V_lo_W(d));
+        const HVX_Vector p1 = Q6_Vqf32_vmpy_Vqf32Vqf32(QMPY(CVTW(i1), splat_f32(as1)), Q6_V_hi_W(d));
+        const HVX_Vector m0 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(mn), Q6_Vqf32_vadd_VsfVsf(splat_f32(as0 * (float)(s[0] + s[1])), vz));
+        const HVX_Vector m1 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(mn), Q6_Vqf32_vadd_VsfVsf(splat_f32(as1 * (float)(s[2] + s[3])), vz));
+        acc = QADD(acc, QADD(QADD(p0, p1), QADD(m0, m1)));
     }
     return Q2SF(acc);
 }
 
 /* Q8_0: SB = 64 k = [8+8 code vectors | d pair]; codes q+128; per-32 activation scales */
-static HVX_Vector dot_q8_0(const HVX_Vector *t, uint32_t K, const act_t *a) {
+static __attribute__((noinline)) HVX_Vector dot_q8_0(const HVX_Vector *t, uint32_t K, const act_t *a) {
+    const HVX_Vector one_h = Q6_Vh_vsplat_R(0x3C00);
     HVX_Vector acc = Q6_V_vzero();
     for (uint32_t g = 0U; g < (K >> 5); g += 2U, t += 17) {
-        const HVX_VectorPair d = hf_to_sf(t[16]);
+        const HVX_VectorPair d = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(t[16]), one_h);
         const int32_t *s = a->s16 + 2U * g;
         const HVX_Vector i0 = pack8_dot(t,     a->aw + 8U * g,        Q6_V_vsplat_R(-128 * (s[0] + s[1])));
         const HVX_Vector i1 = pack8_dot(t + 8, a->aw + 8U * (g + 1U), Q6_V_vsplat_R(-128 * (s[2] + s[3])));
-        const HVX_Vector ds0 = Q2SF(QMPY(Q6_V_lo_W(d), splat_f32(a->as[g])));
-        const HVX_Vector ds1 = Q2SF(QMPY(Q6_V_hi_W(d), splat_f32(a->as[g + 1U])));
-        acc = QADD(acc, QADD(QMPY(CVTW(i0), ds0), QMPY(CVTW(i1), ds1)));
+        const HVX_Vector p0 = Q6_Vqf32_vmpy_Vqf32Vqf32(QMPY(CVTW(i0), splat_f32(a->as[g])), Q6_V_lo_W(d));
+        const HVX_Vector p1 = Q6_Vqf32_vmpy_Vqf32Vqf32(QMPY(CVTW(i1), splat_f32(a->as[g + 1U])), Q6_V_hi_W(d));
+        acc = QADD(acc, QADD(p0, p1));
     }
     return Q2SF(acc);
 }
 
 /* Q4_K: SB = 256 k = [32 code vectors | (d, dmin) | sc[8][32] u8 (2 vec) | m[8][32] u8 (2 vec)].
  * Per-256 activation scale (llama.cpp Q8_K): integer sum_j sc_j*isum_j and sum_j m_j*asum_j per SB,
- * one float step per SB: y += as*(d*SI - dmin*SM). */
-static HVX_Vector dot_q4_k(const HVX_Vector *t, uint32_t K, const act_t *a) {
+ * one qf32 step per SB: y += as*(d*SI - dmin*SM). */
+static __attribute__((noinline)) HVX_Vector dot_q4_k(const HVX_Vector *t, uint32_t K, const act_t *a) {
     const HVX_Vector m0f = Q6_Vb_vsplat_R(0x0F);
+    const HVX_Vector one_h = Q6_Vh_vsplat_R(0x3C00);
     HVX_Vector acc = Q6_V_vzero();
     for (uint32_t g0 = 0U; g0 < (K >> 5); g0 += 8U, t += 37) {
         HVX_Vector si = Q6_V_vzero(), sm = Q6_V_vzero();
@@ -785,18 +790,21 @@ static HVX_Vector dot_q4_k(const HVX_Vector *t, uint32_t K, const act_t *a) {
                 }
             }
         }
-        const HVX_VectorPair dd = hf_to_sf(t[32]);
+        const HVX_VectorPair dd = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(t[32]), one_h);
         const HVX_Vector vas = splat_f32(a->as[g0]);
-        acc = VADD(acc, VSUB(VMPY(CVTW(si), VMPY(Q6_V_lo_W(dd), vas)), VMPY(CVTW(sm), VMPY(Q6_V_hi_W(dd), vas))));
+        const HVX_Vector pi = Q6_Vqf32_vmpy_Vqf32Vqf32(QMPY(CVTW(si), vas), Q6_V_lo_W(dd));
+        const HVX_Vector pm = Q6_Vqf32_vmpy_Vqf32Vqf32(QMPY(CVTW(sm), vas), Q6_V_hi_W(dd));
+        acc = QADD(acc, Q6_Vqf32_vsub_Vqf32Vqf32(pi, pm));
     }
-    return acc;
+    return Q2SF(acc);
 }
 
 /* Q6_K: SB = 256 k = [8 x (4 low-nibble + 2 high-bit vectors) | d (+pad) | sc[16][32] i8 (4 vec)].
  * Per-256 activation scale: integer sum_i sc_i*isum16_i per SB, y += as*d*SI. */
-static HVX_Vector dot_q6_k(const HVX_Vector *t, uint32_t K, const act_t *a) {
+static __attribute__((noinline)) HVX_Vector dot_q6_k(const HVX_Vector *t, uint32_t K, const act_t *a) {
     const HVX_Vector m0f = Q6_Vb_vsplat_R(0x0F);
     const HVX_Vector m30 = Q6_Vb_vsplat_R(0x30);
+    const HVX_Vector one_h = Q6_Vh_vsplat_R(0x3C00);
     HVX_Vector acc = Q6_V_vzero();
     for (uint32_t g0 = 0U; g0 < (K >> 5); g0 += 8U, t += 53) {
         HVX_Vector si = Q6_V_vzero();
@@ -813,9 +821,10 @@ static HVX_Vector dot_q6_k(const HVX_Vector *t, uint32_t K, const act_t *a) {
                 si = Q6_Vw_vmpyieacc_VwVwVh(si, i1, Q6_V_hi_W(sc32));
             }
         }
-        acc = VADD(acc, VMPY(CVTW(si), VMPY(Q6_V_lo_W(hf_to_sf(t[48])), splat_f32(a->as[g0]))));
+        const HVX_VectorPair d = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(t[48]), one_h);
+        acc = QADD(acc, Q6_Vqf32_vmpy_Vqf32Vqf32(QMPY(CVTW(si), splat_f32(a->as[g0])), Q6_V_lo_W(d)));
     }
-    return acc;
+    return Q2SF(acc);
 }
 
 static inline HVX_Vector dot_fmt(uint32_t fmt, const HVX_Vector *t, uint32_t K, const act_t *a) {
@@ -1804,18 +1813,28 @@ static inline HVX_Vector kv_codes_q4_inter(const int8_t *q, uint32_t off) {
 static inline HVX_Vector kv_scales(const uint16_t *s, uint32_t off) {
     return broadcast_word(((const HVX_Vector *)s)[off >> 11], off >> 4);
 }
-static inline HVX_VectorPair kv_f32(const int8_t *__restrict q, const uint16_t *__restrict s, uint32_t off) {
-    return Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(kv_codes(q, off)), kv_scales(s, off));
-}
 static inline HVX_Vector kv_f16(const int8_t *__restrict q, const uint16_t *__restrict s, uint32_t off) {
     return Q6_Vhf_vmpy_VhfVhf(kv_codes(q, off), Q6_Vh_vdeal_Vh(kv_scales(s, off)));
-}
-static inline HVX_VectorPair kv_f32_q4(const int8_t *__restrict q, const uint16_t *__restrict s, uint32_t off) {
-    return Q6_Wsf_vmpy_VhfVhf(kv_codes_q4_inter(q, off), kv_scales(s, off));
 }
 static inline HVX_Vector kv_f16_q4(const int8_t *__restrict q, const uint16_t *__restrict s, uint32_t off) {
     return Q6_Vh_vdeal_Vh(Q6_Vhf_vmpy_VhfVhf(kv_codes_q4_inter(q, off), kv_scales(s, off)));
 }
+/* Exact 24-bit KV dequant for decode attention: qf32 on v73 (zero Q2SF), native sf on v79+. */
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 79)
+static inline HVX_VectorPair kv_qf32(const int8_t *__restrict q, const uint16_t *__restrict s, uint32_t off) {
+    return Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(kv_codes(q, off)), kv_scales(s, off));
+}
+static inline HVX_VectorPair kv_qf32_q4(const int8_t *__restrict q, const uint16_t *__restrict s, uint32_t off) {
+    return Q6_Wqf32_vmpy_VhfVhf(kv_codes_q4_inter(q, off), kv_scales(s, off));
+}
+#else
+static inline HVX_VectorPair kv_f32(const int8_t *__restrict q, const uint16_t *__restrict s, uint32_t off) {
+    return Q6_Wsf_vmpy_VhfVhf(Q6_Vh_vshuff_Vh(kv_codes(q, off)), kv_scales(s, off));
+}
+static inline HVX_VectorPair kv_f32_q4(const int8_t *__restrict q, const uint16_t *__restrict s, uint32_t off) {
+    return Q6_Wsf_vmpy_VhfVhf(kv_codes_q4_inter(q, off), kv_scales(s, off));
+}
+#endif
 
 static inline void rope_head(float *__restrict x, uint32_t hd, uint32_t rd, uint32_t qk_norm, uint32_t neox,
                              uint32_t no_rope, const float *__restrict gamma, float eps, const HVX_Vector *__restrict C,
@@ -1950,6 +1969,12 @@ static inline HVX_Vector red2(HVX_Vector a, HVX_Vector b) {
     const HVX_VectorPair d = Q6_W_vdeal_VVR(b, a, -4);
     return VADD(Q6_V_lo_W(d), Q6_V_hi_W(d));
 }
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 79)
+static inline HVX_Vector red2_qf(HVX_Vector a, HVX_Vector b) {
+    const HVX_VectorPair d = Q6_W_vdeal_VVR(b, a, -4);
+    return Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(d), Q6_V_hi_W(d));
+}
+#endif
 
 /* Bidirectional encoder self-attention with optional per-head QK-Norm and NeoX/pair RoPE
  * for any hd % 32 == 0 <= 256, including odd nv = hd / 32 (e.g. hd=160 -> nv=5, hd=96 -> nv=3). */
@@ -2774,37 +2799,70 @@ static inline HVX_Vector softcap(HVX_Vector score, float cap) {
     return VMPY(Q6_V_vor_VV(splat_f32(cap), sign), VMPY(VSUB(one, e), hvx_rcp(VADD(one, e))));
 }
 
-/* Share the dequantized key across G query heads. Reduce 32 independent
- * dot products to a single score vector per head, without scalar loads. */
+/* Share the exact 24-bit dequantized key across G query heads (pure qf32 with zero Q2SF in the
+ * inner loop and 5-level tree on v73; native sf on v79+). Pairwise j reduction keeps peak regs <= 28. */
 static inline __attribute__((always_inline))
-void qk32(hex2_hvx_pool_t *p, uint32_t off, uint32_t stride, uint32_t rows, HVX_Vector q[8],
+void qk32(hex2_hvx_pool_t *p, uint32_t off, uint32_t stride, uint32_t rows, HVX_Vector q[16],
           HVX_Vector *score, const uint32_t G, const uint32_t NV, const uint32_t KV_FMT) {
     HVX_Vector tree[4][8];
     for (uint32_t i = 0; i < 8; ++i) {
-        HVX_Vector part[4][4];
+        HVX_Vector p01[4];
         #pragma unroll
-        for (uint32_t j = 0; j < 4; ++j) {
-            const uint32_t row = off + (i * 4U + j < rows ? (i * 4U + j) * stride : 0U);
+        for (uint32_t pr = 0; pr < 2; ++pr) {
+            HVX_Vector d[2][4];
             #pragma unroll
-            for (uint32_t v = 0; v < NV; v += 2) {
-                const HVX_VectorPair k = (KV_FMT == HEX2_KV_Q4_0)
-                    ? kv_f32_q4(p->kv.kq, p->kv.ks, row + v * 32U)
-                    : kv_f32(p->kv.kq, p->kv.ks, row + v * 32U);
+            for (uint32_t jj = 0; jj < 2; ++jj) {
+                const uint32_t j = pr * 2U + jj;
+                const uint32_t row = off + (i * 4U + j < rows ? (i * 4U + j) * stride : 0U);
                 #pragma unroll
-                for (uint32_t g = 0; g < G; ++g) {
-                    HVX_Vector x = VADD(VMPY(q[g * NV + v], Q6_V_lo_W(k)), VMPY(q[g * NV + v+1], Q6_V_hi_W(k)));
-                    part[g][j] = v ? VADD(part[g][j], x) : x;
+                for (uint32_t v = 0; v < NV; v += 2) {
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 79)
+                    const HVX_VectorPair k = (KV_FMT == HEX2_KV_Q4_0)
+                        ? kv_qf32_q4(p->kv.kq, p->kv.ks, row + v * 32U)
+                        : kv_qf32(p->kv.kq, p->kv.ks, row + v * 32U);
+                    #pragma unroll
+                    for (uint32_t g = 0; g < G; ++g) {
+                        const HVX_Vector x = QADD(Q6_Vqf32_vmpy_Vqf32Vqf32(q[g * NV + v], Q6_V_lo_W(k)),
+                                                  Q6_Vqf32_vmpy_Vqf32Vqf32(q[g * NV + v + 1], Q6_V_hi_W(k)));
+                        d[jj][g] = v ? QADD(d[jj][g], x) : x;
+                    }
+#else
+                    const HVX_VectorPair k = (KV_FMT == HEX2_KV_Q4_0)
+                        ? kv_f32_q4(p->kv.kq, p->kv.ks, row + v * 32U)
+                        : kv_f32(p->kv.kq, p->kv.ks, row + v * 32U);
+                    #pragma unroll
+                    for (uint32_t g = 0; g < G; ++g) {
+                        const HVX_Vector x = VADD(VMPY(q[g * NV + v], Q6_V_lo_W(k)),
+                                                  VMPY(q[g * NV + v + 1], Q6_V_hi_W(k)));
+                        d[jj][g] = v ? VADD(d[jj][g], x) : x;
+                    }
+#endif
                 }
             }
+            #pragma unroll
+            for (uint32_t g = 0; g < G; ++g) {
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 79)
+                const HVX_Vector pair = red2_qf(d[0][g], d[1][g]);
+                if (pr == 0U) p01[g] = pair;
+                else tree[g][i] = red2_qf(p01[g], pair);
+#else
+                const HVX_Vector pair = red2(d[0][g], d[1][g]);
+                if (pr == 0U) p01[g] = pair;
+                else tree[g][i] = red2(p01[g], pair);
+#endif
+            }
         }
-        #pragma unroll
-        for (uint32_t g = 0; g < G; ++g)
-            tree[g][i] = red2(red2(part[g][0], part[g][1]), red2(part[g][2], part[g][3]));
     }
     #pragma unroll
     for (uint32_t g = 0; g < G; ++g) {
         HVX_Vector *a = tree[g];
-        score[g] = red2(red2(red2(a[0], a[1]), red2(a[2], a[3])), red2(red2(a[4], a[5]), red2(a[6], a[7])));
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 79)
+        score[g] = Q2SF(red2_qf(red2_qf(red2_qf(a[0], a[1]), red2_qf(a[2], a[3])),
+                                red2_qf(red2_qf(a[4], a[5]), red2_qf(a[6], a[7]))));
+#else
+        score[g] = red2(red2(red2(a[0], a[1]), red2(a[2], a[3])),
+                        red2(red2(a[4], a[5]), red2(a[6], a[7])));
+#endif
     }
 }
 
@@ -2835,15 +2893,20 @@ void attn_group(hex2_hvx_pool_t *p, uint32_t r, uint32_t kh, uint32_t h0,
     const HVX_Vector scale = splat_f32(p->q_scale);
     const HVX_Vector *src = (const HVX_Vector *)p->q_buf + head * NV;
     HVX_Vector *out = (HVX_Vector *)p->attn_out + head * NV;
-    HVX_Vector q[8];
+    HVX_Vector q[16];
     #pragma unroll
     for (uint32_t g = 0; g < G; ++g)
-        for (uint32_t v = 0; v < NV; ++v) q[g * NV + v] = VMPY(src[g * NV + v], scale);
+        for (uint32_t v = 0; v < NV; ++v)
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 79)
+            q[g * NV + v] = QMPY(src[g * NV + v], scale);
+#else
+            q[g * NV + v] = VMPY(src[g * NV + v], scale);
+#endif
     for (uint32_t t0 = lo; t0 < end && t0 < len; t0 += T_TILE) {
         const uint32_t rem = (end < len ? end : len) - t0, n = rem < T_TILE ? rem : T_TILE;
         const uint32_t base = (t0 - start) * stride + kh * p->hd;
         const uint32_t is_first = (t0 == first);
-        HVX_Vector sc[T_TILE / 32U][4], acc[8];
+        HVX_Vector sc[T_TILE / 32U][4], acc[16];
         for (uint32_t t = 0; t < n; t += 32)
             qk32(p, base + t * stride, stride, n - t, q, sc[t / 32U], G, NV, KV_FMT);
         float inv[4];
@@ -2864,12 +2927,20 @@ void attn_group(hex2_hvx_pool_t *p, uint32_t r, uint32_t kh, uint32_t h0,
                 *s = hvx_exp_neg(VSUB(*s, m));
                 if (n - t < 32U) *s = Q6_V_vmux_QVV(Q6_Q_vsetq_R((n-t)*4U), *s, Q6_V_vzero());
                 sum = VADD(sum, *s);
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 79)
+                *s = Q6_Vqf32_vadd_VsfVsf(*s, Q6_V_vzero());
+#endif
             }
             st[1] = (!is_first ? st[1] * alpha : 0.0f) + hsum_f32_vec(sum);
             inv[g] = t0 + n == len ? 1.0f / st[1] : 1.0f;
+            const HVX_Vector va = splat_f32(alpha);
             #pragma unroll
             for (uint32_t v = 0; v < NV; ++v)
-                acc[g * NV + v] = !is_first ? VMPY(out[g * NV + v], splat_f32(alpha)) : Q6_V_vzero();
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 79)
+                acc[g * NV + v] = !is_first ? QMPY(out[g * NV + v], va) : Q6_V_vzero();
+#else
+                acc[g * NV + v] = !is_first ? VMPY(out[g * NV + v], va) : Q6_V_vzero();
+#endif
         }
         for (uint32_t t = 0; t < n; ++t) {
             HVX_Vector w[4];
@@ -2878,36 +2949,75 @@ void attn_group(hex2_hvx_pool_t *p, uint32_t r, uint32_t kh, uint32_t h0,
                 w[g] = broadcast_word(sc[t >> 5][g], t * 4U);
             #pragma unroll
             for (uint32_t v = 0; v < NV; v += 2) {
-                HVX_VectorPair x = (KV_FMT == HEX2_KV_Q4_0)
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 79)
+                const HVX_VectorPair x = (KV_FMT == HEX2_KV_Q4_0)
+                    ? kv_qf32_q4(p->kv.vq, p->kv.vs, base + t * stride + v * 32U)
+                    : kv_qf32(p->kv.vq, p->kv.vs, base + t * stride + v * 32U);
+                #pragma unroll
+                for (uint32_t g = 0; g < G; ++g) {
+                    acc[g * NV + v]     = QADD(acc[g * NV + v],     Q6_Vqf32_vmpy_Vqf32Vqf32(w[g], Q6_V_lo_W(x)));
+                    acc[g * NV + v + 1] = QADD(acc[g * NV + v + 1], Q6_Vqf32_vmpy_Vqf32Vqf32(w[g], Q6_V_hi_W(x)));
+                }
+#else
+                const HVX_VectorPair x = (KV_FMT == HEX2_KV_Q4_0)
                     ? kv_f32_q4(p->kv.vq, p->kv.vs, base + t * stride + v * 32U)
                     : kv_f32(p->kv.vq, p->kv.vs, base + t * stride + v * 32U);
                 #pragma unroll
                 for (uint32_t g = 0; g < G; ++g) {
-                    acc[g * NV + v] = VADD(acc[g * NV + v], VMPY(w[g], Q6_V_lo_W(x)));
-                    acc[g * NV + v+1] = VADD(acc[g * NV + v+1], VMPY(w[g], Q6_V_hi_W(x)));
+                    acc[g * NV + v]     = VADD(acc[g * NV + v],     VMPY(w[g], Q6_V_lo_W(x)));
+                    acc[g * NV + v + 1] = VADD(acc[g * NV + v + 1], VMPY(w[g], Q6_V_hi_W(x)));
                 }
+#endif
             }
         }
         #pragma unroll
-        for (uint32_t g = 0; g < G; ++g)
-            for (uint32_t v = 0; v < NV; ++v) out[g * NV + v] = VMPY(acc[g * NV + v], splat_f32(inv[g]));
+        for (uint32_t g = 0; g < G; ++g) {
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 79)
+            const HVX_Vector ivq = Q6_Vqf32_vadd_VsfVsf(splat_f32(inv[g]), Q6_V_vzero());
+            for (uint32_t v = 0; v < NV; ++v) out[g * NV + v] = Q2SF(Q6_Vqf32_vmpy_Vqf32Vqf32(acc[g * NV + v], ivq));
+#else
+            const HVX_Vector iv = splat_f32(inv[g]);
+            for (uint32_t v = 0; v < NV; ++v) out[g * NV + v] = VMPY(acc[g * NV + v], iv);
+#endif
+        }
     }
 }
+
+#define HEX2_DEF_ATTN_GRP(NAME, G, NV) \
+static __attribute__((noinline)) void attn_grp_##NAME##_q8(hex2_hvx_pool_t *p, uint32_t r, uint32_t kh, uint32_t h0) { \
+    attn_group(p, r, kh, h0, (G), (NV), HEX2_KV_Q8_0); \
+} \
+static __attribute__((noinline)) void attn_grp_##NAME##_q4(hex2_hvx_pool_t *p, uint32_t r, uint32_t kh, uint32_t h0) { \
+    attn_group(p, r, kh, h0, (G), (NV), HEX2_KV_Q4_0); \
+}
+
+HEX2_DEF_ATTN_GRP(g1_nv2, 1U, 2U)
+HEX2_DEF_ATTN_GRP(g2_nv2, 2U, 2U)
+HEX2_DEF_ATTN_GRP(g4_nv2, 4U, 2U)
+HEX2_DEF_ATTN_GRP(g1_nv4, 1U, 4U)
+HEX2_DEF_ATTN_GRP(g2_nv4, 2U, 4U)
+HEX2_DEF_ATTN_GRP(g4_nv4, 4U, 4U)
+HEX2_DEF_ATTN_GRP(g1_nv8, 1U, 8U)
+HEX2_DEF_ATTN_GRP(g2_nv8, 2U, 8U)
+#undef HEX2_DEF_ATTN_GRP
 
 static __attribute__((noinline)) void worker_attn_loop(hex2_hvx_pool_t *p, uint32_t tid, const uint32_t KV_FMT) {
     const uint32_t G = p->group, NV = p->hd >> 5;
     const uint32_t rep = p->n_heads / p->n_kv, ngr = rep / G;
     const uint32_t per_tok = p->n_kv * ngr;
+    const int q4 = (KV_FMT == HEX2_KV_Q4_0);
     for (uint32_t it = tid; it < p->M * per_tok; it += p->n_workers) {
         const uint32_t r = it / per_tok, rem = it - r * per_tok;
         const uint32_t kh = rem / ngr, h0 = kh * rep + (rem - kh * ngr) * G;
         switch (G * 16U + NV) {
-            case 1U * 16U + 2U: attn_group(p, r, kh, h0, 1U, 2U, KV_FMT); break;
-            case 2U * 16U + 2U: attn_group(p, r, kh, h0, 2U, 2U, KV_FMT); break;
-            case 4U * 16U + 2U: attn_group(p, r, kh, h0, 4U, 2U, KV_FMT); break;
-            case 1U * 16U + 4U: attn_group(p, r, kh, h0, 1U, 4U, KV_FMT); break;
-            case 2U * 16U + 4U: attn_group(p, r, kh, h0, 2U, 4U, KV_FMT); break;
-            case 1U * 16U + 8U: attn_group(p, r, kh, h0, 1U, 8U, KV_FMT); break;
+            case 1U * 16U + 2U: if (q4) attn_grp_g1_nv2_q4(p, r, kh, h0); else attn_grp_g1_nv2_q8(p, r, kh, h0); break;
+            case 2U * 16U + 2U: if (q4) attn_grp_g2_nv2_q4(p, r, kh, h0); else attn_grp_g2_nv2_q8(p, r, kh, h0); break;
+            case 4U * 16U + 2U: if (q4) attn_grp_g4_nv2_q4(p, r, kh, h0); else attn_grp_g4_nv2_q8(p, r, kh, h0); break;
+            case 1U * 16U + 4U: if (q4) attn_grp_g1_nv4_q4(p, r, kh, h0); else attn_grp_g1_nv4_q8(p, r, kh, h0); break;
+            case 2U * 16U + 4U: if (q4) attn_grp_g2_nv4_q4(p, r, kh, h0); else attn_grp_g2_nv4_q8(p, r, kh, h0); break;
+            case 4U * 16U + 4U: if (q4) attn_grp_g4_nv4_q4(p, r, kh, h0); else attn_grp_g4_nv4_q8(p, r, kh, h0); break;
+            case 1U * 16U + 8U: if (q4) attn_grp_g1_nv8_q4(p, r, kh, h0); else attn_grp_g1_nv8_q8(p, r, kh, h0); break;
+            case 2U * 16U + 8U: if (q4) attn_grp_g2_nv8_q4(p, r, kh, h0); else attn_grp_g2_nv8_q8(p, r, kh, h0); break;
             default: break;
         }
     }
@@ -4291,24 +4401,34 @@ static void worker_pf_pack(hex2_hvx_pool_t *p, uint32_t tid) {
     }
 }
 
-static void worker_pf_norm(hex2_hvx_pool_t *p, uint32_t tid) {
+static __attribute__((noinline)) void worker_pf_norm(hex2_hvx_pool_t *p, uint32_t tid) {
     const uint32_t M = p->M, K = p->K, nv = K >> 5, mpad = (M + 31U) & ~31U;
     const HVX_Vector *vg = (const HVX_Vector *)p->gamma;
+    const HVX_Vector vz = Q6_V_vzero();
     for (uint32_t pr = tid; pr < mpad / 2U; pr += p->n_workers) {
         const uint32_t r0 = 2U * pr, r1 = r0 + 1U;
         const HVX_Vector *x0 = (const HVX_Vector *)(p->src0 + (size_t)r0 * K);
         const HVX_Vector *x1 = (const HVX_Vector *)(p->src0 + (size_t)r1 * K);
-        HVX_Vector inv0 = Q6_V_vzero(), inv1 = Q6_V_vzero();
-        HVX_Vector a0 = Q6_V_vzero(), a1 = Q6_V_vzero();
+        HVX_Vector inv0 = vz, inv1 = vz;
+        HVX_Vector a0 = vz, a1 = vz;
         for (uint32_t i = 0U; i < nv && r0 < M; ++i) a0 = QADD(a0, QMPY(x0[i], x0[i]));
         for (uint32_t i = 0U; i < nv && r1 < M; ++i) a1 = QADD(a1, QMPY(x1[i], x1[i]));
-        if (r0 < M) inv0 = splat_f32(1.0f / sqrtf(hsum_f32_vec(Q2SF(a0)) / (float)K + p->eps));
-        if (r1 < M) inv1 = splat_f32(1.0f / sqrtf(hsum_f32_vec(Q2SF(a1)) / (float)K + p->eps));
+        if (r0 < M) inv0 = splat_f32(1.0f / sqrtf(hsum_qf32_vec(a0) / (float)K + p->eps));
+        if (r1 < M) inv1 = splat_f32(1.0f / sqrtf(hsum_qf32_vec(a1) / (float)K + p->eps));
         HVX_Vector *a = p->a_out ? (HVX_Vector *)(p->a_out + (size_t)(r0 >> 5) * nv * HEX2_HMX_TILE_BYTES) + ((r0 & 31U) >> 1) : NULL;
         HVX_Vector *d0 = p->dst ? (HVX_Vector *)(p->dst + (size_t)r0 * K) : NULL;
         HVX_Vector *d1 = p->dst ? (HVX_Vector *)(p->dst + (size_t)r1 * K) : NULL;
+        if (!d0 && a) {
+            for (uint32_t i = 0U; i < nv; ++i) {
+                const HVX_Vector gq = Q6_Vqf32_vadd_VsfVsf(vg[i], vz);
+                const HVX_Vector q0 = (r0 < M) ? Q6_Vqf32_vmpy_Vqf32Vqf32(QMPY(x0[i], inv0), gq) : vz;
+                const HVX_Vector q1 = (r1 < M) ? Q6_Vqf32_vmpy_Vqf32Vqf32(QMPY(x1[i], inv1), gq) : vz;
+                a[(size_t)i * TILE_VECS] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0));
+            }
+            continue;
+        }
         for (uint32_t i = 0U; i < nv; ++i) {
-            HVX_Vector y0 = Q6_V_vzero(), y1 = Q6_V_vzero();
+            HVX_Vector y0 = vz, y1 = vz;
             if (r0 < M) y0 = VMPY(VMPY(x0[i], inv0), vg[i]);
             if (r1 < M) y1 = VMPY(VMPY(x1[i], inv1), vg[i]);
             if (d0 && r0 < M) {
@@ -4511,7 +4631,7 @@ static __attribute__((noinline)) void pf_deq_q8_0(const HVX_Vector *__restrict__
     }
 }
 
-static void worker_pf_deq(hex2_hvx_pool_t *p, uint32_t tid) {
+static __attribute__((noinline)) void worker_pf_deq(hex2_hvx_pool_t *p, uint32_t tid) {
     const uint32_t fmt = p->fmt, K = p->K;
     const uint32_t sbk = (fmt == HEX2_W4G32_Q4_K || fmt == HEX2_W6G16_Q6_K) ? 256U : 64U;
     const uint32_t nsb = K / sbk;
@@ -4533,8 +4653,29 @@ static void worker_pf_deq(hex2_hvx_pool_t *p, uint32_t tid) {
 }
 
 /* Output tiles [M_pad/32][N/32] -> FP32 rows (+ bias, += dst) */
-static void worker_pf_out(hex2_hvx_pool_t *p, uint32_t tid) {
+static __attribute__((noinline)) void worker_pf_out(hex2_hvx_pool_t *p, uint32_t tid) {
     const uint32_t M = p->M, NT = p->N >> 5, MT = (M + 31U) >> 5, st = p->dst_stride;
+#if defined(__HVX_ARCH__) && (__HVX_ARCH__ < 79)
+    if (p->accumulate && !p->bias && !p->row_scale) {
+        const HVX_Vector one_h = Q6_Vh_vsplat_R(0x3C00);
+        for (uint32_t it = tid; it < MT * NT; it += p->n_workers) {
+            const uint32_t mt = it / NT, nt = it - mt * NT;
+            const HVX_Vector *c = (const HVX_Vector *)(p->c_in + (size_t)it * HEX2_HMX_TILE_BYTES);
+            for (uint32_t pv = 0U; pv < TILE_VECS; ++pv) {
+                const uint32_t r0 = 32U * mt + 2U * pv;
+                if (r0 >= M) break;
+                const HVX_VectorPair y = Q6_Wqf32_vmpy_VhfVhf(c[pv], one_h);
+                HVX_Vector *o0 = (HVX_Vector *)(p->dst + (size_t)r0 * st + 32U * nt);
+                *o0 = Q2SF(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_lo_W(y), *o0));
+                if (r0 + 1U < M) {
+                    HVX_Vector *o1 = (HVX_Vector *)(p->dst + (size_t)(r0 + 1U) * st + 32U * nt);
+                    *o1 = Q2SF(Q6_Vqf32_vadd_Vqf32Vsf(Q6_V_hi_W(y), *o1));
+                }
+            }
+        }
+        return;
+    }
+#endif
     for (uint32_t it = tid; it < MT * NT; it += p->n_workers) {
         const uint32_t mt = it / NT, nt = it - mt * NT;
         const HVX_Vector *c = (const HVX_Vector *)(p->c_in + (size_t)it * HEX2_HMX_TILE_BYTES);
@@ -5313,6 +5454,7 @@ static void hvx_worker_entry(void *arg) {
             case HEX2_JOB_PF_NORM: worker_pf_norm(p, tid); break;
             case HEX2_JOB_PF_DEQ:  worker_pf_deq(p, tid); break;
             case HEX2_JOB_PF_OUT:  worker_pf_out(p, tid); break;
+            case HEX2_JOB_PF_DEQ_OUT: worker_pf_deq(p, tid); worker_pf_out(p, tid); break;
             case HEX2_JOB_PF_SWIGLU: worker_pf_swiglu(p, tid); break;
             case HEX2_JOB_PF_ATT_PREP: worker_pf_att_prep(p, tid, &local_sense); break;
             case HEX2_JOB_PF_ATT_KV: worker_pf_att_kv(p, tid); break;

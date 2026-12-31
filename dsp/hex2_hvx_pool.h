@@ -71,10 +71,12 @@ typedef struct {
     uint32_t     d_conv, skip_state_write;
     /* DeltaNet parameters */
     uint32_t     dn_hv, dn_hk, dn_dh, dn_h0, dn_wave_heads, dn_quant_ablk, dn_m0, dn_c;
+    uint32_t     dn_slot, dn_qk_reuse;
     const float *dn_ba;           /* SLOT_V: [M x align32(2*H_v)] */
     float       *dn_ssm_stage;    /* VTCM [dn_wave_heads x dh x dh] (or 32 KiB HMX-aligned FP16 W_S per head) */
     float       *dn_s_scales;     /* VTCM [dn_hv] per-head FP16 state scales (128-B aligned, 0 = uninitialized) */
-    uint8_t     *dn_chunk_scratch;/* VTCM scratch from idle pf_e[0] */
+    uint8_t     *dn_chunk_scratch;/* VTCM scratch from idle pf_e[0..1] */
+    uint8_t     *dn_qk_cache;     /* optional VTCM shared Q/K/KT/KK/QK cache (4 x 14 tiles = 112 KiB) */
     float       *dn_ddr_scratch;  /* cached DDR [dn_wave_heads x 2 x 32 x dh] floats */
     float        dn_s_scale[HEX2_HVX_MAX_WORKERS];
     float        dn_wd_scale[HEX2_HVX_MAX_WORKERS];

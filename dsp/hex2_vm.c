@@ -688,7 +688,7 @@ static int pf_plan(const hex2_header_t *hdr, const hex2_vm_inst_t *prog, uint32_
         att_q_end = umax(att_q_end, pl->off_att_c + att_c_bytes);
     const int small = hdr->head_dim == 256U && usable <= 4194304U;
     const uint32_t bt_hi = small ? 8U : HEX2_PF_LT_BLK;
-    const uint32_t bt_lo = (mp > 64U) ? 2U : bt_hi;
+    const uint32_t bt_lo = (mp >= 64U) ? 2U : bt_hi;
     const uint32_t mqt = q_dim / min_kv * (mp / 32U), nv = hdr->head_dim / 32U;
     const uint32_t e_mm = has_fp16_mm ? (HEX2_TILE_ROWS * max_fp16_k * 2U) : (mt64 * 12288U);
     const uint32_t multi_m = (mp < HEX2_MAX_SEQ_BATCH) ? mp : HEX2_MAX_SEQ_BATCH;
@@ -729,10 +729,10 @@ static int pf_plan(const hex2_header_t *hdr, const hex2_vm_inst_t *prog, uint32_
                 off += hex2_kv_layer_bytes_fmt(hdr->max_seq, kv_dim, kv_fmt);
             }
             const uint32_t rem = off < usable ? usable - off : 0U;
-            const uint32_t n_pass = ((has_native && !has_fp16_mm) || (mp > 64U && has_fp16_mm && !has_native)) ? 2U : 1U;
+            const uint32_t n_pass = ((has_native && !has_fp16_mm) || (mp >= 64U && has_fp16_mm && !has_native)) ? 2U : 1U;
             for (uint32_t pass = 0U; pass < n_pass; ++pass) {
                 const uint32_t s_floor = (pass == 0U && has_native && !has_fp16_mm) ? umax(max_tile, 512U * 1024U) : max_tile;
-                const uint32_t tight_ring = (pass == 1U && mp > 64U && has_fp16_mm && !has_native) ? 1U : 0U;
+                const uint32_t tight_ring = (pass == 1U && mp >= 64U && has_fp16_mm && !has_native) ? 1U : 0U;
                 for (uint32_t e = (rem / 2U) & ~(granule - 1U); e >= e_min && e >= 65536U; e -= granule) {
                     uint32_t s = s_floor;
                     if (has_fp16_mm && !tight_ring) {
@@ -2672,17 +2672,23 @@ static inline void hmx_store_hf(uint8_t *dst) {
 }
 
 /* C[mt][c0 + t] = A[mt] x E[t] for Mt row tiles and nt column tiles (k_bytes = K/32 tiles x 2048; A's row
- * tiles are a_mt_stride apart) */
+ * tiles are a_mt_stride apart). Dual-bank mxswapacc.hf overlaps MAC(tile i) with FP16 store(tile i-1). */
 static void hmx_chunk(hex2_stream_t *s, const uint8_t *__restrict A, uint32_t Mt, uint32_t a_mt_stride, const uint8_t *__restrict E, uint32_t nt,
                       uint32_t k_bytes, uint8_t *__restrict C, uint32_t c_mt_stride) {
+    uint8_t *prev_c = NULL;
     for (uint32_t t = 0U; t < nt; ++t) {
         const uint8_t *w = E + (size_t)t * k_bytes;
         for (uint32_t mt = 0U; mt < Mt; ++mt) {
+            if (prev_c) {
+                hmx_store_hf(prev_c);
+                __asm__ volatile("mxswapacc.hf" ::: "memory");
+            }
             __asm__ volatile("mxclracc.hf" ::: "memory");
             hmx_dot_k(A + (size_t)mt * a_mt_stride, w, k_bytes);
-            hmx_store_hf(C + (size_t)mt * c_mt_stride + (size_t)t * HEX2_HMX_TILE_BYTES);
+            prev_c = C + (size_t)mt * c_mt_stride + (size_t)t * HEX2_HMX_TILE_BYTES;
         }
     }
+    if (prev_c) hmx_store_hf(prev_c);
     stream_pump(s);
     /* drain HMX stores (and reads of E) before HVX touches C or refills E */
     __asm__ volatile("syncht" ::: "memory");
@@ -3161,14 +3167,20 @@ static void run_cross_attn(hex2_stream_t *s, const hex2_header_t *hdr, const hex
 /* S = Q K^T for one KV head: Q activation tiles [mqt][hd/32], K^T weight tiles [lt][hd/32] -> S [mqt][lt] */
 static void hmx_attn_scores(const uint8_t *__restrict Q, uint32_t mqt, const uint8_t *__restrict KT,
                             uint32_t lt, uint32_t hd_bytes, uint8_t *__restrict S) {
+    uint8_t *prev_c = NULL;
     for (uint32_t j = 0U; j < lt; ++j) {
         const uint8_t *kt = KT + (size_t)j * hd_bytes;
         for (uint32_t mt = 0U; mt < mqt; ++mt) {
+            if (prev_c) {
+                hmx_store_hf(prev_c);
+                __asm__ volatile("mxswapacc.hf" ::: "memory");
+            }
             __asm__ volatile("mxclracc.hf" ::: "memory");
             hmx_dot_hf(Q + (size_t)mt * hd_bytes, kt, hd_bytes - 1U);
-            hmx_store_hf(S + ((size_t)mt * lt + j) * HEX2_HMX_TILE_BYTES);
+            prev_c = S + ((size_t)mt * lt + j) * HEX2_HMX_TILE_BYTES;
         }
     }
+    if (prev_c) hmx_store_hf(prev_c);
     __asm__ volatile("syncht" ::: "memory");
 }
 
@@ -3177,15 +3189,21 @@ static void hmx_attn_scores(const uint8_t *__restrict Q, uint32_t mqt, const uin
 static void hmx_attn_out(const uint8_t *__restrict P, uint32_t mqt, uint32_t lt, const uint8_t *__restrict VT, uint32_t hdt,
                          uint8_t *__restrict A, uint32_t rtiles, uint32_t h0, uint32_t qdt) {
     const uint32_t k_bytes = lt * HEX2_HMX_TILE_BYTES;
+    uint8_t *prev_c = NULL;
     for (uint32_t nt = 0U; nt < hdt; ++nt) {
         const uint8_t *w = VT + (size_t)nt * k_bytes;
         for (uint32_t mt = 0U; mt < mqt; ++mt) {
             const uint32_t g = mt / rtiles, rt = mt - g * rtiles;
+            if (prev_c) {
+                hmx_store_hf(prev_c);
+                __asm__ volatile("mxswapacc.hf" ::: "memory");
+            }
             __asm__ volatile("mxclracc.hf" ::: "memory");
             hmx_dot_k(P + (size_t)mt * k_bytes, w, k_bytes);
-            hmx_store_hf(A + ((size_t)rt * qdt + (h0 + g) * hdt + nt) * HEX2_HMX_TILE_BYTES);
+            prev_c = A + ((size_t)rt * qdt + (h0 + g) * hdt + nt) * HEX2_HMX_TILE_BYTES;
         }
     }
+    if (prev_c) hmx_store_hf(prev_c);
     __asm__ volatile("syncht" ::: "memory");
 }
 
@@ -3455,6 +3473,98 @@ static void run_shortconv(hex2_stream_t *s, const hex2_vm_inst_t *ins, float *co
     }
 }
 
+static void dn_hmx_pass1(uint8_t *scratch, uint8_t *qk_cache, uint32_t reuse_qk,
+                         const uint8_t *sub_ssm, uint32_t sub, uint32_t head_bytes) {
+    const uint32_t hmx_head_bytes = 42U * HEX2_HMX_TILE_BYTES;
+    const uint32_t qk_head_bytes  = 14U * HEX2_HMX_TILE_BYTES;
+    uint8_t *prev_c = NULL;
+    for (uint32_t b = 0U; b < sub; ++b) {
+        uint8_t *hb = scratch + (size_t)b * hmx_head_bytes;
+        uint8_t *qk = qk_cache ? (qk_cache + (size_t)b * qk_head_bytes) : NULL;
+        const uint8_t *A_K  = qk ? (qk + 0U * HEX2_HMX_TILE_BYTES) : (hb + 0U  * HEX2_HMX_TILE_BYTES);
+        const uint8_t *A_Q  = qk ? (qk + 4U * HEX2_HMX_TILE_BYTES) : (hb + 4U  * HEX2_HMX_TILE_BYTES);
+        const uint8_t *W_S  = sub_ssm + (size_t)b * head_bytes;
+        const uint8_t *W_KT = qk ? (qk + 8U * HEX2_HMX_TILE_BYTES) : (hb + 24U * HEX2_HMX_TILE_BYTES);
+        uint8_t *C_KS = hb + 32U * HEX2_HMX_TILE_BYTES;
+        uint8_t *C_QS = hb + 36U * HEX2_HMX_TILE_BYTES;
+        uint8_t *C_KK = qk ? (qk + 12U * HEX2_HMX_TILE_BYTES) : (hb + 40U * HEX2_HMX_TILE_BYTES);
+        uint8_t *C_QK = qk ? (qk + 13U * HEX2_HMX_TILE_BYTES) : (hb + 41U * HEX2_HMX_TILE_BYTES);
+        for (uint32_t nt = 0U; nt < 4U; ++nt) {
+            const uint8_t *ws_n = W_S + (size_t)nt * 4U * HEX2_HMX_TILE_BYTES;
+            if (prev_c) { hmx_store_hf(prev_c); __asm__ volatile("mxswapacc.hf" ::: "memory"); }
+            __asm__ volatile("mxclracc.hf" ::: "memory");
+            hmx_dot_hf(A_K, ws_n, 4U * HEX2_HMX_TILE_BYTES - 1U);
+            prev_c = C_KS + (size_t)nt * HEX2_HMX_TILE_BYTES;
+            hmx_store_hf(prev_c);
+            __asm__ volatile("mxswapacc.hf" ::: "memory");
+            __asm__ volatile("mxclracc.hf" ::: "memory");
+            hmx_dot_hf(A_Q, ws_n, 4U * HEX2_HMX_TILE_BYTES - 1U);
+            prev_c = C_QS + (size_t)nt * HEX2_HMX_TILE_BYTES;
+        }
+        if (!reuse_qk) {
+            if (prev_c) { hmx_store_hf(prev_c); __asm__ volatile("mxswapacc.hf" ::: "memory"); }
+            __asm__ volatile("mxclracc.hf" ::: "memory");
+            hmx_dot_hf(A_K, W_KT, 4U * HEX2_HMX_TILE_BYTES - 1U);
+            prev_c = C_KK;
+            hmx_store_hf(prev_c);
+            __asm__ volatile("mxswapacc.hf" ::: "memory");
+            __asm__ volatile("mxclracc.hf" ::: "memory");
+            hmx_dot_hf(A_Q, W_KT, 4U * HEX2_HMX_TILE_BYTES - 1U);
+            prev_c = C_QK;
+        }
+    }
+    if (prev_c) hmx_store_hf(prev_c);
+    __asm__ volatile("syncht" ::: "memory");
+}
+
+static void dn_hmx_pass2(uint8_t *scratch, uint32_t sub, uint32_t do_ds) {
+    const uint32_t hmx_head_bytes = 42U * HEX2_HMX_TILE_BYTES;
+    /* Pass 2a: C_WD = A_T @ W_BRHS (pipelined across all heads in batch) */
+    uint8_t *prev_c = NULL;
+    for (uint32_t b = 0U; b < sub; ++b) {
+        uint8_t *hb = scratch + (size_t)b * hmx_head_bytes;
+        uint8_t *C_WD         = hb + 0U  * HEX2_HMX_TILE_BYTES;
+        const uint8_t *W_BRHS = hb + 32U * HEX2_HMX_TILE_BYTES;
+        const uint8_t *A_T    = hb + 40U * HEX2_HMX_TILE_BYTES;
+        for (uint32_t nt = 0U; nt < 4U; ++nt) {
+            if (prev_c) { hmx_store_hf(prev_c); __asm__ volatile("mxswapacc.hf" ::: "memory"); }
+            __asm__ volatile("mxclracc.hf" ::: "memory");
+            hmx_dot_hf(A_T, W_BRHS + (size_t)nt * HEX2_HMX_TILE_BYTES, HEX2_HMX_TILE_BYTES - 1U);
+            prev_c = C_WD + (size_t)nt * HEX2_HMX_TILE_BYTES;
+        }
+    }
+    if (prev_c) hmx_store_hf(prev_c);
+    __asm__ volatile("syncht" ::: "memory");
+    /* Pass 2b: C_OI = A_P @ C_WD, C_DS = A_KD_T @ C_WD (pipelined across all heads in batch) */
+    prev_c = NULL;
+    for (uint32_t b = 0U; b < sub; ++b) {
+        uint8_t *hb = scratch + (size_t)b * hmx_head_bytes;
+        const uint8_t *C_WD   = hb + 0U  * HEX2_HMX_TILE_BYTES;
+        uint8_t *C_OI         = hb + 4U  * HEX2_HMX_TILE_BYTES;
+        uint8_t *C_DS         = hb + 8U  * HEX2_HMX_TILE_BYTES;
+        const uint8_t *A_KD_T = hb + 28U * HEX2_HMX_TILE_BYTES;
+        const uint8_t *A_P    = hb + 41U * HEX2_HMX_TILE_BYTES;
+        for (uint32_t nt = 0U; nt < 4U; ++nt) {
+            const uint8_t *wd_n = C_WD + (size_t)nt * HEX2_HMX_TILE_BYTES;
+            if (prev_c) { hmx_store_hf(prev_c); __asm__ volatile("mxswapacc.hf" ::: "memory"); }
+            __asm__ volatile("mxclracc.hf" ::: "memory");
+            hmx_dot_hf(A_P, wd_n, HEX2_HMX_TILE_BYTES - 1U);
+            prev_c = C_OI + (size_t)nt * HEX2_HMX_TILE_BYTES;
+            if (do_ds) {
+                for (uint32_t mt = 0U; mt < 4U; ++mt) {
+                    hmx_store_hf(prev_c);
+                    __asm__ volatile("mxswapacc.hf" ::: "memory");
+                    __asm__ volatile("mxclracc.hf" ::: "memory");
+                    hmx_dot_hf(A_KD_T + (size_t)mt * HEX2_HMX_TILE_BYTES, wd_n, HEX2_HMX_TILE_BYTES - 1U);
+                    prev_c = C_DS + ((size_t)mt * 4U + nt) * HEX2_HMX_TILE_BYTES;
+                }
+            }
+        }
+    }
+    if (prev_c) hmx_store_hf(prev_c);
+    __asm__ volatile("syncht" ::: "memory");
+}
+
 static void run_deltanet(hex2_stream_t *s, const hex2_header_t *hdr, const hex2_vm_inst_t *ins, float *const *slot, uint32_t quant_ablk) {
     hex2_ctx_t *ctx = s->ctx;
     hex2_hvx_pool_t *p = &ctx->hvx_pool;
@@ -3511,8 +3621,10 @@ static void run_deltanet(hex2_stream_t *s, const hex2_header_t *hdr, const hex2_
     p->dn_s_scales = scale_bytes ? (float *)scale_buf : NULL;
 
     /* Phase 2: double-buffered ping-pong DMA || HVX over S_T waves.
-     * Prefill with M >= 4 and dh == 128 runs chunkwise WY-form on HMX (using idle pf_e[0] VTCM scratch, 4 heads/batch)! */
+     * Prefill with M >= 4 and dh == 128 runs chunkwise WY-form on HMX with ping-pong pf_e[0..1]
+     * HVX || HMX overlap + 4x shared Q/K/KT/KK/QK cache when hk == 4! */
     const uint32_t hmx_head_bytes = 42U * HEX2_HMX_TILE_BYTES;
+    const uint32_t qk_cache_bytes = 4U * 14U * HEX2_HMX_TILE_BYTES;
     const uint32_t hmx_batch = (ctx->dn_stage_heads < 4U) ? ctx->dn_stage_heads : 4U;
     const uint32_t use_hmx = (s->prefill && s->M >= 4U && ctx->dn_dh == 128U && ctx->hmx_locked &&
                               ctx->pf.e_bytes >= hmx_batch * hmx_head_bytes && ctx->dn_ddr_scratch) ? 1U : 0U;
@@ -3528,6 +3640,9 @@ static void run_deltanet(hex2_stream_t *s, const hex2_header_t *hdr, const hex2_
     p->a_out = s->prefill ? ctx->pf_a : NULL;
     p->dn_quant_ablk = (!s->prefill && quant_ablk == 32U) ? 32U : 0U;
     p->dn_chunk_scratch = (use_hmx || use_chunk) ? ctx->pf_e[0] : NULL;
+    p->dn_qk_cache = NULL;
+    p->dn_slot = 0U;
+    p->dn_qk_reuse = 0U;
     p->dn_ddr_scratch = ctx->dn_ddr_scratch;
 
     uint32_t last_wb_seq = 0U, last_wb_pend = 0U;
@@ -3566,87 +3681,99 @@ static void run_deltanet(hex2_stream_t *s, const hex2_header_t *hdr, const hex2_
         }
 
         if (use_hmx) {
-            for (uint32_t b0 = 0U; b0 < wh; b0 += 4U) {
-                const uint32_t sub = (wh - b0 < 4U) ? (wh - b0) : 4U;
-                uint8_t *sub_ssm = ssm_buf[buf] + (size_t)b0 * head_bytes;
-                p->dn_ssm_stage = (float *)sub_ssm;
-                p->dn_h0 = h0 + b0;
-                p->dn_wave_heads = sub;
-                for (uint32_t m0 = 0U; m0 < s->M; m0 += 32U) {
-                    const uint32_t C = (s->M - m0 < 32U) ? (s->M - m0) : 32U;
-                    p->dn_m0 = m0;
-                    p->dn_c = C;
-                    pool_run(s, HEX2_JOB_DELTANET_HMX_PREP);
-                    /* HMX Pass 1: C_KS = A_K @ W_S, C_QS = A_Q @ W_S, C_KK = A_K @ W_KT, C_QK = A_Q @ W_KT */
-                    for (uint32_t b = 0U; b < sub; ++b) {
-                        uint8_t *hb = ctx->pf_e[0] + (size_t)b * hmx_head_bytes;
-                        const uint8_t *A_K  = hb + 0U  * HEX2_HMX_TILE_BYTES;
-                        const uint8_t *A_Q  = hb + 4U  * HEX2_HMX_TILE_BYTES;
-                        const uint8_t *W_S  = sub_ssm + (size_t)b * head_bytes;
-                        const uint8_t *W_KT = hb + 24U * HEX2_HMX_TILE_BYTES;
-                        uint8_t *C_KS = hb + 32U * HEX2_HMX_TILE_BYTES;
-                        uint8_t *C_QS = hb + 36U * HEX2_HMX_TILE_BYTES;
-                        uint8_t *C_KK = hb + 40U * HEX2_HMX_TILE_BYTES;
-                        uint8_t *C_QK = hb + 41U * HEX2_HMX_TILE_BYTES;
-                        for (uint32_t nt = 0U; nt < 4U; ++nt) {
-                            const uint8_t *ws_n = W_S + (size_t)nt * 4U * HEX2_HMX_TILE_BYTES;
-                            __asm__ volatile("mxclracc.hf" ::: "memory");
-                            hmx_dot_hf(A_K, ws_n, 4U * HEX2_HMX_TILE_BYTES - 1U);
-                            hmx_store_hf(C_KS + (size_t)nt * HEX2_HMX_TILE_BYTES);
-                            __asm__ volatile("mxclracc.hf" ::: "memory");
-                            hmx_dot_hf(A_Q, ws_n, 4U * HEX2_HMX_TILE_BYTES - 1U);
-                            hmx_store_hf(C_QS + (size_t)nt * HEX2_HMX_TILE_BYTES);
-                        }
-                        __asm__ volatile("mxclracc.hf" ::: "memory");
-                        hmx_dot_hf(A_K, W_KT, 4U * HEX2_HMX_TILE_BYTES - 1U);
-                        hmx_store_hf(C_KK);
-                        __asm__ volatile("mxclracc.hf" ::: "memory");
-                        hmx_dot_hf(A_Q, W_KT, 4U * HEX2_HMX_TILE_BYTES - 1U);
-                        hmx_store_hf(C_QK);
-                    }
-                    __asm__ volatile("syncht" ::: "memory");
+            uint8_t *qk_cache = ((h0 % 4U) == 0U && ctx->dn_hk == 4U && wh > 4U &&
+                                 ctx->pf.e_bytes >= 4U * hmx_head_bytes + qk_cache_bytes)
+                                ? (ctx->pf_e[0] + 4U * hmx_head_bytes) : NULL;
+            p->dn_qk_cache = qk_cache;
+            for (uint32_t m0 = 0U; m0 < s->M; m0 += 32U) {
+                const uint32_t C = (s->M - m0 < 32U) ? (s->M - m0) : 32U;
+                const uint32_t do_ds = !(no_write && m0 + C >= s->M);
+                p->dn_m0 = m0;
+                p->dn_c = C;
+                for (uint32_t b0 = 0U; b0 < wh; b0 += 8U) {
+                    const uint32_t sub0 = (wh - b0 < 4U) ? (wh - b0) : 4U;
+                    const uint32_t sub1 = (b0 + 4U < wh) ? ((wh - (b0 + 4U) < 4U) ? (wh - (b0 + 4U)) : 4U) : 0U;
+                    uint8_t *ssm0 = ssm_buf[buf] + (size_t)b0 * head_bytes;
+                    uint8_t *ssm1 = ssm0 + 4U * head_bytes;
+                    const uint32_t reuse0 = (qk_cache != NULL && b0 > 0U) ? 1U : 0U;
+                    const uint32_t reuse1 = (qk_cache != NULL) ? 1U : 0U;
 
-                    pool_run(s, HEX2_JOB_DELTANET_HMX_MID);
-                    /* HMX Pass 2a: C_WD = A_T @ W_BRHS */
-                    for (uint32_t b = 0U; b < sub; ++b) {
-                        uint8_t *hb = ctx->pf_e[0] + (size_t)b * hmx_head_bytes;
-                        uint8_t *C_WD         = hb + 0U  * HEX2_HMX_TILE_BYTES;
-                        const uint8_t *W_BRHS = hb + 32U * HEX2_HMX_TILE_BYTES;
-                        const uint8_t *A_T    = hb + 40U * HEX2_HMX_TILE_BYTES;
-                        for (uint32_t nt = 0U; nt < 4U; ++nt) {
-                            __asm__ volatile("mxclracc.hf" ::: "memory");
-                            hmx_dot_hf(A_T, W_BRHS + (size_t)nt * HEX2_HMX_TILE_BYTES, HEX2_HMX_TILE_BYTES - 1U);
-                            hmx_store_hf(C_WD + (size_t)nt * HEX2_HMX_TILE_BYTES);
-                        }
+                    if (sub1 == 0U) {
+                        p->dn_slot = 0U;
+                        p->dn_chunk_scratch = ctx->pf_e[0];
+                        p->dn_ssm_stage = (float *)ssm0;
+                        p->dn_h0 = h0 + b0;
+                        p->dn_wave_heads = sub0;
+                        p->dn_qk_reuse = reuse0;
+                        pool_run(s, HEX2_JOB_DELTANET_HMX_PREP);
+                        dn_hmx_pass1(ctx->pf_e[0], qk_cache, reuse0, ssm0, sub0, head_bytes);
+                        pool_run(s, HEX2_JOB_DELTANET_HMX_MID);
+                        dn_hmx_pass2(ctx->pf_e[0], sub0, do_ds);
+                        pool_run(s, HEX2_JOB_DELTANET_HMX_OUT);
+                    } else {
+                        /* 2-slot ping-pong across pf_e[0] (g0) and pf_e[1] (g1): 100% of HMX passes overlap HVX! */
+                        p->dn_slot = 0U;
+                        p->dn_chunk_scratch = ctx->pf_e[0];
+                        p->dn_ssm_stage = (float *)ssm0;
+                        p->dn_h0 = h0 + b0;
+                        p->dn_wave_heads = sub0;
+                        p->dn_qk_reuse = reuse0;
+                        pool_run(s, HEX2_JOB_DELTANET_HMX_PREP);
+
+                        /* Overlap HVX PREP(g1) || HMX Pass 1(g0) */
+                        p->dn_slot = 1U;
+                        p->dn_chunk_scratch = ctx->pf_e[1];
+                        p->dn_ssm_stage = (float *)ssm1;
+                        p->dn_h0 = h0 + b0 + 4U;
+                        p->dn_wave_heads = sub1;
+                        p->dn_qk_reuse = reuse1;
+                        hex2_hvx_pool_kick(p, HEX2_JOB_DELTANET_HMX_PREP);
+                        dn_hmx_pass1(ctx->pf_e[0], qk_cache, reuse0, ssm0, sub0, head_bytes);
+                        pool_wait(s);
+
+                        /* Overlap HVX MID(g0) || HMX Pass 1(g1) */
+                        p->dn_slot = 0U;
+                        p->dn_chunk_scratch = ctx->pf_e[0];
+                        p->dn_ssm_stage = (float *)ssm0;
+                        p->dn_h0 = h0 + b0;
+                        p->dn_wave_heads = sub0;
+                        hex2_hvx_pool_kick(p, HEX2_JOB_DELTANET_HMX_MID);
+                        dn_hmx_pass1(ctx->pf_e[1], qk_cache, reuse1, ssm1, sub1, head_bytes);
+                        pool_wait(s);
+
+                        /* Overlap HVX MID(g1) || HMX Pass 2(g0) */
+                        p->dn_slot = 1U;
+                        p->dn_chunk_scratch = ctx->pf_e[1];
+                        p->dn_ssm_stage = (float *)ssm1;
+                        p->dn_h0 = h0 + b0 + 4U;
+                        p->dn_wave_heads = sub1;
+                        hex2_hvx_pool_kick(p, HEX2_JOB_DELTANET_HMX_MID);
+                        dn_hmx_pass2(ctx->pf_e[0], sub0, do_ds);
+                        pool_wait(s);
+
+                        /* Overlap HVX OUT(g0) || HMX Pass 2(g1) */
+                        p->dn_slot = 0U;
+                        p->dn_chunk_scratch = ctx->pf_e[0];
+                        p->dn_ssm_stage = (float *)ssm0;
+                        p->dn_h0 = h0 + b0;
+                        p->dn_wave_heads = sub0;
+                        hex2_hvx_pool_kick(p, HEX2_JOB_DELTANET_HMX_OUT);
+                        dn_hmx_pass2(ctx->pf_e[1], sub1, do_ds);
+                        pool_wait(s);
+
+                        /* Finish HVX OUT(g1) */
+                        p->dn_slot = 1U;
+                        p->dn_chunk_scratch = ctx->pf_e[1];
+                        p->dn_ssm_stage = (float *)ssm1;
+                        p->dn_h0 = h0 + b0 + 4U;
+                        p->dn_wave_heads = sub1;
+                        pool_run(s, HEX2_JOB_DELTANET_HMX_OUT);
                     }
-                    __asm__ volatile("syncht" ::: "memory");
-                    /* HMX Pass 2b: C_OI = A_P @ C_WD, C_DS = A_KD_T @ C_WD */
-                    const uint32_t do_ds = !(no_write && m0 + C >= s->M);
-                    for (uint32_t b = 0U; b < sub; ++b) {
-                        uint8_t *hb = ctx->pf_e[0] + (size_t)b * hmx_head_bytes;
-                        const uint8_t *C_WD   = hb + 0U  * HEX2_HMX_TILE_BYTES;
-                        uint8_t *C_OI         = hb + 4U  * HEX2_HMX_TILE_BYTES;
-                        uint8_t *C_DS         = hb + 8U  * HEX2_HMX_TILE_BYTES;
-                        const uint8_t *A_KD_T = hb + 28U * HEX2_HMX_TILE_BYTES;
-                        const uint8_t *A_P    = hb + 41U * HEX2_HMX_TILE_BYTES;
-                        for (uint32_t nt = 0U; nt < 4U; ++nt) {
-                            const uint8_t *wd_n = C_WD + (size_t)nt * HEX2_HMX_TILE_BYTES;
-                            __asm__ volatile("mxclracc.hf" ::: "memory");
-                            hmx_dot_hf(A_P, wd_n, HEX2_HMX_TILE_BYTES - 1U);
-                            hmx_store_hf(C_OI + (size_t)nt * HEX2_HMX_TILE_BYTES);
-                            if (do_ds) {
-                                for (uint32_t mt = 0U; mt < 4U; ++mt) {
-                                    __asm__ volatile("mxclracc.hf" ::: "memory");
-                                    hmx_dot_hf(A_KD_T + (size_t)mt * HEX2_HMX_TILE_BYTES, wd_n, HEX2_HMX_TILE_BYTES - 1U);
-                                    hmx_store_hf(C_DS + ((size_t)mt * 4U + nt) * HEX2_HMX_TILE_BYTES);
-                                }
-                            }
-                        }
-                    }
-                    __asm__ volatile("syncht" ::: "memory");
-                    pool_run(s, HEX2_JOB_DELTANET_HMX_OUT);
                 }
             }
+            p->dn_qk_cache = NULL;
+            p->dn_slot = 0U;
+            p->dn_qk_reuse = 0U;
         } else {
             p->dn_ssm_stage = (float *)ssm_buf[buf];
             p->dn_h0 = h0;

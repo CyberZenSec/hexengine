@@ -312,14 +312,6 @@ pub fn compile_gguf_to_adreno(
     let (gpu_kv_type, kv_name) = configure_gpu_kv(mut ext, opts)
     let tiles_bytes = plan.bytes
 
-    // Pure pre-flight SSBO weight chunk planning (<= 1 GiB per SSBO)
-    let w_plan = match hexnpu_gpu.plan_weight_chunks(ir_ops.view_of(), tiles_bytes, ext.max_chunk_mib, hexnpu_gpu.ADRENO_MAX_SSBO_RANGE) {
-        .Ok(p) => p
-        .Err(_) => {
-            fail hexnpu_cdsp.NpuError.InvalidHex2 { code: -70i32 }
-        }
-    }
-
     // Optional exact INT8 `b8`/`s8` vocab for `exact-lm` / `verify-sketch` (`OracleGateLayer`)
     let (b8, s8): (Vec<u8>, Vec<u8>) = if opts.need_exact_vocab {
         let output = meta.output
@@ -358,6 +350,16 @@ pub fn compile_gguf_to_adreno(
     } catch {
         e => {
             fail gpu_adreno_err_to_npu(e)
+        }
+    }
+
+    // Plan upload chunks against the live device's actual `maxStorageBufferRange`
+    // (e.g. 128 MiB on Adreno X1-45 Turnip, 2 GiB on Adreno X2-90).
+    let w_plan = match hexnpu_gpu.plan_weight_chunks(ir_ops.view_of(), tiles_bytes, ext.max_chunk_mib, sess.max_storage_buffer_range) {
+        .Ok(p) => p
+        .Err(_) => {
+            hexnpu_gpu.adreno_session_close(move sess)
+            fail hexnpu_cdsp.NpuError.InvalidHex2(-70)
         }
     }
 

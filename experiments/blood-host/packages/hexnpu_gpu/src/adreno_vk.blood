@@ -100,6 +100,7 @@ pub linear struct AdrenoSession {
     pub dim: u32,
     pub max_seq: u32,
     pub kv_type: u32,
+    pub max_storage_buffer_range: u64 = ADRENO_MAX_SSBO_RANGE,
     pub n_weight_chunks: u32,
     pub n_kv_chunks: u32,
     pub total_weight_bytes: u64,
@@ -107,6 +108,19 @@ pub linear struct AdrenoSession {
     pub lease: gpu.LeaseTracker,
     pub ring: gpu.FrameRing,
     pub step_count: u64,
+}
+
+// Query live Vulkan device limits (`maxStorageBufferRange`, UMA heap), falling back to X2-90 defaults.
+priv fn adreno_probe_limits() -> (u64, u64) needs { AdrenoVkShim } {
+    let name_buf = Vec.filled<u8>(256u64, 0u8)
+    let u64_out: [u64; 1] = [0u64; 1]
+    let u32_out: [u32; 8] = [0u32; 8]
+    if AdrenoVkShim.probe(mut name_buf, 256u64, mut u64_out, mut u32_out) != 0i32 {
+        return (ADRENO_MAX_SSBO_RANGE, ADRENO_UMA_HEAP_BYTES)
+    }
+    let hw_ssbo = if u32_out[3] > 0u32 { u32_out[3].to_u64() } else { ADRENO_MAX_SSBO_RANGE }
+    let hw_uma = if u64_out[0] > 0u64 { u64_out[0] } else { ADRENO_UMA_HEAP_BYTES }
+    (hw_ssbo, hw_uma)
 }
 
 // A Windows Blood descriptor indexes the runtime table. Only pass CRT descriptors to C.
@@ -134,17 +148,18 @@ pub fn adreno_session_open(
     kv_type: u32,
     ext: GpuExtCfg,
 ) -> AdrenoSession needs { AdrenoVkShim } fails { AdrenoError } {
-    let w_plan = match plan_weight_chunks(ops, tiles_bytes, ext.max_chunk_mib, ADRENO_MAX_SSBO_RANGE) {
+    let (hw_max_ssbo, hw_uma_bytes) = adreno_probe_limits()
+    let w_plan = match plan_weight_chunks(ops, tiles_bytes, ext.max_chunk_mib, hw_max_ssbo) {
         .Ok(p) => p
         .Err(e) => fail AdrenoError.PlanRejected { reason: e }
     }
     let eff_seq = if max_seq > 0u32 { max_seq } else if hdr.max_seq > 0u32 { hdr.max_seq } else { 1024u32 }
-    let kv_plan = match plan_kv_chunks(hdr.n_layers, hdr.n_kv_heads, hdr.head_dim, eff_seq, kv_type, ext, ADRENO_MAX_SSBO_RANGE) {
+    let kv_plan = match plan_kv_chunks(hdr.n_layers, hdr.n_kv_heads, hdr.head_dim, eff_seq, kv_type, ext, hw_max_ssbo) {
         .Ok(p) => p
         .Err(e) => fail AdrenoError.PlanRejected { reason: e }
     }
     let slot_lay = plan_slot_layout(hdr.dim, hdr.ffn_dim, hdr.n_heads, hdr.n_kv_heads, hdr.head_dim, ops)
-    match verify_uma_budget(w_plan, kv_plan, sram.len(), slot_lay.slots_bytes, ADRENO_UMA_HEAP_BYTES) {
+    match verify_uma_budget(w_plan, kv_plan, sram.len(), slot_lay.slots_bytes, hw_uma_bytes) {
         .Ok(_) => ()
         .Err(e) => fail AdrenoError.PlanRejected { reason: e }
     }
@@ -210,6 +225,7 @@ pub fn adreno_session_open(
         dim: hdr.dim,
         max_seq: eff_seq,
         kv_type: kv_type,
+        max_storage_buffer_range: hw_max_ssbo,
         n_weight_chunks: w_plan.chunks.len().to_u32(),
         n_kv_chunks: kv_plan.chunk_bytes.len().to_u32(),
         total_weight_bytes: w_plan.total_weight_bytes,
@@ -307,6 +323,7 @@ pub fn adreno_session_close(move sess: AdrenoSession) needs { AdrenoVkShim } {
         dim: _,
         max_seq: _,
         kv_type: _,
+        max_storage_buffer_range: _,
         n_weight_chunks: _,
         n_kv_chunks: _,
         total_weight_bytes: _,

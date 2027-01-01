@@ -42,7 +42,7 @@
 #define AVK_MAX_TOKENS       64U
 #define AVK_TILE_ROWS        32U
 #define AVK_N_SLOTS          6U
-#define AVK_MAX_W_CHUNKS     32U
+#define AVK_MAX_W_CHUNKS     128U
 #define AVK_MAX_KV_CHUNKS    16U
 #define AVK_DEFAULT_CHUNK    (1024ULL * 1024ULL * 1024ULL)
 

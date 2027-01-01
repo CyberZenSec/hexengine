@@ -437,7 +437,7 @@ pub fn plan_moe_memory(spec: MoeModelSpec, gf: GgufFile) -> Result<MoeMemoryPlan
     let extra = per_pass.checked_mul((spec.loop_count - 1).to_u64()) ?? return .Err("Loop traffic overflow")
     let active = unique.checked_add(extra) ?? return .Err("Active byte count overflow")
     let fits_npu_va = total <= 3_750_000_000
-    let fits_gpu = total <= ADRENO_MAX_W_CHUNKS.to_u64() * ADRENO_DEFAULT_CHUNK_BYTES
+    let fits_gpu = total <= 32u64 * ADRENO_DEFAULT_CHUNK_BYTES
     let regime = if fits_npu_va { "NPU_HEX3_REGIME1" } else if fits_gpu { "ADRENO_GPU_UMA" } else { "CPU_SME_STREAM" }
     let chunks: Vec<WeightChunk> = if fits_gpu { moe_chunks(gf, false)? } else { [] }
     if chunks.len() > ADRENO_MAX_W_CHUNKS.to_u64() {

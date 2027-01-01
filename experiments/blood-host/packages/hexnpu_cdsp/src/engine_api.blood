@@ -3,11 +3,9 @@ namespace hexnpu_cdsp
 // Preserve the dense estimator. For NPU-only plans use the smaller VTCM
 // layout on devices where QuRT can grant just one 4 MiB page.
 priv fn cdsp_chip_profile(gguf_path: str = "") -> hexnpu_ir.ChipProfile needs { std.sys.Fs, std.os.Libc } {
+    let (_, chip, _, sku) = read_soc()
     let profile = hexnpu_ir.snapdragon_x2_elite_profile()
-    let soc_id = std.sys.Fs.read_text("/sys/devices/soc0/soc_id") ?? ""
-    let chip = std.sys.Fs.read_text("/sys/devices/soc0/chip_id") ?? ""
-    let machine = std.sys.Fs.read_text("/sys/devices/soc0/machine") ?? ""
-    let sku = hexnpu_ir.classify_soc_sku(soc_id, chip, machine)
+    profile.sku = sku
     if !gguf_path.is_empty() && (sku is .Snapdragon8EliteV79 | .X1EliteV73) {
         if (try std.os.mmap_ro(gguf_path)) is .Ok(map) {
             defer close_readmap_quiet(move map)
@@ -23,7 +21,6 @@ priv fn cdsp_chip_profile(gguf_path: str = "") -> hexnpu_ir.ChipProfile needs { 
         .X1EliteV73 => {
             profile.name = "Snapdragon X (Hexagon v73 + Oryon Gen-1)"
             profile.supports_weight_f8 = false
-            profile.supports_hmx_bits = false
         }
         _ => {}
     }
@@ -168,13 +165,13 @@ pub fn active_engine_open(
         fail e
     }}
     let profile = cdsp_chip_profile(gguf_path)
-    let bundle = try { load_or_compile_gguf_bundle(gguf_path, cache_root, profile, profile_options(opts, profile), 256u64, true)? } catch { e => {
+    let bundle = try { load_or_compile_gguf_bundle(gguf_path, cache_root, profile, opts, 256u64, true)? } catch { e => {
         cdsp_slot_release(slot, move permit)
         process_cdsp_release(move proc_guard)
         fail e
     }}
     let LoadedGgufBundle {
-        sess, vocab, sk, cs, fit: _, ir_proof: _, cpu_r, pf_full, rope_neox,
+        policy: _, sess, vocab, sk, cs, fit: _, ir_proof: _, cpu_r, pf_full, rope_neox,
         cache_hit: _, cache_saved: _, sketch_codec: _, sketch_disk_bytes: _, sketch_raw_bytes: _,
         mixed_tensors: _, mixed_saved_bytes: _,
         hmx_n2x_tensors, hmx_sc_tensors, hmx_c_tensors, hmx_saved_bytes: _,
@@ -1145,7 +1142,7 @@ pub fn run_live_npu_gguf(
     }}
     let t_total0 = std.perf.now_ns()
     let profile = cdsp_chip_profile(gguf_path)
-    let opts = CompileOptions { need_exact_vocab: !use_sketch || verify_sketch, ..profile_options(opts_in, profile) }
+    let opts = CompileOptions { need_exact_vocab: !use_sketch || verify_sketch, ..opts_in }
     let cache_root = resolve_hxmf_cache_root()
     let bundle = try { load_or_compile_gguf_bundle(gguf_path, cache_root, profile, opts, 256u64, use_sketch)? } catch { e => {
         cdsp_slot_release(slot, move slot_permit)
@@ -1154,7 +1151,7 @@ pub fn run_live_npu_gguf(
     }}
     let total_start_ms = (std.perf.now_ns() - t_total0).to_f64() / 1.0e6
     let LoadedGgufBundle {
-        sess, vocab, sk, cs, fit, ir_proof, cpu_r, pf_full, rope_neox,
+        policy: qp, sess, vocab, sk, cs, fit, ir_proof, cpu_r, pf_full, rope_neox,
         cache_hit, cache_saved, sketch_codec, sketch_disk_bytes, sketch_raw_bytes,
         mixed_tensors, mixed_saved_bytes,
         hmx_n2x_tensors, hmx_sc_tensors, hmx_c_tensors, hmx_saved_bytes,
@@ -1184,7 +1181,6 @@ pub fn run_live_npu_gguf(
     if sketch_raw_bytes > 0u64 {
         cdsp_write("  HxmfV2 Sketch [raw]: ${sketch_disk_bytes.to_f64() / 1048576.0} MiB on disk\n")
     }
-    let qp = compile_opts_effective_policy(opts)
     let packed_mib = vocab.hdr.tiles_bytes.to_f64() / 1048576.0
     if qp.use_hmx && (hmx_n2x_tensors > 0u32 || hmx_sc_tensors > 0u32 || hmx_c_tensors > 0u32) {
         let mode_tag = if opts.has_custom_policy {
@@ -1193,7 +1189,7 @@ pub fn run_live_npu_gguf(
             hexnpu_ir.hxmf_policy_label(opts.policy)
         }
         cdsp_write("  HMX-Native (${mode_tag}): ${hmx_n2x_tensors} HMX N2X (4-bit), ${hmx_sc_tensors} HMX SC (2-bit), ${hmx_c_tensors} HMX C (2-bit) tensors packed (saved ${hmx_saved_bytes.to_f64() / 1048576.0} MiB DSP weight stream)\n")
-    } else if opts.policy == hexnpu_ir.HxmfPolicyMode.LegacyMixed && mixed_tensors > 0u32 {
+    } else if qp.downpack_mid_q6k && mixed_tensors > 0u32 {
         cdsp_write("  Mixed-Precision (--hxmf-mixed): ${mixed_tensors} Q6_K tensors -> Q4_0 (saved ${mixed_saved_bytes.to_f64() / 1048576.0} MiB DSP weight stream)\n")
     }
     cdsp_write("  Packed DSP: ${packed_mib} MiB (policy=${hexnpu_ir.quant_policy_encode_spec(qp)})\n")

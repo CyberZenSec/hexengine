@@ -38,8 +38,6 @@ shareable extern service ArmOryonIsa {
     fn cdsp_try_lock() -> i32 = "oryon_cdsp_try_lock"
     fn cdsp_unlock() = "oryon_cdsp_unlock"
     fn dsp_path_once() -> i32 = "oryon_dsp_path_once"
-    fn skel_kind_get() -> u32 = "oryon_skel_kind_get"
-    fn skel_kind_set(kind: u32) = "oryon_skel_kind_set"
     fn dl_cache_get() -> u64 = "oryon_dl_cache_get"
     fn dl_cache_cas(expected: u64, desired: u64) -> u64 = "oryon_dl_cache_cas"
     fn call_v(fp: u64) = "oryon_call_v"

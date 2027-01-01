@@ -23,7 +23,7 @@ test "concurrent HMX suppresses automatic CPU rows only while native weights are
     let small = hexnpu_ir.preflight_estimate_for_quant_policy(caps, spec, 8192, bits, qp, opts.cpu_r_explicit)
     assert small is .PureNpu { .. } && compile_cpu_rows(opts, small, spec.ffn_dim)? == 0
 
-    let v73 = hexnpu_ir.ChipProfile { supports_hmx_bits: false, ..native }
+    let v73 = hexnpu_ir.ChipProfile { sku: .X1EliteV73, ..native }
     let auto = profile_options(base.for_arch("qwen3"), v73)
     let portable = compile_opts_effective_policy(auto)
     assert !portable.use_hmx && portable.downpack_mid_q6k && auto.kv_fmt == opts.kv_fmt
@@ -465,14 +465,14 @@ test "HxmfV2 skips both split GGUF entries and keys a single file within its win
         let opts = CompileOptions { use_cache: true, ..dense_loop_options() }
         std.sys.Fs.write(first, dense_arch_fixture("mistral", 0).into_vec())?
         std.sys.Fs.write(second, dense_arch_fixture("mistral", 1).into_vec())?
-        assert hxmf_stat_expected_key(first, profile, opts, 32).is_none()
-        assert hxmf_stat_expected_key(second, profile, opts, 32).is_none()
+        assert hxmf_stat_expected_key(first, profile, opts, 32, DspSkeleton {}).is_none()
+        assert hxmf_stat_expected_key(second, profile, opts, 32, DspSkeleton {}).is_none()
         std.sys.Fs.write(single, dense_arch_fixture("mistral", 0).into_vec())?
-        assert hxmf_stat_expected_key(single, profile, opts, 32).is_none()
+        assert hxmf_stat_expected_key(single, profile, opts, 32, DspSkeleton {}).is_none()
         std.sys.Fs.write(single, dense_arch_fixture("mistral", 2, opts.ctx_len).into_vec())?
-        assert hxmf_stat_expected_key(single, profile, opts, 32).is_some()
+        assert hxmf_stat_expected_key(single, profile, opts, 32, DspSkeleton {}).is_some()
         let longer = CompileOptions { ctx_len: opts.ctx_len + 1, ..opts }
-        assert hxmf_stat_expected_key(single, profile, longer, 32).is_none()
+        assert hxmf_stat_expected_key(single, profile, longer, 32, DspSkeleton {}).is_none()
     }
 }
 
@@ -676,7 +676,7 @@ test "NPU-only tuned recipes use portable weights on small VTCM targets" {
 
 test "v73 restores automatic splitting for HMX presets and custom 2-bit policies" {
     let native = hexnpu_ir.snapdragon_x2_elite_profile()
-    let v73 = hexnpu_ir.ChipProfile { supports_hmx_bits: false, ..hexnpu_ir.snapdragon_x2_elite_profile() }
+    let v73 = hexnpu_ir.ChipProfile { sku: .X1EliteV73, ..hexnpu_ir.snapdragon_x2_elite_profile() }
     let modes: Vec<hexnpu_ir.HxmfPolicyMode> = [.HmxA1, .HmxA1Mixed, .HmxScUp, .HmxScFull]
     for mode in modes {
         let base = CompileOptions { cc: 2, policy: mode, ..dense_loop_options() }
@@ -852,5 +852,19 @@ test "Gemma 2 and 3 compile 256-wide GQA, preserve GGUF norms and scale only the
             let n = compiled_vocab_sketch_topk(vocab, mut sk, row)
             assert n > 0 && sk.top_pairs[0].id == 0 && sk.top_pairs[0].logit == scores[0]
         }
+    }
+}
+
+test "GGUF preflight packs portable HEX2 for X1 without changing native v79 and v81 plans" {
+    let bytes = dense_loop_fixture(2)
+    let tensors: Map<str, GgufTensorLoc> = Map.new()
+    gguf_index_shard_bytes(0, bytes, mut tensors)?
+    let opts = CompileOptions { policy: .HmxA1, ..dense_loop_options() }
+    for sku in [hexnpu_ir.SocSku.X1EliteV73, .Snapdragon8EliteV79, .X2EliteV81] {
+        let profile = hexnpu_ir.ChipProfile { sku, ..hexnpu_ir.snapdragon_x2_elite_profile() }
+        let plan = plan_dense_indexed(bytes, .None, tensors, profile.caps, profile_options(opts, profile), sku.cdsp_target())?
+        assert (plan.stats.hmx_n2x_tensors > 0) == (sku != .X1EliteV73)
+        assert plan.hdr.magic == hexnpu_ir.HEX2_MAGIC && plan.hdr.n_layers == 4
+        assert plan.stats.hmx_sc_tensors == 0 && plan.stats.hmx_c_tensors == 0
     }
 }

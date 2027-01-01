@@ -51,19 +51,12 @@ priv struct Doctor {
     gpu_c: i32,
 }
 
-priv fn soc_field(name: str) -> str needs { std.sys.Fs } {
-    (std.sys.Fs.read_text("/sys/devices/soc0/$name") ?? "").trim()
-}
-
 @export("hexengine_doctor_json")
 pub fn hexengine_doctor_json(mut out_buf: [u8]) -> i32 {
     provide { Host } {
-        let soc_id = soc_field("soc_id")
-        let chip_id = soc_field("chip_id")
-        let machine = soc_field("machine")
-        let sku = hexnpu_ir.classify_soc_sku(soc_id, chip_id, machine)
+        let (soc_id, chip_id, machine, sku) = hexnpu_cdsp.read_soc()
         let mem = std.sys.Fs.read_text("/proc/meminfo") ?? ""
-        let fastrpc = hexnpu_cdsp.probe_cdsp_runtime()
+        let fastrpc = hexnpu_cdsp.probe_cdsp_runtime(.Some(sku))
         let monitor = hexnpu_cdsp.thermal_monitor_init(1)
         let temp = hexnpu_cdsp.thermal_monitor_poll(mut monitor)
         let report = Doctor {

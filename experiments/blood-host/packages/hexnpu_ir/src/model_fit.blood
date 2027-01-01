@@ -6,8 +6,10 @@ pub enum SocSku { X2EliteV81, Snapdragon8EliteV79, X1EliteV73, UnknownArm64 }
 pub fn classify_soc_sku(soc_id: str, chip_id: str, machine: str) -> SocSku {
     let id = soc_id.trim_view()
     if id == "662" || machine.contains("X2E") || machine.contains("Glymur") { return .X2EliteV81 }
-    if chip_id.trim_view() is "SM8750P" | "SM8750" { return .Snapdragon8EliteV79 }
-    if id is "605" | "635" || machine.contains("X1E") || machine.contains("X1P") { return .X1EliteV73 }
+    let chip = chip_id.trim_view()
+    if id == "618" || chip is "SM8750P" | "SM8750" { return .Snapdragon8EliteV79 }
+    if id is "555" | "605" | "635" || chip.starts_with("X1E") || chip.starts_with("X1P") ||
+       machine.contains("X1E") || machine.contains("X1P") { return .X1EliteV73 }
     .UnknownArm64
 }
 

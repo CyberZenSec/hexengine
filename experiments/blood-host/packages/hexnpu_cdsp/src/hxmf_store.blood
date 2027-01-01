@@ -13,6 +13,7 @@ namespace hexnpu_cdsp
 // ============================================================================
 
 pub linear struct LoadedGgufBundle {
+    pub policy: hexnpu_ir.QuantPolicy,
     pub sess: CdspSession,
     pub vocab: CompiledVocab,
     pub sk: SketchLm,
@@ -60,7 +61,8 @@ priv fn hxmf_stat_expected_key(
     profile: hexnpu_ir.ChipProfile,
     opts: CompileOptions,
     k_global: u64,
-) -> Option<(str, hexnpu_ir.HxmfExpectedKey)> needs { std.sys.Fs, CdspHw } {
+    skel: DspSkeleton,
+) -> Option<(str, hexnpu_ir.HxmfExpectedKey)> needs { std.sys.Fs, std.os.Libc } {
     let resolved = try { std.sys.Fs.resolve(gguf_path)? } catch { std.sys.IoError { .. } => gguf_path.clone() }
     let st = try { std.sys.Fs.stat(resolved)? } catch { std.sys.IoError { .. } => return .None }
     if st.kind != std.sys.FileKind.File { return .None }
@@ -77,8 +79,6 @@ priv fn hxmf_stat_expected_key(
         let .Ok(l) = try gguf_layer_layout(bytes, arch, gguf.get_u32(bytes, "$arch.block_count") ?? 0) else { return .None }
         l
     } else { LayerLayout {} }
-    let skel_dir = fastrpc_ensure_dsp_library_path()
-    let skel_name = fastrpc_active_skel_name()
     let exp = hexnpu_ir.HxmfExpectedKey {
         shortconv_l_cache: layout.shortconv_l_cache, n_conv_layers: layout.n_conv_layers,
         src_path: resolved,
@@ -86,7 +86,7 @@ priv fn hxmf_stat_expected_key(
         src_mtime_ns: st.modified.ns,
         src_ctime_ns: st.changed.ns,
         chip_hash: hexnpu_ir.chip_profile_hash(profile),
-        skel_build_id: hxmf_skel_build_id(skel_dir, skel_name),
+        skel_build_id: hxmf_skel_build_id(skel.dir, skel.name),
         ctx_len: opts.ctx_len,
         req_cpu_r: opts.req_cpu_r,
         cpu_r_explicit: opts.cpu_r_explicit,
@@ -341,6 +341,7 @@ priv fn hxmf_try_load_cached(
     opts: CompileOptions,
     k_global: u64,
     want_sketch: bool,
+    skel: DspSkeleton,
 ) -> Option<LoadedGgufBundle> needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, FastrpcShim, ArmOryonIsa } {
     let t0 = std.perf.now_ns()
 
@@ -354,6 +355,8 @@ priv fn hxmf_try_load_cached(
     let .Ok(man) = try { hexnpu_ir.hxmf_manifest_decode(man_raw.view_of())? } else { return .None }
     let .Ok(_) = try { hexnpu_ir.hxmf_manifest_validate(man, exp)? } else { return .None }
 
+    let eff_qp = compile_opts_effective_policy(opts)
+    if !eff_qp.use_hmx && (man.hmx_n2x_tensors != 0 || man.hmx_sc_tensors != 0) { return .None }
     let .Some(hdr) = hexnpu_ir.parse_hex2_header(man.hdr_bytes.view_of()) else { return .None }
     if !hxmf_validate_cached_hdr(hdr, opts) { return .None }
     let dim = hdr.dim.to_u64()
@@ -409,9 +412,8 @@ priv fn hxmf_try_load_cached(
             }
         }
     } else { LayerLayout {} }
-    fastrpc_rpcmem_init()
     let h_out: Vec<u64> = [0u64]
-    if fastrpc_cdsp_open(mut h_out) != 0i32 {
+    if fastrpc_cdsp_open(mut h_out, skel) != 0i32 {
         close_gguf_vocab_source(move vsrc)
         return .None
     }
@@ -601,8 +603,8 @@ priv fn hxmf_try_load_cached(
     vocab.emb_scale = man.emb_scale
     vocab.final_logit_softcap = man.final_logit_softcap
 
-    let eff_qp = compile_opts_effective_policy(opts)
     .Some(LoadedGgufBundle {
+        policy: eff_qp,
         sess: sess,
         vocab: vocab,
         sk: sk,
@@ -633,12 +635,14 @@ pub fn load_or_compile_gguf_bundle(
     gguf_path: str,
     cache_root: str,
     profile: hexnpu_ir.ChipProfile,
-    opts: CompileOptions,
+    opts_in: CompileOptions,
     k_global: u64,
     want_sketch: bool,
 ) -> LoadedGgufBundle needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    let opts = profile_options(opts_in, profile)
+    let skel = fastrpc_resolve_skel(profile.sku)
     let cache_info: Option<(str, str, hexnpu_ir.HxmfExpectedKey)> = if opts.use_cache && !opts.need_exact_vocab && want_sketch && cache_root.len() > 0u64 {
-        match hxmf_stat_expected_key(gguf_path, profile, opts, k_global) {
+        match hxmf_stat_expected_key(gguf_path, profile, opts, k_global, skel) {
             .Some((key, exp)) => .Some(("${cache_root}/${key}", key, exp))
             .None => .None
         }
@@ -647,15 +651,16 @@ pub fn load_or_compile_gguf_bundle(
     }
 
     if cache_info is .Some((cdir, _key, exp)) {
-        if hxmf_try_load_cached(cdir, gguf_path, exp, opts, k_global, want_sketch) is .Some(bundle) {
+        if hxmf_try_load_cached(cdir, gguf_path, exp, opts, k_global, want_sketch, skel) is .Some(bundle) {
             return bundle
         }
     }
 
     let t_c0 = std.perf.now_ns()
-    let compiled = compile_gguf_to_npu_opts(gguf_path, profile, opts)?
+    let compiled = compile_gguf_for_skel(gguf_path, profile, opts, skel)?
     let load_ms = (std.perf.now_ns() - t_c0).to_f64() / 1.0e6
     let CompiledGgufNpu {
+        policy,
         sess, vocab, fit, ir_proof, cpu_r, pf_full, rope_neox,
         mixed_tensors, mixed_saved_bytes, hmx_n2x_tensors, hmx_sc_tensors, hmx_c_tensors, hmx_saved_bytes,
     } = compiled
@@ -691,6 +696,7 @@ pub fn load_or_compile_gguf_bundle(
     }
 
     LoadedGgufBundle {
+        policy,
         sess: sess,
         vocab: vocab,
         sk: sk,

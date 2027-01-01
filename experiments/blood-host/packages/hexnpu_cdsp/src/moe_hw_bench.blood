@@ -121,7 +121,7 @@ pub fn run_live_moe_parity_proof(
     ]
     let profile = cdsp_chip_profile()
     let caps = profile.caps
-    let ir_proof = match hexnpu_ir.verify_npu_ir(ir_ops, caps, arena_sizes, sram_bytes, dim.to_u32(), effn.to_u32()) {
+    let ir_proof = match hexnpu_ir.verify_npu_ir_for(profile.sku.cdsp_target(), ir_ops, caps, arena_sizes, sram_bytes, dim.to_u32(), effn.to_u32()) {
         .Ok(p) => p
         .Err(_) => {
             cdsp_slot_release(slot, move slot_permit)
@@ -132,9 +132,8 @@ pub fn run_live_moe_parity_proof(
     let prog = hexnpu_ir.lower_npu_ir(ir_ops)
 
     // 5. Open live CDSP session, write Arena 0 (Header + HEX3 + Manifest + MoeTable + SRAM + Router + Expert Tiles)
-    fastrpc_rpcmem_init()
     let h_out: Vec<u64> = [0u64]
-    let rc_open = fastrpc_cdsp_open(mut h_out)
+    let rc_open = fastrpc_cdsp_open(mut h_out, fastrpc_resolve_skel(profile.sku))
     if rc_open != 0i32 {
         cdsp_slot_release(slot, move slot_permit)
         process_cdsp_release(move proc_guard)
@@ -334,7 +333,7 @@ pub fn run_live_moe_parity_proof(
 ///        route-only prefill never evicts protected decode slabs!
 ///   - If `real_gguf_path` is non-empty (e.g. `Inkling-2-Mini-Q2K-hybrid.gguf`), ALSO runs a live
 ///     NVMe -> bounded Hexagon DMA-BUF SLRU slab streaming test against its real GGUF expert extents!
-pub fn run_live_slru_moe_proof(slot: CdspSlot, real_gguf_path: str) needs { std.sys.Stdio, std.tasks.Tasks, CdspHw } fails { NpuError } {
+pub fn run_live_slru_moe_proof(slot: CdspSlot, real_gguf_path: str) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, CdspHw } fails { NpuError } {
     let dim: u64 = 128u64
     let effn: u64 = 128u64
     let n_experts: u64 = 16u64
@@ -454,9 +453,8 @@ pub fn run_live_slru_moe_proof(slot: CdspSlot, real_gguf_path: str) needs { std.
         process_cdsp_release(move proc_guard)
         fail err
     }}
-    fastrpc_rpcmem_init()
     let h_out: Vec<u64> = [0u64]
-    let rc_open = fastrpc_cdsp_open(mut h_out)
+    let rc_open = fastrpc_cdsp_open(mut h_out, fastrpc_resolve_skel(read_soc().3))
     if rc_open != 0i32 {
         cdsp_slot_release(slot, move slot_permit)
         process_cdsp_release(move proc_guard)

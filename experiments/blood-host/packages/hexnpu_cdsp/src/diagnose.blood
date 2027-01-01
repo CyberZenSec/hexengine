@@ -524,8 +524,7 @@ pub fn run_diagnose_asr_gguf(
     cfg: AsrRunConfig,
     profile_ops: bool,
 ) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, CdspHw } fails { NpuError } {
-    let eff_pol = asr_cfg_effective_policy(cfg)
-    let eng = active_asr_open_policy(slot, cfg.gguf_path, cfg.kv_fmt, eff_pol)?
+    let eng = active_asr_open_policy(slot, cfg.gguf_path, cfg.kv_fmt, asr_cfg_effective_policy(cfg))?
     let t_fe0 = std.perf.now_ns()
     let fe_max_enc_len = if eng.enc_max_seq < eng.dec_max_seq { eng.enc_max_seq } else { eng.dec_max_seq }
     let res = try {
@@ -554,7 +553,7 @@ pub fn run_diagnose_asr_gguf(
         n_hmx_c: eng.hmx_enc_c_tensors + eng.hmx_dec_c_tensors,
         n_q6k: eng.n_q6k_tensors,
     }
-    let pol_spec = hexnpu_ir.quant_policy_encode_spec(eff_pol)
+    let pol_spec = hexnpu_ir.quant_policy_encode_spec(eng.policy)
     active_asr_close(slot, move eng)
 
     let (r, enc_op_prof, dec_op_prof) = match res {
@@ -597,7 +596,7 @@ priv fn run_diagnose_gguf_hw(
     }}
     let t0 = std.perf.now_ns()
     let profile = cdsp_chip_profile(gguf_path)
-    let opts = CompileOptions { need_exact_vocab: true, use_cache: false, ..profile_options(opts_in, profile) }
+    let opts = CompileOptions { need_exact_vocab: true, use_cache: false, ..opts_in }
     let compiled = try { compile_gguf_to_npu_opts(gguf_path, profile, opts)? } catch { e => {
         cdsp_slot_release(slot, move slot_permit)
         process_cdsp_release(move proc_guard)
@@ -605,6 +604,7 @@ priv fn run_diagnose_gguf_hw(
     }}
     let compile_ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
     let CompiledGgufNpu {
+        policy: eff_qp,
         sess, vocab, fit, ir_proof, cpu_r, pf_full, rope_neox,
         mixed_tensors: _, mixed_saved_bytes: _,
         hmx_n2x_tensors, hmx_sc_tensors, hmx_c_tensors, hmx_saved_bytes,
@@ -747,7 +747,6 @@ priv fn run_diagnose_gguf_hw(
     }
     let op_profs = Mutex.into_inner(move profiles)
     let peak_temp = read_peak_npu_temp_c()
-    let eff_qp = compile_opts_effective_policy(opts)
     let w_audit = compute_gguf_weight_audit(gguf_path, eff_qp, cpu_r, pf_full, hdr.n_layers, hdr.ffn_dim)
     let st = std.sync.Mutex.into_inner(move stats_m)
     let ha_acc = std.sync.Shared.with_mutex(audit_s) { a => a }

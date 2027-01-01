@@ -67,7 +67,7 @@ pub fn quant_policy_for_asr(use_hmx: bool) -> QuantPolicy {
 // Disable v79/v81 native bit-packed HMX formats (`weight.n:2x` / `weight.sc` / `weight.c`) on
 // targets whose HMX only supports FP16 prefill (e.g. Hexagon v73 / Snapdragon X1).
 pub fn quant_policy_for_chip(p: QuantPolicy, profile: ChipProfile) -> QuantPolicy {
-    if !p.use_hmx || profile.supports_hmx_bits { return p }
+    if !p.use_hmx || profile.sku.cdsp_target().supports_hmx_bits() { return p }
     QuantPolicy {
         use_hmx: false,
         use_c_2bit: false,

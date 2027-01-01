@@ -487,7 +487,7 @@ pub fn CompileOptions.for_arch(opts: CompileOptions, arch: str) -> CompileOption
 // or small-VTCM tuned recipes). Standard weights still use FP16 HMX prefill on v73/v79/v81.
 priv fn profile_options(opts: CompileOptions, profile: hexnpu_ir.ChipProfile) -> CompileOptions {
     let out = opts
-    if !profile.supports_hmx_bits {
+    if !profile.sku.cdsp_target().supports_hmx_bits() {
         let eff = compile_opts_effective_policy(opts)
         if !eff.use_hmx { return opts }
         out.quant_policy = hexnpu_ir.quant_policy_for_chip(eff, profile)
@@ -526,6 +526,7 @@ priv fn compile_cpu_rows(opts: CompileOptions, fit: hexnpu_ir.ModelFit, ffn_dim:
 }
 
 pub linear struct CompiledGgufNpu {
+    pub policy: hexnpu_ir.QuantPolicy,
     pub sess: CdspSession,
     pub vocab: CompiledVocab,
     pub fit: hexnpu_ir.ModelFit,
@@ -2668,6 +2669,7 @@ priv fn plan_dense_gguf(
 
 priv fn plan_dense_indexed(
     gbytes: [u8], archive: Option<view GgufArchive>, tensors: Map<str, GgufTensorLoc>, caps: hexnpu_ir.HwCaps, opts: CompileOptions,
+    target: hexnpu_ir.IrTarget = .CdspV81,
 ) -> DenseGgufPlan fails { NpuError } {
     let ctx_len = opts.ctx_len
     let kv_fmt = opts.kv_fmt
@@ -2769,10 +2771,10 @@ priv fn plan_dense_indexed(
     let pf_ops: Vec<hexnpu_ir.NpuOp> = if pf_full {
         dense_program(visits, jobs, sram, dim, q_dim, kv_dim, f_dsp, ffn_dim, true, windows)
     } else { [] }
-    let .Ok(ir_proof) = hexnpu_ir.verify_npu_ir(ir_ops, caps, arena_sizes, sram_bytes, dim, ffn_dim, head_dim, sram.ext, meta.rope_dim) else {
+    let .Ok(ir_proof) = hexnpu_ir.verify_npu_ir_for(target, ir_ops, caps, arena_sizes, sram_bytes, dim, ffn_dim, head_dim, sram.ext, meta.rope_dim) else {
         fail NpuError.InvalidHex2(-18)
     }
-    if pf_full && hexnpu_ir.verify_npu_ir(pf_ops, caps, arena_sizes, sram_bytes, dim, ffn_dim, head_dim, sram.ext, meta.rope_dim).is_err() {
+    if pf_full && hexnpu_ir.verify_npu_ir_for(target, pf_ops, caps, arena_sizes, sram_bytes, dim, ffn_dim, head_dim, sram.ext, meta.rope_dim).is_err() {
         fail NpuError.InvalidHex2(-17)
     }
     let manifest = hexnpu_ir.encode_vm_insts(hexnpu_ir.lower_npu_ir(ir_ops), hexnpu_ir.lower_npu_ir(pf_ops))
@@ -2805,10 +2807,16 @@ pub fn compile_gguf_to_npu_opts(
     profile: hexnpu_ir.ChipProfile,
     opts: CompileOptions,
 ) -> CompiledGgufNpu needs { std.os.Libc, std.tasks.Tasks, FastrpcShim, ArmOryonIsa } fails { NpuError } {
+    compile_gguf_for_skel(gguf_path, profile, profile_options(opts, profile), fastrpc_resolve_skel(profile.sku))?
+}
+
+priv fn compile_gguf_for_skel(
+    gguf_path: str, profile: hexnpu_ir.ChipProfile, opts: CompileOptions, skel: DspSkeleton,
+) -> CompiledGgufNpu needs { CdspHw, std.tasks.Tasks } fails { NpuError } {
     let ar = gguf_archive_open(gguf_path)?
     errdefer gguf_archive_close(move ar)
     let maps = ar.maps.view_linear()
-    let plan = plan_dense_indexed(maps[0].view_of(), .Some(ar), ar.tensors, profile.caps, opts)?
+    let plan = plan_dense_indexed(maps[0].view_of(), .Some(ar), ar.tensors, profile.caps, opts, profile.sku.cdsp_target())?
     let (b8, s8): (Vec<u8>, Vec<u8>) = if opts.need_exact_vocab {
         let off = plan.output.file_off
         let gbytes = maps[plan.output.shard.to_u64()].view_of()
@@ -2820,9 +2828,8 @@ pub fn compile_gguf_to_npu_opts(
         pair
     } else { ([], []) }
 
-    fastrpc_rpcmem_init()
     let h_out: Vec<u64> = [0u64]
-    let rc_open = fastrpc_cdsp_open(mut h_out)
+    let rc_open = fastrpc_cdsp_open(mut h_out, skel)
     if rc_open != 0i32 {
         fail NpuError.OpenFailed { code: rc_open }
     }
@@ -2888,7 +2895,7 @@ pub fn compile_gguf_to_npu_opts(
     )?
     let vocab = dense_vocab(plan, move ar, move b8, move s8)
     CompiledGgufNpu {
-        sess, vocab, fit: plan.fit, ir_proof: plan.ir_proof, cpu_r: plan.cpu_r,
+        policy: compile_opts_effective_policy(opts), sess, vocab, fit: plan.fit, ir_proof: plan.ir_proof, cpu_r: plan.cpu_r,
         pf_full: plan.hdr.pf_n_instructions > 0,
         rope_neox: (plan.sram.att_flags & hexnpu_ir.HEX2_ATT_NEOX) != 0,
         mixed_tensors: plan.stats.mixed_tensors, mixed_saved_bytes: plan.stats.mixed_saved_bytes,

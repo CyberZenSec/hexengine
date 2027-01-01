@@ -2794,6 +2794,7 @@ pub fn cdsp_init_session_with_kv_layers(
         work: work,
         arenas: arenas,
         kv_slabs: kv_slabs, has_conv: layout.n_conv_layers > 0,
+        conv_slots: if layout.n_conv_layers > 0 { conv_slots } else { 0u32 },
         dim: dim.to_u64(),
         max_seq: ctx_len,
         m_cap: info_out[1],

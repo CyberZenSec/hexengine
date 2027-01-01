@@ -157,6 +157,20 @@ static inline HVX_Vector hvx_softplus(HVX_Vector x) {
 
 static const float g_unit0[32] __attribute__((aligned(128))) = { 1.0f };
 
+/* Multiply FP16 state matrix by an arbitrary FP32 rescale ratio in QFloat32 before narrowing
+ * back to FP16 so ratios exceeding FP16 max (e.g. 2 / 2^-16 = 131072 after strong decay) never
+ * overflow to Inf/NaN. */
+static __attribute__((noinline)) void dn_fp16_rescale_state(HVX_Vector *W_S, float ratio) {
+    const HVX_Vector c_one_h = Q6_Vh_vsplat_R(0x3C00);
+    const HVX_Vector vratio_q = Q6_Vqf32_vadd_VsfVsf(splat_f32(ratio), Q6_V_vzero());
+    for (uint32_t i = 0U; i < 256U; ++i) {
+        const HVX_VectorPair sp = Q6_Wqf32_vmpy_VhfVhf(W_S[i], c_one_h);
+        const HVX_Vector q0 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(sp), vratio_q);
+        const HVX_Vector q1 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(sp), vratio_q);
+        W_S[i] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1, q0));
+    }
+}
+
 /* Return exact power-of-2 scale so amax / scale lies in [8, 16) (or 1.0f if amax <= 1e-6f).
  * Exact power-of-2 scaling introduces zero mantissa rounding error in FP16 state storage. */
 static inline float pow2_scale(float amax) {
@@ -3947,10 +3961,10 @@ void deltanet_step_head_fp16(hex2_hvx_pool_t *p, uint32_t tid) {
                 const float amax_scaled = hmax_f32_vec(Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(amf), Q6_V_hi_W(amf)));
                 if (__builtin_expect(amax_scaled > 256.0f || (amax_scaled > 1.0e-5f && amax_scaled < 0.5f), 0)) {
                     const float opt_s = pow2_scale(amax_scaled * s_scale);
-                    const float ratio = s_scale / opt_s;
-                    const HVX_Vector vmul = Q6_Vhf_vcvt_VsfVsf(splat_f32(ratio), splat_f32(ratio));
-                    for (uint32_t i = 0U; i < 256U; ++i) W_S[i] = Q6_Vhf_vmpy_VhfVhf(W_S[i], vmul);
-                    s_scale = opt_s;
+                    if (opt_s != s_scale) {
+                        dn_fp16_rescale_state(W_S, s_scale / opt_s);
+                        s_scale = opt_s;
+                    }
                 }
 
                 /* Gated RMSNorm directly in registers */
@@ -4671,10 +4685,10 @@ static __attribute__((noinline)) void worker_deltanet_hmx_out(hex2_hvx_pool_t *p
     const float amax_scaled = hmax_f32_vec(Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(amf), Q6_V_hi_W(amf)));
     if (__builtin_expect(amax_scaled > 256.0f || (amax_scaled > 1.0e-5f && amax_scaled < 0.5f), 0)) {
         const float opt_s = pow2_scale(amax_scaled * new_s);
-        const float ratio = new_s / opt_s;
-        const HVX_Vector vmul = Q6_Vhf_vcvt_VsfVsf(splat_f32(ratio), splat_f32(ratio));
-        for (uint32_t i = 0U; i < 256U; ++i) W_S[i] = Q6_Vhf_vmpy_VhfVhf(W_S[i], vmul);
-        new_s = opt_s;
+        if (opt_s != new_s) {
+            dn_fp16_rescale_state(W_S, new_s / opt_s);
+            new_s = opt_s;
+        }
     }
     p->dn_s_scales[h] = new_s;
 }

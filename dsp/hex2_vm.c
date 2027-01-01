@@ -703,11 +703,15 @@ static int pf_plan(const hex2_header_t *hdr, const hex2_vm_inst_t *prog, uint32_
                            + mqt * nv * 4096U + align4k(mqt * 32U * 3U * sizeof(float));
         const uint32_t e_min = umax(umax(e_mm, e_floor), umax(att, multi) / 2U);
         /* Try two windows only at full ring depth, then exhaust the original one-window plan.
-         * kv_stage must always hold at least mp rows so attn_prep can stage all M appended KV rows. */
+         * kv_stage must always hold at least mp rows so attn_prep can stage all M appended KV rows.
+         * Two-window ping-pong also requires kv_tiles to divide base_tiles so every attention block
+         * and multi-seq tile boundary aligns cleanly with the DMA window size. */
         const uint32_t kv_min_tiles = mp / 32U;
         for (uint32_t rs = rs_hi, kv_slots = (kv_staged || base_tiles < kv_min_tiles) ? 1U : 2U; rs >= HEX2_PF_RING_SLOTS; ) {
             const uint32_t kv_tiles0 = kv_slots == 1U || full ? base_tiles : base_tiles >> 1;
-            const uint32_t kv_tiles = kv_tiles0 < kv_min_tiles ? kv_min_tiles : kv_tiles0;
+            const uint32_t kv_tiles = kv_tiles0 >= kv_min_tiles
+                ? kv_tiles0
+                : (kv_slots == 2U ? base_tiles : kv_min_tiles);
             off = act_base;
             pl->off_kv = kv_default;
             if (!kv_staged) {
@@ -3251,7 +3255,9 @@ static void run_attention_pf(hex2_stream_t *s, const hex2_header_t *hdr, const h
                 p->kv = hex2_kv_view_fmt(s->kv_stage, p->kv_len, s->kv_dim, s->kv_fmt);
             stream_wait(s, kv_copy(s, p->kv, 0U, layer, kv_base0 + skip, p->kv_len));
         } else if (ping_pong) {
-            seq = kv_copy(s, kv_window(s, 0U), 0U, layer, kv_base0 + skip, s->kv_rows);
+            const uint32_t first_blk = block * 32U < p->kv_len ? block * 32U : p->kv_len;
+            seq = kv_copy(s, kv_window(s, 0U), 0U, layer, kv_base0 + skip,
+                          first_blk < s->kv_rows ? first_blk : s->kv_rows);
         }
     }
     for (uint32_t kh = 0; kh < p->n_kv; kh += nb) {
@@ -3266,14 +3272,17 @@ static void run_attention_pf(hex2_stream_t *s, const hex2_header_t *hdr, const h
             /* Pack one or two windows into the original attention block before softmax. */
             const uint32_t window = ping_pong ? s->kv_rows : rows;
             for (uint32_t off = 0U; off < rows; off += window) {
+                const uint32_t cur = rows - off < window ? rows - off : window;
                 if (ping_pong) {
                     stream_wait(s, seq);
-                    uint32_t next = jt * 32U + off + window, next_kh = kh;
+                    uint32_t next = jt * 32U + off + cur, next_kh = kh;
                     if (next >= p->kv_len) { next = 0U; next_kh += nb; }
                     if (next_kh < p->n_kv) {
                         const uint32_t left = p->kv_len - next;
-                        seq = kv_copy(s, kv_window(s, kv_slot ^ 1U), 0U, layer, kv_base0 + skip + next,
-                                      left < window ? left : window);
+                        const uint32_t blk_rem = block * 32U - (next % (block * 32U));
+                        uint32_t take = left < window ? left : window;
+                        if (take > blk_rem) take = blk_rem;
+                        seq = kv_copy(s, kv_window(s, kv_slot ^ 1U), 0U, layer, kv_base0 + skip + next, take);
                     }
                     p->kv = kv_window(s, kv_slot);
                     kv_slot ^= 1U;
@@ -3281,7 +3290,7 @@ static void run_attention_pf(hex2_stream_t *s, const hex2_header_t *hdr, const h
                     stream_wait(s, kv_copy(s, p->kv, 0U, layer, kv_base0 + skip + jt * 32U, rows));
                 }
                 p->tile_start = off;
-                p->tile_rows = rows - off < window ? rows - off : window;
+                p->tile_rows = cur;
                 pool_run(s, HEX2_JOB_PF_ATT_KV);
             }
             p->tile_start = jt * 32U;

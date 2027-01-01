@@ -1000,8 +1000,16 @@ priv fn sketch_code_sums(w_blk: [u8], tab_u8: [u8], g_nib: u64) -> [i32; 32]
             let off = g * 16u64
             let x = std.simd.u8x16.load_slice(w_blk, off)
             let t = std.simd.u8x16.load_slice(tab_u8, off)
-            s_lo0 = std.simd.i16x16.wrapping_add(s_lo0, std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(t, x & m0f)))
-            s_hi0 = std.simd.i16x16.wrapping_add(s_hi0, std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(t, x >> s4)))
+            let lo = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(t, x & m0f))
+            let hi = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(t, x >> s4))
+            // Alternate tail groups across both pairs so each i16 lane sums at most 128 * 255 <= 32640.
+            if (g & 1u64) == 0u64 {
+                s_lo0 = std.simd.i16x16.wrapping_add(s_lo0, lo)
+                s_hi0 = std.simd.i16x16.wrapping_add(s_hi0, hi)
+            } else {
+                s_lo1 = std.simd.i16x16.wrapping_add(s_lo1, lo)
+                s_hi1 = std.simd.i16x16.wrapping_add(s_hi1, hi)
+            }
             g += 1u64
         }
         let a_lo0 = std.simd.i16x16.to_array(s_lo0)

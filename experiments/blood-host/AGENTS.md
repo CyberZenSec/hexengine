@@ -78,7 +78,7 @@ Blood targets ARM64 (`aarch64-linux-gnu`) with NEON (`sdot`, `udot`, `swizzle`/`
 
 ---
 
-## 4. Workflow, Verification & Hardware Safety (Blood `0.0.26`)
+## 4. Workflow, Verification & Hardware Safety (Blood `0.0.30`)
 
 1. **No FastRPC staging needed:** `fastrpc_dyn.blood` loads `libcdsprpc.so` dynamically at runtime (no `LD_LIBRARY_PATH` or staged SDK headers required).
 2. **Inner loop & proofs:**

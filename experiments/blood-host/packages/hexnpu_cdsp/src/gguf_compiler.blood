@@ -454,6 +454,7 @@ pub struct CompileOptions {
     pub ctx_len: u32,
     pub req_cpu_r: u32,
     pub cpu_r_explicit: bool,
+    pub cpu_r_from_recipe: bool = false,
     pub kv_fmt: hexnpu_ir.KvFmt,
     pub need_exact_vocab: bool,
     pub use_cache: bool,
@@ -476,6 +477,7 @@ pub fn CompileOptions.for_arch(opts: CompileOptions, arch: str) -> CompileOption
     // Use the same preflight and cache settings as an explicit --costream 0.
     if recipe.disable_costream_on_cc && opts.cc >= 2 && !opts.cpu_r_explicit && compile_opts_effective_policy(out).use_hmx {
         out.cpu_r_explicit = true
+        out.cpu_r_from_recipe = true
         out.req_cpu_r = 0
     }
     out
@@ -484,19 +486,24 @@ pub fn CompileOptions.for_arch(opts: CompileOptions, arch: str) -> CompileOption
 // Keep v79/v81 native bit-packed HMX weight formats off targets that lack them (Hexagon v73
 // or small-VTCM tuned recipes). Standard weights still use FP16 HMX prefill on v73/v79/v81.
 priv fn profile_options(opts: CompileOptions, profile: hexnpu_ir.ChipProfile) -> CompileOptions {
+    let out = opts
     if !profile.supports_hmx_bits {
         let eff = compile_opts_effective_policy(opts)
-        if eff.use_hmx {
-            let clamped = hexnpu_ir.quant_policy_for_chip(eff, profile)
-            let legacy_pol = if clamped.downpack_mid_q6k { hexnpu_ir.HxmfPolicyMode.LegacyMixed } else { hexnpu_ir.HxmfPolicyMode.Standard }
-            return CompileOptions { policy: legacy_pol, has_custom_policy: true, quant_policy: clamped, ..opts }
-        }
-    }
-    if profile.caps.vtcm_bytes <= 4194304 && opts.recipe_mode == .Tuned && opts.policy == .Standard &&
+        if !eff.use_hmx { return opts }
+        out.quant_policy = hexnpu_ir.quant_policy_for_chip(eff, profile)
+        out.policy = if out.quant_policy.downpack_mid_q6k { .LegacyMixed } else { .Standard }
+        out.has_custom_policy = true
+    } else if profile.caps.vtcm_bytes <= 4194304 && opts.recipe_mode == .Tuned && opts.policy == .Standard &&
        opts.quant_policy == hexnpu_ir.quant_policy_from_preset(.HmxA1) {
-        return CompileOptions { has_custom_policy: false, quant_policy: hexnpu_ir.quant_policy_from_preset(.Standard), ..opts }
+        out.has_custom_policy = false
+        out.quant_policy = hexnpu_ir.quant_policy_from_preset(.Standard)
+    } else { return opts }
+    // Portable weights remove the recipe's HMX restriction, never an explicit --costream 0.
+    if opts.cpu_r_from_recipe {
+        out.cpu_r_explicit = false
+        out.cpu_r_from_recipe = false
     }
-    opts
+    out
 }
 
 pub fn compile_opts_effective_policy(opts: CompileOptions) -> hexnpu_ir.QuantPolicy {

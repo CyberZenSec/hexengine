@@ -1,6 +1,6 @@
 namespace hexnpu_cdsp
 
-test "concurrent HMX cannot map an unsplit model when preflight needs CPU rows" {
+test "concurrent HMX suppresses automatic CPU rows only while native weights are enabled" {
     let spec = hexnpu_ir.ModelSpec {
         n_layers: 36, dim: 4096, ffn_dim: 12288, n_kv_heads: 8, head_dim: 128, vocab_size: 151936,
         sram_bytes: 2424832, tiles_bytes: 3514466304, vocab_bytes: 156000000,
@@ -10,8 +10,9 @@ test "concurrent HMX cannot map an unsplit model when preflight needs CPU rows" 
         need_exact_vocab: false, use_cache: true, policy: .Standard, has_custom_policy: false,
         quant_policy: hexnpu_ir.quant_policy_from_preset(.Standard),
     }
-    let caps = hexnpu_ir.snapdragon_x2_elite_caps()
-    let opts = base.for_arch("qwen3")
+    let native = hexnpu_ir.snapdragon_x2_elite_profile()
+    let caps = native.caps
+    let opts = profile_options(base.for_arch("qwen3"), native)
     let bits = hexnpu_ir.kv_fmt_bits(opts.kv_fmt)
     let qp = compile_opts_effective_policy(opts)
     let fit = hexnpu_ir.preflight_estimate_for_quant_policy(caps, spec, opts.ctx_len, bits, qp, opts.cpu_r_explicit)
@@ -21,6 +22,18 @@ test "concurrent HMX cannot map an unsplit model when preflight needs CPU rows" 
     assert compile_cpu_rows(split.for_arch("qwen3"), fit, spec.ffn_dim)? == 3072
     let small = hexnpu_ir.preflight_estimate_for_quant_policy(caps, spec, 8192, bits, qp, opts.cpu_r_explicit)
     assert small is .PureNpu { .. } && compile_cpu_rows(opts, small, spec.ffn_dim)? == 0
+
+    let v73 = hexnpu_ir.ChipProfile { supports_hmx_bits: false, ..native }
+    let auto = profile_options(base.for_arch("qwen3"), v73)
+    let portable = compile_opts_effective_policy(auto)
+    assert !portable.use_hmx && portable.downpack_mid_q6k && auto.kv_fmt == opts.kv_fmt
+    let fallback = hexnpu_ir.preflight_estimate_for_quant_policy(caps, spec, auto.ctx_len, bits, portable, auto.cpu_r_explicit)
+    let .CoStream { cpu_r, .. } = fallback else { assert false; return }
+    assert compile_cpu_rows(auto, fallback, spec.ffn_dim)? == cpu_r
+    let zero = CompileOptions { cpu_r_explicit: true, ..base }
+    let forced = profile_options(zero.for_arch("qwen3"), v73)
+    assert (try compile_cpu_rows(forced, fallback, spec.ffn_dim)) is .Err(NpuError.InvalidHex2(-19))
+    assert compile_cpu_rows(profile_options(split.for_arch("qwen3"), v73), fallback, spec.ffn_dim)? == 3072
 }
 
 test "GGUF EOT follows marker priority, skips EOS and accepts token zero" {
@@ -650,19 +663,35 @@ test "LFM2 attention instructions use each positive KV width within the maximum 
 }
 
 test "NPU-only tuned recipes use portable weights on small VTCM targets" {
-    let base = CompileOptions { recipe_mode: .Tuned, ..dense_loop_options() }
+    let base = CompileOptions { recipe_mode: .Tuned, cc: 2, ..dense_loop_options() }
     for arch in ["lfm2", "lfm3", "gemma2", "gemma3"] {
         let tuned = base.for_arch(arch)
         let profile = hexnpu_ir.snapdragon_x2_elite_profile()
-        assert compile_opts_effective_policy(profile_options(tuned, profile)).use_hmx
+        assert tuned.cpu_r_explicit && profile_options(tuned, profile) == tuned
         profile.caps.vtcm_bytes = 4194304
-        assert !compile_opts_effective_policy(profile_options(tuned, profile)).use_hmx
+        let portable = profile_options(tuned, profile)
+        assert !compile_opts_effective_policy(portable).use_hmx && !portable.cpu_r_explicit
     }
-    // Hexagon v73 (supports_hmx_bits=false) clamps native HMX bit-packed policies to portable weights.
+}
+
+test "v73 restores automatic splitting for HMX presets and custom 2-bit policies" {
+    let native = hexnpu_ir.snapdragon_x2_elite_profile()
     let v73 = hexnpu_ir.ChipProfile { supports_hmx_bits: false, ..hexnpu_ir.snapdragon_x2_elite_profile() }
-    let hmx_opts = CompileOptions { policy: .HmxA1Mixed, ..dense_loop_options() }
-    let clamped = compile_opts_effective_policy(profile_options(hmx_opts, v73))
-    assert !clamped.use_hmx && clamped.downpack_mid_q6k
+    let modes: Vec<hexnpu_ir.HxmfPolicyMode> = [.HmxA1, .HmxA1Mixed, .HmxScUp, .HmxScFull]
+    for mode in modes {
+        let base = CompileOptions { cc: 2, policy: mode, ..dense_loop_options() }
+        let resolved = base.for_arch("llama")
+        assert resolved.cpu_r_explicit && profile_options(resolved, native) == resolved
+        let portable = profile_options(resolved, v73)
+        let expected: hexnpu_ir.HxmfPolicyMode = if mode == .HmxA1 { .Standard } else { .LegacyMixed }
+        assert !portable.cpu_r_explicit && portable.policy == expected
+        assert compile_opts_effective_policy(portable) == hexnpu_ir.quant_policy_from_preset(expected)
+    }
+    let custom = hexnpu_ir.QuantPolicy { use_c_2bit: true, edge_layers: 3, ..hexnpu_ir.quant_policy_from_preset(.HmxScFull) }
+    let opts = CompileOptions { cc: 2, has_custom_policy: true, quant_policy: custom, ..dense_loop_options() }
+    let clamped = profile_options(opts.for_arch("qwen3"), v73)
+    let p = compile_opts_effective_policy(clamped)
+    assert !clamped.cpu_r_explicit && !p.use_hmx && !p.use_c_2bit && p.edge_layers == 3
 }
 
 test "native decision detection accepts protocol and Liquid family tags" {

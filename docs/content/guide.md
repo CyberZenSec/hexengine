@@ -43,7 +43,7 @@ Look for `peak_batch` of 2. Three decode rows fit into two steps because both re
 
 ### 4. Build the DSP skeleton
 
-Return to the repository root so Podman can mount both `dsp/` and `include/`. The skeleton is the shared library that runs on Hexagon. Choose `v81` for the X2 Elite or set `ARCH=v79` for the OnePlus Pad 3. Separate build directories keep their compiler settings apart.
+Return to the repository root so Podman can mount both `dsp/` and `include/`. The skeleton is the shared library that runs on Hexagon. Choose `v81` for the X2 Elite, `v79` for Snapdragon 8 Elite, or `v73` for Snapdragon X Elite and X Plus. Separate build directories keep their compiler settings apart.
 
 ```sh
 cd ../..
@@ -65,7 +65,9 @@ podman run --rm -v "$PWD:/work:Z" -w /work/dsp -e ARCH="$ARCH" \
   '
 ```
 
-Both targets install to `dsp/out/libhex2_skel.so`. Use the build matching your device. The v79 option builds the DSP component only. The next step uses the Linux host.
+Each build installs to `dsp/out/libhex2_skel.so`. To package all three, rename the v73 and v79 outputs to `libhex2_skel_v73.so` and `libhex2_skel_v79.so` immediately after each build. Build v81 last and keep its generic name.
+
+HexEngine reads the chip from sysfs and falls back to the device tree. For a dedicated build, set `HEXENGINE_SKEL_DIR` before starting the process. A matching filename in that directory wins, followed by its generic build. Run `hexnpu doctor --json` to see the selected directory and filename. On X1, GGUF compilation uses portable weights and retains FP16 HMX prefill. Recompile incompatible packed weights from the original GGUF.
 
 ### 5. Start the server
 

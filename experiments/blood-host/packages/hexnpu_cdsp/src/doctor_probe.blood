@@ -1,28 +1,49 @@
 namespace hexnpu_cdsp
 
+// The driver, compiler and both doctor interfaces must agree even on kernels without soc0.
+pub fn read_soc() -> (str, str, str, hexnpu_ir.SocSku) needs { std.sys.Fs } {
+    let id = (std.sys.Fs.read_text("/sys/devices/soc0/soc_id") ?? "").trim()
+    let chip = (std.sys.Fs.read_text("/sys/devices/soc0/chip_id") ?? "").trim()
+    let machine = (std.sys.Fs.read_text("/sys/devices/soc0/machine") ?? "").trim()
+    let sku = hexnpu_ir.classify_soc_sku(id, chip, machine)
+    if sku == .UnknownArm64 {
+        let compat = std.sys.Fs.read_text("/proc/device-tree/compatible") ?? ""
+        for entry in compat.split_views("\0") {
+            match entry {
+                "qcom,x1e80100" | "qcom,x1p64100" | "qcom,x1p42100" => sku = .X1EliteV73
+                "qcom,sm8750" => sku = .Snapdragon8EliteV79
+                "qcom,glymur" => sku = .X2EliteV81
+                _ => continue
+            }
+            break
+        }
+    }
+    (id, chip, machine, sku)
+}
+
 @derive(std.Json)
 pub struct FastrpcEnvProbe {
     pub cdsp_dev_exists: bool,
     pub cdsp_dev_rw: bool,
     pub libcdsprpc_found: bool,
     pub skel_dir: str,
+    @std.Json(omit_empty: true) pub skel_name: str = "",
     pub skel_v79_found: bool,
     pub skel_v73_found: bool = false,
     pub cdsp_open_ok: bool = false,
     pub cdsp_open_rc: i32 = -1,
 }
 
-priv fn probe_open() -> i32 needs { CdspHw } {
+priv fn probe_open(skel: DspSkeleton) -> i32 needs { CdspHw } {
     let guard = process_cdsp_acquire() catch {
         e => return match e { .OpenFailed(code) => code, _ => -1 }
     }
     defer process_cdsp_release(move guard)
     if fastrpc_sym(c"remote_handle64_close") == 0 { return -2 }
-    fastrpc_rpcmem_init()
     let h: [u64; 1] = [0]
     let rc: i32 = 0
     {
-        rc = fastrpc_cdsp_open(mut h)
+        rc = fastrpc_cdsp_open(mut h, skel)
         defer {
             let closed = fastrpc_cdsp_close(h[0])
             if rc == 0 { rc = closed }
@@ -37,24 +58,22 @@ pub fn FastrpcEnvProbe.can_probe(p: FastrpcEnvProbe, windows: bool) -> bool {
     p.libcdsprpc_found && (windows || (p.cdsp_dev_rw && !p.skel_dir.is_empty()))
 }
 
-priv fn probe_fastrpc_env() -> FastrpcEnvProbe needs { CdspHw, std.sys.Fs } {
-    let skel_dir = fastrpc_ensure_dsp_library_path()
+pub fn probe_cdsp_runtime(sku: Option<hexnpu_ir.SocSku> = .None) -> FastrpcEnvProbe needs { Runtime, std.sys.Fs } {
+    let skel = fastrpc_resolve_skel(sku ?? read_soc().3)
+    fastrpc_ensure_dsp_library_path(skel.dir)
     let windows = std.os.target() is .Windows
     let probe = FastrpcEnvProbe {
         cdsp_dev_exists: !windows && (std.sys.Fs.exists("/dev/fastrpc-cdsp") ?? false),
         cdsp_dev_rw: !windows && FastrpcDl.access_cstr(c"/dev/fastrpc-cdsp", 6) == 0,
         libcdsprpc_found: fastrpc_ensure_lib() != 0,
-        skel_v79_found: skel_readable(skel_dir, "libhex2_skel_v79.so"),
-        skel_v73_found: skel_readable(skel_dir, "libhex2_skel_v73.so"),
-        skel_dir,
+        skel_v79_found: skel_readable(skel.dir, "libhex2_skel_v79.so"),
+        skel_v73_found: skel_readable(skel.dir, "libhex2_skel_v73.so"),
+        skel_dir: skel.dir.clone(),
+        skel_name: if skel.dir.is_empty() { "" } else { skel.name.clone() },
     }
     if probe.can_probe(windows) {
-        probe.cdsp_open_rc = probe_open()
+        probe.cdsp_open_rc = probe_open(skel)
         probe.cdsp_open_ok = probe.cdsp_open_rc == 0
     }
     probe
-}
-
-pub fn probe_cdsp_runtime() -> FastrpcEnvProbe needs { Runtime, std.sys.Fs } {
-    probe_fastrpc_env()
 }

@@ -3,13 +3,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl libbsd0 libyaml-0-2
 
 COPY hexnpu /rootfs/usr/local/bin/hexnpu
-COPY libhex2_skel.so libhex2_skel_v79.so libcdsprpc.so.1 /rootfs/usr/local/share/hexengine/
+COPY libhex2_skel*.so libcdsprpc.so.1 /rootfs/usr/local/share/hexengine/
 COPY LICENSE THIRD_PARTY_NOTICES.md /rootfs/usr/share/licenses/hexengine/
 
 # Omarchy mounts the selected DSP directory. For a whole firmware tree, set
 # DSP_DIR to the board's DSP subdirectory under /vendor/dsp.
 ARG DSP_DIR=/vendor/dsp
 RUN set -eu; \
+    test -f /rootfs/usr/local/share/hexengine/libhex2_skel.so; \
     mkdir -p /rootfs/usr/lib /rootfs/tmp; \
     chmod 1777 /rootfs/tmp; \
     ln -s "$DSP_DIR" /rootfs/usr/lib/dsp; \

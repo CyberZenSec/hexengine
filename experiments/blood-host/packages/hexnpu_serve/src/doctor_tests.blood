@@ -1,5 +1,9 @@
 namespace hexnpu_serve
 
+priv fn doctor_report(args: DoctorArgs, move probe: hexnpu_cdsp.FastrpcEnvProbe) -> DoctorReport needs { std.sys.Fs, std.sys.Env } {
+    doctor_report_for_soc(hexnpu_cdsp.read_soc(), args, move probe, std.os.target() is .Windows)
+}
+
 priv fn offline_probe() -> hexnpu_cdsp.FastrpcEnvProbe {
     hexnpu_cdsp.FastrpcEnvProbe {
         cdsp_dev_exists: false, cdsp_dev_rw: false, libcdsprpc_found: false, skel_dir: "", skel_v79_found: false,
@@ -25,7 +29,7 @@ test "doctor explains Windows error 0x80000406 and the unsigned GPU option in te
         let probe = offline_probe()
         probe.libcdsprpc_found = true
         probe.cdsp_open_rc = -2147482618
-        let report = doctor_report(args, probe.clone())
+        let report = doctor_report_for_soc(hexnpu_cdsp.read_soc(), args, probe.clone(), true)
         let text = format_doctor(report)
         assert !report.ready && text.contains("0x80000406") && !text.contains("skipped")
         assert report.hint.contains("Windows Code Integrity") && report.hint.contains("signed .cat")
@@ -33,6 +37,11 @@ test "doctor explains Windows error 0x80000406 and the unsigned GPU option in te
         assert report.hint.contains("Adreno Vulkan") && text.contains(report.hint)
         let json = std.json.encode(report)
         assert std.json.Cursor.new(json).field("hint")?.as_str()? == report.hint
+        probe.skel_dir = "/custom"
+        probe.skel_name = "libhex2_skel.so"
+        let linux = doctor_report_for_soc(("", "", "", .X1EliteV73), args, probe.clone(), false)
+        assert !linux.hint.contains(".cat") && linux.hint.contains("libhex2_skel.so")
+        assert format_doctor(linux).contains("/custom/libhex2_skel.so")
         probe.cdsp_open_rc = 0x72
         assert !doctor_report(args, probe).hint.contains(".cat")
     }
@@ -121,5 +130,15 @@ test "serve and doctor share GPU context validation and dual memory accounting" 
         assert std.json.Cursor.new(std.json.encode(report)).field("dual_fit")?.field("fits")?.as_bool()?
         std.sys.write_text("/proc/meminfo", "MemAvailable: 524288 kB\n")?
         assert !doctor_report(d, probe).ready
+    }
+}
+
+test "doctor identifies an X1 from a NUL-separated device tree when soc0 is absent" {
+    provide { std.sys.Env.Empty, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/device-tree")?
+        std.sys.write_text("/proc/device-tree/compatible", "hp,omnibook-5\0qcom,x1p42100\0")?
+        let report = doctor_report(cli.parse<DoctorArgs>([])?, offline_probe())
+        assert report.sku == .X1EliteV73
+        assert format_doctor(report).contains("libhex2_skel_v73.so")
     }
 }

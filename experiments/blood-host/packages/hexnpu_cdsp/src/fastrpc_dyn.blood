@@ -49,10 +49,6 @@ priv const RPCMEM_DEFAULT_FLAGS: u32 = 1u32
 priv const FASTRPC_MAP_FD_DELAYED: i32 = 3i32
 priv const INT32_MAX_U64: u64 = 2147483647u64
 
-// Hex2Mbox offsets match hexnpu_ir.Hex2Mbox in include/hex2_blood_abi.h.
-priv const MBOX_OFF_STOP: u64 = 4u64
-priv const MBOX_OFF_SERVING: u64 = 140u64
-
 // QAIC REMOTE_SCALARS_MAKEX(attr, method, nIn, nOut, noIn, noOut)
 priv fn remote_scalars_makex(attr: u32, method: u32, n_in: u32, n_out: u32, no_in: u32, no_out: u32) -> u32 {
     ((attr & 0x7u32) << 29u32) |
@@ -126,38 +122,61 @@ priv fn skel_readable(dir: str, name: str) -> bool needs { FastrpcDl } {
     !dir.is_empty() && FastrpcDl.access_bytes("$dir/$name\0", 4) == 0
 }
 
-priv fn fastrpc_skel_dir() -> str needs { FastrpcDl, std.os.Libc } {
-    let name = "libhex2_skel.so"
-    let preferred = fastrpc_env(c"HEXENGINE_SKEL_DIR")
-    if skel_readable(preferred, name) { return preferred }
+priv struct DspSkeleton {
+    dir: str = "",
+    name: str = "libhex2_skel.so",
+}
+
+// The override can be a single-architecture build with the generic filename.
+// Only implicit directories compete for the best architecture match.
+priv fn select_skel_in_dirs(
+    sku: hexnpu_ir.SocSku, override_dir: str, dirs: [str], readable: (str, str) -> bool,
+) -> DspSkeleton {
+    let name = hexnpu_ir.recommended_skel_name(sku)
+    if !override_dir.is_empty() {
+        if readable(override_dir, name) { return DspSkeleton { dir: override_dir.clone(), name } }
+        if name != "libhex2_skel.so" && readable(override_dir, "libhex2_skel.so") {
+            return DspSkeleton { dir: override_dir.clone() }
+        }
+    }
+    if name != "libhex2_skel.so" {
+        for dir in dirs {
+            if readable(dir, name) { return DspSkeleton { dir: dir.clone(), name } }
+        }
+    }
+    for dir in dirs {
+        if readable(dir, "libhex2_skel.so") { return DspSkeleton { dir: dir.clone() } }
+    }
+    DspSkeleton {}
+}
+
+priv fn fastrpc_resolve_skel(sku: hexnpu_ir.SocSku) -> DspSkeleton needs { CdspHw } {
+    let dirs: Vec<str> = []
     for key in [c"DSP_LIBRARY_PATH", c"ADSP_LIBRARY_PATH"] {
         for dir in fastrpc_env(key).split(";") {
-            if skel_readable(dir, name) { return dir.clone() }
+            if !dir.is_empty() { dirs.push(dir.clone()) }
         }
     }
     // Keep a relocated release paired with its own skeletons.
     let exe = std.os.self_path() ?? ""
     let prefix = exe.strip_suffix("/bin/hexnpu") ?? ""
-    let bundled = "$prefix/share/hexengine"
-    if !prefix.is_empty() && skel_readable(bundled, name) { return bundled }
+    if !prefix.is_empty() { dirs.push("$prefix/share/hexengine") }
     for dir in ["./dsp/out", "../dsp/out", "../../dsp/out", ".", "/usr/lib/hexengine"] {
-        if skel_readable(dir, name) { return dir.clone() }
+        dirs.push(dir.clone())
     }
     let home = fastrpc_env(c"HOME")
-    let local = "$home/.local/share/hexengine"
-    if !home.is_empty() && skel_readable(local, name) { local } else { "" }
+    if !home.is_empty() { dirs.push("$home/.local/share/hexengine") }
+    select_skel_in_dirs(sku, fastrpc_env(c"HEXENGINE_SKEL_DIR"), dirs) { d, name => skel_readable(d, name) }
 }
 
-priv fn fastrpc_ensure_dsp_library_path() -> str needs { CdspHw } {
-    let dir = fastrpc_skel_dir()
-    if dir.is_empty() || ArmOryonIsa.dsp_path_once() == 0 { return dir }
+priv fn fastrpc_ensure_dsp_library_path(dir: str) needs { CdspHw } {
+    if dir.is_empty() || ArmOryonIsa.dsp_path_once() == 0 { return }
     for key in [c"DSP_LIBRARY_PATH", c"ADSP_LIBRARY_PATH"] {
         let old = fastrpc_env(key)
         if old == dir || old.starts_with("$dir;") { continue }
         let path = if old.is_empty() { "$dir\0" } else { "$dir;$old\0" }
         let _ = FastrpcDl.env_set(key, path)
     }
-    dir
 }
 
 priv fn fastrpc_ensure_lib() -> u64 needs { FastrpcShim } {
@@ -178,10 +197,7 @@ priv fn fastrpc_sym(name: std.ffi.CStr) -> u64 needs { FastrpcShim } {
     FastrpcDl.sym(lib, name)
 }
 
-pub fn fastrpc_rpcmem_init() needs { CdspHw } {
-    if ArmOryonIsa.dl_cache_get() == 0u64 {
-        let _ = fastrpc_ensure_dsp_library_path()
-    }
+priv fn fastrpc_rpcmem_init() needs { FastrpcShim } {
     let fp_init = fastrpc_sym(c"rpcmem_init")
     if fp_init != 0u64 {
         ArmOryonIsa.call_v(fp_init)
@@ -267,12 +283,18 @@ pub fn fastrpc_cdsp_unlock() needs { FastrpcShim } {
     ArmOryonIsa.cdsp_unlock()
 }
 
-pub fn fastrpc_cdsp_open(mut out_handle: [u64]) -> i32 needs { FastrpcShim } {
+priv fn fastrpc_cdsp_open(mut out_handle: [u64], skel: DspSkeleton) -> i32 needs { CdspHw } {
     if out_handle.len() == 0u64 { return -22i32 }
+    fastrpc_ensure_dsp_library_path(skel.dir)
+    fastrpc_rpcmem_init()
     let fp = fastrpc_sym(c"remote_handle64_open")
     if fp == 0u64 { return -2i32 }
     let h_buf: Vec<u64> = [0u64]
-    let uri = c"file:///libhex2_skel.so?hex2_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+    let uri = match skel.name {
+        "libhex2_skel_v73.so" => c"file:///libhex2_skel_v73.so?hex2_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+        "libhex2_skel_v79.so" => c"file:///libhex2_skel_v79.so?hex2_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+        _ => c"file:///libhex2_skel.so?hex2_skel_handle_invoke&_modver=1.0&_dom=cdsp"
+    }
     let rc = ArmOryonIsa.call_i_sp(fp, uri, mut h_buf)
     if rc == 0i32 {
         out_handle[0u64] = h_buf[0u64]
@@ -354,7 +376,7 @@ pub fn fastrpc_serve_start(handle: u64, mbox_addr: u64) -> u64 needs { FastrpcSh
     let fp = fastrpc_sym(c"remote_handle64_invoke")
     if fp == 0u64 { return 0u64 }
     let sc = remote_scalars_makex(0u32, 3u32, 0u32, 1u32, 0u32, 0u32)
-    ArmOryonIsa.serve_spawn(fp, handle, sc, mbox_addr, MBOX_OFF_SERVING, MBOX_OFF_STOP)
+    ArmOryonIsa.serve_spawn(fp, handle, sc, mbox_addr, hexnpu_ir.MBOX_OFF_SERVING, hexnpu_ir.MBOX_OFF_STOP)
 }
 
 pub fn fastrpc_serve_alive(serve_ctx: u64) -> i32 needs { FastrpcShim } {
@@ -362,5 +384,5 @@ pub fn fastrpc_serve_alive(serve_ctx: u64) -> i32 needs { FastrpcShim } {
 }
 
 pub fn fastrpc_serve_stop(serve_ctx: u64, mbox_addr: u64) -> i32 needs { FastrpcShim } {
-    ArmOryonIsa.serve_stop(serve_ctx, mbox_addr, MBOX_OFF_STOP)
+    ArmOryonIsa.serve_stop(serve_ctx, mbox_addr, hexnpu_ir.MBOX_OFF_STOP)
 }

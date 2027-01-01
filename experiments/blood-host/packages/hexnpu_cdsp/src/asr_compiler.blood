@@ -510,13 +510,15 @@ pub fn active_asr_close(slot: CdspSlot, move eng: ActiveAsrEngine) needs { CdspH
     process_cdsp_release(move proc_guard)
 }
 
-// Compile & open a resident Hexagon v81 CDSP ASR engine using a custom `QuantPolicy`!
+// Compile & open a resident Hexagon CDSP ASR engine using a custom `QuantPolicy`!
 pub fn active_asr_open_policy(
     slot: CdspSlot,
     gguf_path: str,
     kv_fmt: hexnpu_ir.KvFmt,
-    policy: hexnpu_ir.QuantPolicy,
-) -> ActiveAsrEngine needs { std.tasks.Tasks, CdspHw } fails { NpuError } {
+    policy_in: hexnpu_ir.QuantPolicy,
+) -> ActiveAsrEngine needs { std.sys.Fs, std.tasks.Tasks, CdspHw } fails { NpuError } {
+    let profile = cdsp_chip_profile()
+    let policy = hexnpu_ir.quant_policy_for_chip(policy_in, profile)
     let use_hmx = policy.use_hmx
     let proc_guard = process_cdsp_acquire()?
     errdefer process_cdsp_release(move proc_guard)
@@ -524,8 +526,6 @@ pub fn active_asr_open_policy(
     errdefer cdsp_slot_release(slot, move permit)
 
     let t_comp0 = std.perf.now_ns()
-    fastrpc_rpcmem_init()
-
     let gmap = try { std.os.mmap_ro(gguf_path)? } catch { std.os.Errno { code } => fail NpuError.GgufFailed { code } }
     errdefer close_readmap_quiet(move gmap)
     let gbytes = gmap.view_of()
@@ -945,7 +945,7 @@ pub fn active_asr_open_policy(
 
     // 4. Open CDSP, allocate & map workspace + weight arenas
     let h_out: Vec<u64> = [0u64]
-    let rc_open = fastrpc_cdsp_open(mut h_out)
+    let rc_open = fastrpc_cdsp_open(mut h_out, fastrpc_resolve_skel(profile.sku))
     if rc_open != 0i32 {
         fail NpuError.OpenFailed { code: rc_open }
     }
@@ -1367,8 +1367,7 @@ pub fn run_live_asr_gguf(
     slot: CdspSlot,
     cfg: AsrRunConfig,
 ) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, CdspHw } fails { NpuError } {
-    let eff_pol = asr_cfg_effective_policy(cfg)
-    let eng = active_asr_open_policy(slot, cfg.gguf_path, cfg.kv_fmt, eff_pol)?
+    let eng = active_asr_open_policy(slot, cfg.gguf_path, cfg.kv_fmt, asr_cfg_effective_policy(cfg))?
     let t_fe0 = std.perf.now_ns()
     let fe_max_enc_len = if eng.enc_max_seq < eng.dec_max_seq { eng.enc_max_seq } else { eng.dec_max_seq }
     let mel_ms: f64 = 0.0f64
@@ -1400,7 +1399,8 @@ pub fn run_live_asr_gguf(
     let hmx_enc_c = eng.hmx_enc_c_tensors
     let hmx_dec_c = eng.hmx_dec_c_tensors
     let packed_mib = eng.packed_tile_bytes.to_f64() / 1048576.0
-    let pol_spec = hexnpu_ir.quant_policy_encode_spec(eff_pol)
+    let native = eng.policy.use_hmx
+    let pol_spec = hexnpu_ir.quant_policy_encode_spec(eng.policy)
     active_asr_close(slot, move eng)
 
     let r = match res {
@@ -1411,10 +1411,10 @@ pub fn run_live_asr_gguf(
     let total_infer_s = total_infer_ms / 1000.0f64
     let rtf = if r.audio_s > 0.0f64 { total_infer_s / r.audio_s } else { 0.0f64 }
     let x_rt = if total_infer_s > 0.0f64 { r.audio_s / total_infer_s } else { 0.0f64 }
-    let accel_s = if eff_pol.use_hmx {
+    let accel_s = if native {
         "HMX(N2X 4-bit enc=${hmx_enc_cnt}/dec=${hmx_dec_cnt}, SC 2-bit enc=${hmx_enc_sc}/dec=${hmx_dec_sc}, C 2-bit enc=${hmx_enc_c}/dec=${hmx_dec_c})"
     } else {
-        "HVX-Q8_0"
+        "HVX"
     }
 
     asr_write_stdout("\n=== Pure-Blood Cohere Transcribe ASR [${arch_s}] (${cfg.wav_path}) ===\n")

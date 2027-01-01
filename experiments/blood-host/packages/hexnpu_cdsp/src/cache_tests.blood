@@ -2,12 +2,17 @@ namespace hexnpu_cdsp
 
 test "HXMF fingerprints the selected DSP skeleton or uses zero when absent" {
     provide { std.sys.MemFs } {
-        assert hxmf_skel_build_id("") == 0 && hxmf_skel_build_id("/dsp") == 0
+        assert hxmf_skel_build_id("", "libhex2_skel.so") == 0 && hxmf_skel_build_id("/dsp", "libhex2_skel.so") == 0
         std.sys.Fs.make_dir_all("/dsp")?
         let path = "/dsp/libhex2_skel.so"
         std.sys.write_text(path, "build")?
         let st = std.sys.Fs.stat(path)?
-        assert hxmf_skel_build_id("/dsp") == hexnpu_ir.hxmf_skel_fingerprint(st.len, st.modified.ns, st.changed.ns)
+        assert hxmf_skel_build_id("/dsp", "libhex2_skel.so") == hexnpu_ir.hxmf_skel_fingerprint(st.len, st.modified.ns, st.changed.ns)
+        let path_v73 = "/dsp/libhex2_skel_v73.so"
+        std.sys.write_text(path_v73, "build-v73-longer")?
+        let st_v73 = std.sys.Fs.stat(path_v73)?
+        assert hxmf_skel_build_id("/dsp", "libhex2_skel_v73.so") == hexnpu_ir.hxmf_skel_fingerprint(st_v73.len, st_v73.modified.ns, st_v73.changed.ns)
+        assert hxmf_skel_build_id("/dsp", "libhex2_skel_v73.so") != hxmf_skel_build_id("/dsp", "libhex2_skel.so")
     }
 }
 

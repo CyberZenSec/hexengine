@@ -957,6 +957,13 @@ AEEResult hex2_init_session(
     const uint32_t scan_n_inst = dec_scan_n + ctx->enc_n_inst;
     for (uint32_t pc = 0U; pc < scan_n_inst; ++pc) {
         const hex2_vm_inst_t *ins = &prog[pc];
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ <= 73)
+        /* Scan decoder, prefill and encoder before allocating chunks. FP16 HMX remains available. */
+        if (ins->op == HEX2_OP_MATMUL && hex2_is_native_hmx_fmt(ins->fmt)) {
+            ctx_cleanup(ctx);
+            return AEE_EUNSUPPORTED;
+        }
+#endif
         if (ins->op == HEX2_OP_ATTENTION) {
             const uint32_t layer_lim = (ctx->is_asr && pc >= dec_scan_n) ? ctx->enc_layers : hdr->n_layers;
             if (((ins->flags & HEX2_ATT_SWA) && (!ext || !ext->sliding_window)) ||

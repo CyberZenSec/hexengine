@@ -79,11 +79,11 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.26
+      - name: Install Blood 0.0.30
         run: |
-          archive="$RUNNER_TEMP/blood-0.0.26-linux-arm64.tar.gz"
-          curl -fsSL --retry 3 -o "$archive" https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-arm64.tar.gz
-          echo "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870  $archive" | sha256sum -c -
+          archive="$RUNNER_TEMP/blood-0.0.30-linux-arm64.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-arm64.tar.gz
+          echo "db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387  $archive" | sha256sum -c -
           mkdir "$RUNNER_TEMP/blood"
           tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
@@ -95,7 +95,7 @@ jobs:
           blood --json lint packages/ | jq -e '.count == 0'
           blood lint --dead --entry hexnpu_serve.main packages/
 
-      # Blood 0.0.26 requires native execution for host effects and --guard.
+      # Blood 0.0.30 requires native execution for host effects and --guard.
       - name: Test pure packages in the Blood VM
         run: blood test --engine vm packages/hexnpu_ir packages/hexnpu_tok
 

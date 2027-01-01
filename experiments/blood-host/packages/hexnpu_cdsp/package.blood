@@ -21,22 +21,14 @@ Package {
             "memset",
             "memcpy",
         ],
-        common: Link {
-            c_sources: [
-                "c_src/oryon_isa.c",
-            ],
-            include_dirs: [
-                "c_src",
-            ],
-            c_flags: [
-                "-std=c23",
-                "-O3",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-            ],
-        },
-        linux: Link { libs: ["dl", "m", "pthread"] },
-        windows: Link { libs: [] },
+        links: [
+            Link {
+                c_sources: ["c_src/oryon_isa.c"],
+                include_dirs: ["c_src"],
+                c_flags: ["-std=c23", "-O3", "-Wall", "-Wextra", "-Werror"],
+            },
+            Link { target: "linux", libs: ["dl", "m", "pthread"] },
+            Link { target: "windows" },
+        ],
     },
 }

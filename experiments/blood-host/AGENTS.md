@@ -4,6 +4,12 @@ This experiment explores replacing HexEngine's C host runtime (`host/`) with **p
 
 ---
 
+## Keep Core lean and compatible
+
+Resolve chip capabilities and model policy once during load. Keep hardware probes, file access and model selection out of token generation. Prefer a shared Blood implementation across model families. Add a specialized path only when a measured benefit or a hardware requirement justifies it.
+
+Preserve GGUF inputs, the HEX2 binary layout and HXMF v2 cache compatibility. Test cold compilation and warm reuse when changing packing or device selection. Check the generated host and DSP layouts and exercise several model families before claiming a general improvement.
+
 ## 1. Why Blood Fits a Heterogeneous SoC Inference Engine Better Than C
 
 Snapdragon X2 Elite inference is a **concurrent heterogeneous system** coordinating three asymmetric memory/compute domains simultaneously:
@@ -78,7 +84,7 @@ Blood targets ARM64 (`aarch64-linux-gnu`) with NEON (`sdot`, `udot`, `swizzle`/`
 
 ---
 
-## 4. Workflow, Verification & Hardware Safety (Blood `0.0.26`)
+## 4. Workflow, Verification & Hardware Safety (Blood `0.0.30`)
 
 1. **No FastRPC staging needed:** `fastrpc_dyn.blood` loads `libcdsprpc.so` dynamically at runtime (no `LD_LIBRARY_PATH` or staged SDK headers required).
 2. **Inner loop & proofs:**

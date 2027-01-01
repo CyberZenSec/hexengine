@@ -137,6 +137,7 @@ pub struct ChipProfile {
     pub caps: HwCaps,
     pub supports_weight_f8: bool,
     pub supports_hxmf_v2: bool,
+    pub sku: SocSku = .UnknownArm64,
 }
 
 pub fn snapdragon_x2_elite_caps() -> HwCaps {
@@ -153,6 +154,7 @@ pub fn snapdragon_x2_elite_caps() -> HwCaps {
 pub fn snapdragon_x2_elite_profile() -> ChipProfile {
     ChipProfile {
         name: "Snapdragon X2 Elite (Hexagon v81 + Oryon Gen-3 18C + Adreno X2-90)",
+        sku: .X2EliteV81,
         caps: snapdragon_x2_elite_caps(),
         supports_weight_f8: true,
         supports_hxmf_v2: true,
@@ -179,6 +181,9 @@ pub fn chip_profile_hash(profile: ChipProfile) -> u64 {
     h = fnv_mix_u64(h, profile.caps.cdsp_va_budget)
     h = fnv_mix_u64(h, if profile.supports_weight_f8 { 1u64 } else { 0u64 })
     h = fnv_mix_u64(h, if profile.supports_hxmf_v2 { 1u64 } else { 0u64 })
+    if !profile.sku.cdsp_target().supports_hmx_bits() {
+        h = fnv_mix_u64(h, 0x484D5830u64)
+    }
     h
 }
 

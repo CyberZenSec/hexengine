@@ -64,6 +64,22 @@ pub fn quant_policy_for_asr(use_hmx: bool) -> QuantPolicy {
     QuantPolicy { protect_edge_q6k: false, apply_to_asr_dec: use_hmx, ..base }
 }
 
+// Disable v79/v81 native bit-packed HMX formats (`weight.n:2x` / `weight.sc` / `weight.c`) on
+// targets whose HMX only supports FP16 prefill (e.g. Hexagon v73 / Snapdragon X1).
+pub fn quant_policy_for_chip(p: QuantPolicy, profile: ChipProfile) -> QuantPolicy {
+    if !p.use_hmx || profile.sku.cdsp_target().supports_hmx_bits() { return p }
+    QuantPolicy {
+        use_hmx: false,
+        use_c_2bit: false,
+        n2x_edge_mask: 0u16,
+        n2x_mid_mask: 0u16,
+        sc_mid_mask: 0u16,
+        sc_deep_mask: 0u16,
+        apply_to_asr_dec: false,
+        ..p
+    }
+}
+
 // Source block geometry (elements, bytes) is independent of the packed tile.
 pub fn ggml_block_spec(wtype: u32) -> Option<(u64, u64)> {
     match wtype {

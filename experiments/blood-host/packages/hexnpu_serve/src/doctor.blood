@@ -27,10 +27,6 @@ priv struct DoctorReport {
     gpu_ctx: u32 = 0,
 }
 
-priv fn soc_field(name: str) -> str needs { std.sys.Fs } {
-    (std.sys.Fs.read_text("/sys/devices/soc0/$name") ?? "").trim()
-}
-
 priv fn model_fit_input(
     path: str, ctx: u32, ram: u64, ready: bool, sku: hexnpu_ir.SocSku,
 ) -> hexnpu_ir.ModelFitInput needs { std.sys.Fs } {
@@ -69,13 +65,11 @@ priv fn doctor_fit(input: hexnpu_ir.ModelFitInput) -> hexnpu_ir.ModelFitReport {
     fit
 }
 
-priv fn doctor_report(
-    args: DoctorArgs, move fastrpc: hexnpu_cdsp.FastrpcEnvProbe,
+priv fn doctor_report_for_soc(
+    move soc: (str, str, str, hexnpu_ir.SocSku),
+    args: DoctorArgs, move fastrpc: hexnpu_cdsp.FastrpcEnvProbe, windows: bool,
 ) -> DoctorReport needs { std.sys.Fs, std.sys.Env } {
-    let soc_id = soc_field("soc_id")
-    let chip_id = soc_field("chip_id")
-    let machine = soc_field("machine")
-    let sku = hexnpu_ir.classify_soc_sku(soc_id, chip_id, machine)
+    let (soc_id, chip_id, machine, sku) = soc
     let mem = std.sys.Fs.read_text("/proc/meminfo") ?? ""
     let avail = hexnpu_ir.parse_meminfo_kb(mem, "MemAvailable")
     let monitor = hexnpu_cdsp.thermal_monitor_init(1)
@@ -108,7 +102,7 @@ priv fn doctor_report(
         model_fit = .Some(move fit)
     }
     let report = DoctorReport {
-        ok: ready, ready, soc_id, chip_id, machine, family: soc_field("family"), sku, fastrpc,
+        ok: ready, ready, soc_id, chip_id, machine, family: (std.sys.Fs.read_text("/sys/devices/soc0/family") ?? "").trim(), sku, fastrpc,
         total_ram_mib: hexnpu_ir.parse_meminfo_kb(mem, "MemTotal") / 1024, avail_ram_mib: avail / 1024,
         npu_c: temp.npu_c, cpu_c: temp.cpu_c, gpu_c: temp.gpu_c, ctx: if path.is_none() && gpu_ctx != 0 { gpu_ctx } else { args.ctx }, model_fit, dual_fit, gpu_ctx,
     }
@@ -128,9 +122,17 @@ priv fn doctor_report(
         }
     }
     if report.fastrpc.cdsp_open_rc == AEE_EUNABLETOLOAD && report.code != "invalid_model" {
-        report.hint = CATALOG_HINT
+        report.hint = if windows { CATALOG_HINT } else {
+            let skel = selected_skeleton(report)
+            "Check $skel against the detected Hexagon architecture and installed firmware"
+        }
     }
     report
+}
+
+priv fn selected_skeleton(report: DoctorReport) -> str {
+    if report.fastrpc.skel_name.is_empty() { hexnpu_ir.recommended_skel_name(report.sku) }
+    else { report.fastrpc.skel_name.clone() }
 }
 
 priv fn temperature(c: i32) -> str {
@@ -141,8 +143,8 @@ priv fn format_doctor(report: DoctorReport) -> str {
     let p = report.fastrpc
     let windows = std.os.target() is .Windows
     let library = if p.libcdsprpc_found { "found" } else { "missing. Install libcdsprpc or set HEXENGINE_CDSPRPC" }
-    let skel = hexnpu_ir.recommended_skel_name(report.sku)
-    let dir = if p.skel_dir.is_empty() { "missing. Install $skel or set HEXENGINE_SKEL_DIR" } else { table_cell(p.skel_dir) }
+    let skel = selected_skeleton(report)
+    let dir = if p.skel_dir.is_empty() { "missing. Install $skel or set HEXENGINE_SKEL_DIR" } else { table_cell(std.path.join(p.skel_dir, skel)) }
     let status = if p.cdsp_open_ok { "passed" }
         else if p.cdsp_open_rc == AEE_EUNABLETOLOAD { "failed (0x80000406 AEE_EUNABLETOLOAD)" }
         else if !p.can_probe(windows) { "skipped" }
@@ -177,7 +179,9 @@ priv fn format_doctor(report: DoctorReport) -> str {
 }
 
 priv fn run_doctor(args: DoctorArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, hexnpu_cdsp.Runtime } {
-    let report = doctor_report(args, hexnpu_cdsp.probe_cdsp_runtime())
+    let soc = hexnpu_cdsp.read_soc()
+    let probe = hexnpu_cdsp.probe_cdsp_runtime(.Some(soc.3))
+    let report = doctor_report_for_soc(move soc, args, move probe, std.os.target() is .Windows)
     write_line(if args.json { "${std.json.encode(report)}\n" } else { format_doctor(report) })
     if report.ready { 0 } else { 1 }
 }

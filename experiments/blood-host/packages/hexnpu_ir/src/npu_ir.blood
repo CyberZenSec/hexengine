@@ -62,6 +62,19 @@ pub enum NpuOp {
 @derive(Copy, std.Eq, std.Show)
 pub enum IrTarget { CdspV81, CdspV79, CdspV73, AdrenoGpu }
 
+pub fn SocSku.cdsp_target(sku: SocSku) -> IrTarget {
+    match sku {
+        .X1EliteV73 => .CdspV73
+        .Snapdragon8EliteV79 => .CdspV79
+        // Preserve the existing default on hosts without Qualcomm device metadata.
+        .X2EliteV81 | .UnknownArm64 => .CdspV81
+    }
+}
+
+pub fn IrTarget.supports_hmx_bits(target: IrTarget) -> bool {
+    target is .CdspV79 | .CdspV81
+}
+
 @derive(Copy, std.Eq, std.Show)
 pub enum IrError {
     VtcmOverflow { peak: u64, limit: u64 },
@@ -233,6 +246,7 @@ pub fn verify_npu_ir_for(
     head_dim: u32 = 64, ext: Hex2ExtHdr = hex2_ext_hdr_empty(), rope_dim: u32 = 0,
 ) -> Result<IrProof, IrError> {
     let gpu = target == .AdrenoGpu
+    let native_hmx = target.supports_hmx_bits()
     if !(head_dim is 64 | 128 | 256) || rope_dim > head_dim || rope_dim % 2 != 0 { return .Err(.InvalidAttention { pc: 0 }) }
     let off = ext.sram_rope_freq_swa_off
     let freq_bytes = 2 * (if rope_dim == 0 { head_dim } else { rope_dim }).to_u64()
@@ -333,9 +347,9 @@ pub fn verify_npu_ir_for(
             }
             NpuOp.MatMul { layer: _, fmt, flags, n, k, arena, w_off, tile_bytes, aux0, aux1: _ } => {
                 let modes = HEX2_MM_ADD_TO_DST | HEX2_MM_BIAS | HEX2_MM_HALF_RES
-                verify_flags(at, HEX2_OP_MATMUL, flags, 0xFF, if target == .CdspV81 { modes | HEX2_MM_FWHT128 } else { modes })?
+                verify_flags(at, HEX2_OP_MATMUL, flags, 0xFF, if native_hmx { modes | HEX2_MM_FWHT128 } else { modes })?
                 let is_hmx = hex2_fmt_is_hmx(fmt)
-                if fmt > HEX2_W2_HMX_C || fmt == HEX2_W_FP32 || fmt == HEX2_W_FP16 || (is_hmx && target != .CdspV81) {
+                if fmt > HEX2_W2_HMX_C || fmt == HEX2_W_FP32 || fmt == HEX2_W_FP16 || (is_hmx && !native_hmx) {
                     return .Err(IrError.InvalidMatMulFmt { pc: pc.to_u32(), fmt: fmt })
                 }
                 let tile_rows = hex2_fmt_tile_rows(fmt)
